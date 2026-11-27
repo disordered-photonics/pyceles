@@ -101,6 +101,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and near-field showcase plotting. Particle-centre fields use analytic limits.
 
 ### Fixed
+- Periodic Ewald preparation qualifies the requested order and regular self
+  images, preserves coordinate-unit scaling in probes and coplanar routing,
+  and balances reciprocal factorial coefficients and dimensional powers.
 - Wigner coefficients balance factorial scales before exponentiation, and
   SVWF rotations use Jacobi polynomials to avoid alternating-sum cancellation
   and intermediate overflow at higher angular orders.

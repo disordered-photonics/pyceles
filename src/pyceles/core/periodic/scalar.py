@@ -24,7 +24,8 @@ def same_plane_z_tolerance(k: complex, *, coordinate_scale: float = 0.0) -> floa
     """
     k_abs = abs(complex(k))
     wavelength_scale = 1.0 / k_abs if np.isfinite(k_abs) and k_abs > 0.0 else 1.0
-    scale = max(1.0, wavelength_scale, abs(float(coordinate_scale)))
+    # Both lengths must scale with the coordinates when their units change.
+    scale = max(wavelength_scale, abs(float(coordinate_scale)))
     return float(1024.0 * np.finfo(float).eps * scale)
 
 

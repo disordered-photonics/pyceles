@@ -26,6 +26,7 @@ from pyceles.core.periodic.ewald import (
 )
 from pyceles.core.periodic.scalar import (
     real_integral_sequence,
+    same_plane_z_tolerance,
     scaled_real_integral_sequence,
 )
 from pyceles.core.periodic.shells import (
@@ -192,6 +193,42 @@ def test_scalar_same_plane_routing_ignores_lateral_coordinate_origin(
         )
 
     assert routes == ["shifted", "shifted"]
+
+
+@pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
+def test_non_coplanar_ewald_routing_and_fixed_sums_are_unit_covariant(host: complex) -> None:
+    """Changing length units must preserve routing and dimensionless sums."""
+    lattice = pcl.RectangularLattice2D(ax=900.0, ay=850.0)
+    k = 2.0 * np.pi * host / 550.0
+    q = np.asarray([4.0e-4, -2.0e-4])
+    # Keep the real/reciprocal cancellation modest: the fixture isolates
+    # geometric routing under unit changes, not eta conditioning.
+    eta = 4.0e-3
+    points = np.asarray([[50.0, -70.0, 1.0e-4], [160.0, 40.0, -2.0e-4], [75.0, 35.0, 0.0]])
+    z_scale = float(np.max(np.abs(points[:, 2])))
+    tolerance = same_plane_z_tolerance(k, coordinate_scale=z_scale)
+    same_plane = np.abs(points[:, 2]) <= tolerance
+    np.testing.assert_array_equal(same_plane, [False, False, True])
+
+    def fixed_sums(scale: float) -> np.ndarray:
+        return ewald_structural_sums_2d_batch(
+            lmax_struct=2,
+            k=k / scale,
+            destinations=points * scale,
+            source=np.zeros(3),
+            lattice=pcl.RectangularLattice2D(lattice.ax * scale, lattice.ay * scale),
+            k_parallel=q / scale,
+            eta=eta / scale,
+            real_shells=2,
+            reciprocal_shells=2,
+        )
+
+    reference = fixed_sums(1.0)
+    for scale in (1.0e-9, 1.0e3):
+        scaled_tolerance = same_plane_z_tolerance(k / scale, coordinate_scale=z_scale * scale)
+        assert scaled_tolerance / scale == pytest.approx(tolerance, rel=2.0e-15, abs=0.0)
+        np.testing.assert_array_equal(np.abs(points[:, 2] * scale) <= scaled_tolerance, same_plane)
+        np.testing.assert_allclose(fixed_sums(scale), reference, rtol=2.0e-10, atol=2.0e-12)
 
 
 def test_self_correction_uses_half_integer_origin_term() -> None:
@@ -993,6 +1030,89 @@ def test_resolve_ewald_shell_counts_returns_bounded_probe_counts():
         "probe",
         "max_shells_fallback",
     }
+
+
+@pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
+def test_automatic_ewald_preparation_is_unit_covariant(host: complex) -> None:
+    """Probe geometry, eta, and shell counts describe the same physical cell."""
+    points = np.asarray([[0.0, 0.0, 0.0], [0.25, -0.125, 0.03125], [0.5, 0.375, 0.25]])
+    q = np.asarray([0.23, -0.17])
+    k = 2.0 * np.pi * host
+
+    def prepare(scale: float) -> tuple[np.ndarray, float, ewald_module.EwaldShellCounts]:
+        periodic = pcl.PeriodicSpec(
+            pcl.RectangularLattice2D(1.6 * scale, 1.4 * scale),
+            options=pcl.PeriodicOptions(method="ewald", shell_tolerance=1.0e-9, max_shells=12),
+        )
+        offsets = ewald_module._representative_ewald_eta_offsets(
+            positions=points * scale,
+            lattice=periodic.lattice,
+            k=k / scale,
+            max_vertical_offset=0.2 * scale,
+        )
+        eta = resolve_ewald_eta(
+            periodic=periodic,
+            k=k / scale,
+            k_parallel=q / scale,
+            positions=points * scale,
+            lmax=2,
+            max_vertical_offset=0.2 * scale,
+        )
+        counts = ewald_module.resolve_ewald_shell_counts(
+            periodic=periodic,
+            k=k / scale,
+            k_parallel=q / scale,
+            positions=points * scale,
+            lmax=2,
+            eta=eta,
+            max_vertical_offset=0.2 * scale,
+        )
+        return offsets, eta, counts
+
+    reference_offsets, reference_eta, reference_counts = prepare(1.0)
+    for scale in (1.0e-9, 1.0e3):
+        offsets, eta, counts = prepare(scale)
+        np.testing.assert_allclose(offsets / scale, reference_offsets, rtol=2.0e-14, atol=2.0e-14)
+        assert eta * scale == pytest.approx(reference_eta, rel=2.0e-14, abs=0.0)
+        assert counts == reference_counts
+
+
+@pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
+def test_fixed_shell_selection_resolves_high_order_self_images(host):
+    lattice = pcl.RectangularLattice2D(1.6, 1.4)
+    periodic = pcl.PeriodicSpec(
+        lattice, options=pcl.PeriodicOptions(shell_tolerance=1e-10, max_shells=16)
+    )
+    q, points, k = np.array([0.23, -0.17]), np.zeros((1, 3)), 2 * np.pi * host
+    eta = ewald_module.default_ewald_eta(lattice)
+    counts = ewald_module.resolve_ewald_shell_counts(
+        periodic=periodic,
+        k=k,
+        k_parallel=q,
+        positions=points,
+        lmax=5,
+        eta=eta,
+        max_vertical_offset=0,
+    )
+    assert counts.real_shells < 16 and counts.reciprocal_shells < 16
+    common = dict(
+        lmax_struct=5,
+        k=k,
+        k_parallel=q,
+        destinations=points,
+        source=points[0],
+        lattice=lattice,
+        eta=eta,
+    )
+    actual = ewald_structural_sums_2d_batch(
+        **common, real_shells=counts.real_shells, reciprocal_shells=counts.reciprocal_shells
+    )
+    reference = ewald_structural_sums_2d_batch(**common, real_shells=16, reciprocal_shells=16)
+    for sums in (actual, reference):
+        ewald_module._add_self_correction_to_batched_sums(
+            sums, local_destination_index=0, k=k, eta=eta
+        )
+    assert np.linalg.norm(actual - reference) < 2e-10 * np.linalg.norm(reference)
 
 
 def test_shell_count_fallback_uses_configured_cap(monkeypatch: pytest.MonkeyPatch) -> None:

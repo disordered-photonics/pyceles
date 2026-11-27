@@ -285,9 +285,9 @@ def _canonicalize_lateral_displacements(
     )
 
 
-def _append_eta_probe_offset(offsets: list[Array], offset: Array, *, atol: float = 1.0e-9) -> None:
+def _append_eta_probe_offset(offsets: list[Array], offset: Array, *, atol: float) -> None:
     arr = np.asarray(offset, dtype=float).reshape(3)
-    if float(np.linalg.norm(arr)) <= 0.0:
+    if not np.any(arr):
         return
     if not any(np.allclose(arr, old, rtol=0.0, atol=float(atol)) for old in offsets):
         offsets.append(arr)
@@ -309,9 +309,9 @@ def _representative_ewald_eta_offsets(
     seen so far without turning eta selection into an optimization pass.
     """
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    ax = float(np.linalg.norm(lattice.a1))
-    ay = float(np.linalg.norm(lattice.a2))
-    cell = max(ax, ay, 1.0)
+    cell = max(float(lattice.ax), float(lattice.ay))
+    # Height selection and deduplication use the same physical length scale.
+    probe_atol = 1.0e-12 * cell
     z_limit = None if max_vertical_offset is None else float(max_vertical_offset)
     if z_limit is not None and (not np.isfinite(z_limit) or z_limit < 0.0):
         raise ValueError(
@@ -332,28 +332,32 @@ def _representative_ewald_eta_offsets(
         order = np.argsort(pos[:, 2])
         z_sorted = pos[order, 2]
         dz = np.diff(z_sorted)
-        nonzero = np.flatnonzero(dz > max(1.0e-9, 1.0e-12 * cell))
+        nonzero = np.flatnonzero(dz > probe_atol)
         if nonzero.size:
             iz = int(nonzero[np.argmin(dz[nonzero])])
             _append_eta_probe_offset(
                 offsets,
                 bounded_offset(pos[order[iz + 1]] - pos[order[iz]]),
+                atol=probe_atol,
             )
 
         z_low = int(np.argmin(pos[:, 2]))
         z_high = int(np.argmax(pos[:, 2]))
         if z_low != z_high:
-            _append_eta_probe_offset(offsets, bounded_offset(pos[z_high] - pos[z_low]))
+            _append_eta_probe_offset(
+                offsets, bounded_offset(pos[z_high] - pos[z_low]), atol=probe_atol
+            )
 
     # Single-particle and near-coincident periodic configurations do not expose
     # these offsets through actual pairs, but they are exactly where a too-small
     # eta can make same-plane and small-shift terms numerically fragile.
     wavelength = 2.0 * math.pi / max(float(abs(k)), 1.0e-300)
     near = max(0.02 * wavelength, 1.0e-6 * cell)
-    _append_eta_probe_offset(offsets, np.array([near, 0.0, 0.0], dtype=float))
+    _append_eta_probe_offset(offsets, np.array([near, 0.0, 0.0], dtype=float), atol=probe_atol)
     _append_eta_probe_offset(
         offsets,
         bounded_offset(np.array([0.0, 0.0, near], dtype=float)),
+        atol=probe_atol,
     )
     return np.asarray(offsets[: int(max_offsets)], dtype=float).reshape(-1, 3)
 
@@ -394,6 +398,10 @@ def _eta_probe_vector(
                 dtype=np.complex128,
                 workspace=workspace,
             )
+            for row in np.flatnonzero(np.all(np.asarray(offsets) == 0, axis=1)):
+                _add_self_correction_to_batched_sums(
+                    sums, local_destination_index=int(row), k=k, eta=float(eta)
+                )
         except (ArithmeticError, ValueError, PeriodicEwaldConvergenceError):
             return None
     n_offsets = int(np.asarray(offsets).reshape(-1, 3).shape[0])
@@ -691,9 +699,12 @@ def _resolve_ewald_shell_counts_from_offsets_cached(
             ),
             selected_by="max_shells_fallback",
         )
-    offsets = np.asarray(offsets_key, dtype=float).reshape(-1, 3)
+    # Near-self singular fields can dominate an offset's norm and conceal
+    # missing image tails. Include the regular self block, and qualify every
+    # requested structural degree rather than reusing eta's low-order probe.
+    offsets = np.vstack((np.asarray(offsets_key, dtype=float).reshape(-1, 3), np.zeros((1, 3))))
     kp = np.asarray(k_parallel, dtype=float)
-    lmax_probe = max(1, min(int(lmax), 2))
+    lmax_probe = max(1, int(lmax))
     reference = _reference_shell_probe_vector(
         eta=float(eta),
         offsets=offsets,

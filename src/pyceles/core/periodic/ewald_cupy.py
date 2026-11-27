@@ -21,7 +21,8 @@ from pyceles._optional import import_cupy
 from pyceles.core.lattice import RectangularLattice2D
 from pyceles.core.periodic.scalar import (
     chebyshev_shell_indices,
-    factorial_int,
+    log_factorial,
+    log_spherical_factorial_root,
     reciprocal_gamma_with_zero_mask,
     same_plane_z_tolerance,
     structural_sum_m_normalization,
@@ -63,8 +64,9 @@ class CupyShiftedReciprocalTables:
 
     Term tables use shape ``(n_terms, order + 1)`` except ``azimuth``, whose
     second axis spans ``m=-order..order``.  ``prefactor`` is indexed by the
-    flattened structural entry, while ``inverse_denominator`` appends the
-    recurrence ``(n, s)`` axes. None of these arrays scale with particle count.
+    flattened structural entry, while ``weights`` appends the recurrence
+    ``(n, s)`` axes and includes the balanced factorial normalization.
+    None of these arrays scale with particle count.
     """
 
     azimuth: Any
@@ -72,7 +74,7 @@ class CupyShiftedReciprocalTables:
     gamma_powers: Any
     root_x: Any
     prefactor: Any
-    inverse_denominator: Any
+    weights: Any
 
 
 @dataclass
@@ -192,34 +194,30 @@ class CupyEwaldShellWorkspace:
 
         n_entries = (order_i + 1) * width
         prefactor = np.zeros(n_entries, dtype=np.complex128)
-        inverse_denominator = np.zeros((n_entries, order_i + 1, order_i + 1), dtype=np.float64)
+        weights = np.zeros((n_entries, order_i + 1, order_i + 1), dtype=np.float64)
         for degree in range(order_i + 1):
             for m in range(-degree, degree + 1):
                 entry = degree * width + m + order_i
                 m_norm = math.sqrt(2.0 * math.pi) * (-1.0 if m >= 0 and (m & 1) else 1.0)
-                root = (
-                    math.sqrt(2.0 * degree + 1.0)
-                    * math.sqrt(factorial_int(degree - m))
-                    * math.sqrt(factorial_int(degree + m))
-                )
+                log_root = log_spherical_factorial_root(degree, m) - degree * math.log(2.0)
                 prefactor[entry] = (
                     m_norm
                     * (-1j) ** m
-                    * root
-                    / ((-2.0) ** degree * self.lattice.area * wave_number**2)
+                    * (-1) ** degree
+                    / (self.lattice.area * wave_number * wave_number)
                 )
                 n_max = degree - abs(m)
                 for n in range(n_max + 1):
                     for s_val in range(n, min(n_max, 2 * n) + 1):
                         if (s_val - n_max) & 1:
                             continue
-                        denominator = (
-                            factorial_int(2 * n - s_val)
-                            * factorial_int(s_val - n)
-                            * factorial_int((degree + abs(m) - s_val) // 2)
-                            * factorial_int((degree - abs(m) - s_val) // 2)
+                        log_denominator = (
+                            log_factorial(2 * n - s_val)
+                            + log_factorial(s_val - n)
+                            + log_factorial((degree + abs(m) - s_val) // 2)
+                            + log_factorial((degree - abs(m) - s_val) // 2)
                         )
-                        inverse_denominator[entry, n, s_val] = 1.0 / float(denominator)
+                        weights[entry, n, s_val] = math.exp(log_root - log_denominator)
 
         out = CupyShiftedReciprocalTables(
             azimuth=azimuth,
@@ -227,7 +225,7 @@ class CupyEwaldShellWorkspace:
             gamma_powers=cp.ascontiguousarray(gamma_powers),
             root_x=cp.ascontiguousarray(root_x),
             prefactor=cp.asarray(prefactor, dtype=cp.complex128),
-            inverse_denominator=cp.asarray(inverse_denominator, dtype=cp.float64),
+            weights=cp.asarray(weights, dtype=cp.float64),
         )
         self.shifted_reciprocal_cache[key] = out
         return out
@@ -908,7 +906,7 @@ extern "C" __global__ void pyceles_ewald_shifted_reciprocal_structural_c128(
     const pyceles_ewald_power_t* rho_powers,
     const complex<double>* gamma_powers,
     const complex<double>* prefactor,
-    const double* inverse_denominator,
+    const double* weights,
     const complex<double>* upper_gamma,
     const int upper_gamma_stride,
     complex<double>* sums,
@@ -1001,11 +999,11 @@ extern "C" __global__ void pyceles_ewald_shifted_reciprocal_structural_c128(
                         const int s_stop = min(n_max, 2 * n);
                         const int s_start = ((n - n_max) & 1) == 0 ? n : n + 1;
                         for (int s_val = s_start; s_val <= s_stop; s_val += 2) {
-                            const long long denominator_idx =
+                            const long long weight_idx =
                                 ((long long)entry * (order + 1) + n) * (order + 1) + s_val;
                             terms_acc += cz_powers[2 * n - s_val]
                                 * rho_powers[term_idx * (order + 1) + (l - s_val)]
-                                * inverse_denominator[denominator_idx];
+                                * weights[weight_idx];
                         }
                         acc += gamma_powers[term_idx * (order + 1) + n]
                             * delta[n]
@@ -1054,7 +1052,7 @@ extern "C" __global__ void pyceles_ewald_shifted_reciprocal_compact_terms_c128(
     const pyceles_ewald_power_t* rho_powers,
     const complex<double>* gamma_powers,
     const complex<double>* prefactor,
-    const double* inverse_denominator,
+    const double* weights,
     const complex<double>* upper_gamma,
     const int upper_gamma_stride,
     complex<double>* compact_terms,
@@ -1137,11 +1135,11 @@ extern "C" __global__ void pyceles_ewald_shifted_reciprocal_compact_terms_c128(
                 const int s_stop = min(n_max, 2 * n);
                 const int s_start = ((n - n_max) & 1) == 0 ? n : n + 1;
                 for (int s_val = s_start; s_val <= s_stop; s_val += 2) {
-                    const long long denominator_idx =
+                    const long long weight_idx =
                         ((long long)entry * (order + 1) + n) * (order + 1) + s_val;
                     terms_acc += cz_powers[2 * n - s_val]
                         * rho_powers[(long long)tid * (order + 1) + (l - s_val)]
-                        * inverse_denominator[denominator_idx];
+                        * weights[weight_idx];
                 }
                 acc += gamma_powers[(long long)tid * (order + 1) + n]
                     * delta[n]
@@ -1292,7 +1290,7 @@ def _shifted_reciprocal_compact_terms_cupy(
             rho_powers,
             gamma_powers,
             shifted_tables.prefactor,
-            shifted_tables.inverse_denominator,
+            shifted_tables.weights,
             upper_gamma_chunk,
             np.int32(upper_stride),
             out,
@@ -1366,7 +1364,7 @@ def _add_shifted_reciprocal_structural_sums_cupy(
             shifted_tables.rho_powers,
             shifted_tables.gamma_powers,
             shifted_tables.prefactor,
-            shifted_tables.inverse_denominator,
+            shifted_tables.weights,
             upper_gamma,
             # A reused upper-gamma cache can have a wider leading dimension
             # than this order requests. The resulting view is strided, so the
@@ -1447,7 +1445,6 @@ def ewald_structural_sums_2d_fixed_cupy(
     """
     cp = workspace.cupy
     k = complex(workspace.k)
-    k_factor = k.real if k.imag == 0.0 else k
     eta = float(workspace.eta)
     c, bloch_phase = _canonicalize_lateral_displacements_cupy(
         relative_source_minus_destination,
@@ -1484,6 +1481,13 @@ def ewald_structural_sums_2d_fixed_cupy(
         if n_same < n_pairs and include_shifted_reciprocal:
             max_gamma_index = max(max_gamma_index, int(order) + _SHIFTED_DELTA_SERIES_TERMS)
         reciprocal_terms = workspace.reciprocal_terms(int(reciprocal_shell_count))
+        # Use dimensionless powers, as in shifted reciprocal preparation. Raw
+        # gamma/rho powers can overflow under a change of coordinate units
+        # while their ratio to k remains modest.
+        k_abs = abs(k)
+        gamma_scaled = reciprocal_terms.gamma / k_abs
+        rho_scaled = reciprocal_terms.rho / k_abs
+        k_phase = k / k_abs
         gamma_fun_all = workspace.upper_gamma_terms(
             int(reciprocal_shell_count),
             max_gamma_index,
@@ -1492,40 +1496,33 @@ def ewald_structural_sums_2d_fixed_cupy(
             start = reciprocal_terms.shell_offsets[shell]
             stop = reciprocal_terms.shell_offsets[shell + 1]
             kgt = reciprocal_terms.kgt[start:stop]
-            rho = reciprocal_terms.rho[start:stop]
+            rho = rho_scaled[start:stop]
             phi = reciprocal_terms.phi[start:stop]
-            gamma = reciprocal_terms.gamma[start:stop]
+            gamma = gamma_scaled[start:stop]
 
             phase_same = cp.exp(-1j * (cxy[same_idx] @ kgt.T))
             exp_m_phi = {m: cp.exp(1j * m * phi) for m in range(-order, order + 1)}
             gamma_fun = gamma_fun_all[start:stop, : max_same_n + 1]
             for degree in range(order + 1):
+                degree_log2 = degree * math.log(2.0)
+                degree_phase = k_phase ** (-(degree + 1)) / (workspace.lattice.area * k_abs * k_abs)
                 for m in range(-degree, degree + 1):
                     if (degree - abs(m)) % 2:
                         continue
-                    root = (
-                        math.sqrt(2 * degree + 1.0)
-                        * math.sqrt(factorial_int(degree - m))
-                        * math.sqrt(factorial_int(degree + m))
-                    )
-                    prefactor = (
-                        (1j) ** m
-                        * root
-                        / (workspace.lattice.area * k_factor * (2.0 * k_factor) ** degree)
-                    )
-                    n_vals = np.arange((degree - abs(m)) // 2 + 1, dtype=np.int64)
+                    log_root = log_spherical_factorial_root(degree, m) - degree_log2
+                    prefactor = (1j) ** m * degree_phase
                     inner = cp.zeros_like(gamma, dtype=cp.complex128)
-                    for n in n_vals:
-                        denom = (
-                            factorial_int(n)
-                            * factorial_int((degree + m) // 2 - n)
-                            * factorial_int((degree - m) // 2 - n)
+                    for n in range((degree - abs(m)) // 2 + 1):
+                        log_weight = log_root - (
+                            log_factorial(n)
+                            + log_factorial((degree + m) // 2 - n)
+                            + log_factorial((degree - m) // 2 - n)
                         )
                         inner += (
-                            gamma_fun[:, int(n)]
-                            * gamma ** (2 * int(n) - 1)
-                            * rho ** (degree - 2 * int(n))
-                            / denom
+                            gamma_fun[:, n]
+                            * gamma ** (2 * n - 1)
+                            * rho ** (degree - 2 * n)
+                            * math.exp(log_weight)
                         )
                     vec = exp_m_phi[m] * inner
                     vals = structural_sum_m_normalization(m) * prefactor * (phase_same @ vec)

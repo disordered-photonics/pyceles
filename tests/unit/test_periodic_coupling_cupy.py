@@ -53,6 +53,79 @@ from pyceles.simulation.solve import _assemble_dense_operator_for_prepared
 pytestmark = pytest.mark.gpu
 
 
+@pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
+def test_coplanar_ewald_normalization_survives_changes_of_coordinate_units(cupy_runtime, host):
+    cp, _ = cupy_runtime
+    point = np.array([[0.3, 0.2, 0]])
+    k = 2 * np.pi * host
+    q = np.array([0.23, -0.17])
+    reference = ewald_structural_sums_2d_batch(
+        lmax_struct=4,
+        k=k,
+        destinations=point,
+        source=np.zeros(3),
+        lattice=RectangularLattice2D(1.6, 1.4),
+        k_parallel=q,
+        eta=1.2,
+        real_shells=3,
+        reciprocal_shells=3,
+    )
+    # k*r, eta*r and the Bloch phase are unchanged. The extreme units expose
+    # separately formed k powers even at this ordinary structural degree eight.
+    for scale in (1, 1e-45, 1e45):
+        workspace = CupyEwaldShellWorkspace(
+            cupy=cp,
+            lattice=RectangularLattice2D(1.6 * scale, 1.4 * scale),
+            k=k / scale,
+            k_parallel=q / scale,
+            eta=1.2 / scale,
+        )
+        actual = ewald_cupy_module.ewald_structural_sums_2d_fixed_cupy(
+            relative_source_minus_destination=cp.asarray(-point * scale),
+            lmax_struct=4,
+            workspace=workspace,
+            real_shell_count=3,
+            reciprocal_shell_count=3,
+        )
+        np.testing.assert_allclose(
+            cp.asnumpy(actual), reference, rtol=2e-10, atol=2e-12 * np.max(abs(reference))
+        )
+
+
+@pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
+def test_shifted_ewald_routing_is_independent_of_coordinate_units(cupy_runtime, host):
+    cp, _ = cupy_runtime
+    points = np.array([[50.0, -70.0, 1e-4], [160.0, 40.0, -2e-4], [75.0, 35.0, 0]])
+    k, q, eta = 2 * np.pi * host / 550, np.array([4e-4, -2e-4]), 4e-3
+    reference = ewald_structural_sums_2d_batch(
+        lmax_struct=2,
+        k=k,
+        destinations=points,
+        source=np.zeros(3),
+        lattice=RectangularLattice2D(900, 850),
+        k_parallel=q,
+        eta=eta,
+        real_shells=2,
+        reciprocal_shells=2,
+    )
+    for scale in (1, 1e-9, 1e3):
+        workspace = CupyEwaldShellWorkspace(
+            cupy=cp,
+            lattice=RectangularLattice2D(900 * scale, 850 * scale),
+            k=k / scale,
+            k_parallel=q / scale,
+            eta=eta / scale,
+        )
+        actual = ewald_cupy_module.ewald_structural_sums_2d_fixed_cupy(
+            relative_source_minus_destination=cp.asarray(-points * scale),
+            lmax_struct=2,
+            workspace=workspace,
+            real_shell_count=2,
+            reciprocal_shell_count=2,
+        )
+        np.testing.assert_allclose(cp.asnumpy(actual), reference, rtol=2e-10, atol=2e-12)
+
+
 @pytest.mark.parametrize("method", ("ewald", "rayleigh"))
 def test_periodic_cupy_complex_host_simulation_matches_numpy(
     cupy_runtime: tuple[Any, Any],
