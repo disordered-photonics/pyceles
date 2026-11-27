@@ -14,6 +14,9 @@ multiple-scattering literature and ideas demonstrated in earlier implementations
 
 ## Other T-matrix related references
 
+- Wang et al., *An effective and efficient algorithm for the Wigner rotation
+  matrix at high angular momenta*, Phys. Rev. C 106 (2022) 054320.
+  https://doi.org/10.1103/PhysRevC.106.054320
 - Asadova et al., *T-matrix representation of optical scattering response:
   Suggestion for a data format*, JQSRT 333 (2025) 109310.
   https://doi.org/10.1016/j.jqsrt.2024.109310

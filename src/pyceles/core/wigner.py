@@ -1,13 +1,14 @@
 """Wigner angular-momentum coefficients used by translation and rotation kernels.
 
-This is a CPU-first, deterministic implementation intended for **precompute** use.
-For CELES-style translation tables, we only need small (lmax ~ O(10)) values but
-we need them to be numerically stable.
+This deterministic CPU implementation is used during preparation. Translation
+tables generally have moderate degree; local field/gradient reception also
+couples high-degree native responses to fixed receiving ranks one and two.
 
 Implementation notes
 --------------------
-- Uses a Racah-style summation with log-factorials via SciPy `gammaln` for
-  `wigner_3j`.
+- Uses balanced log-factorial Racah terms and compensated summation for
+  `wigner_3j`, without separately reconstructing a potentially overflowing
+  factorial prefactor.
 - `wigner_3j` is cached with `functools.cache` because translation-table calls
   revisit a constrained integer domain.
 - `wigner_d` stays uncached here; rotation matrices cache at the block level
@@ -20,7 +21,7 @@ import math
 from functools import cache
 
 import numpy as np
-from scipy.special import gammaln
+from scipy.special import eval_jacobi
 
 
 def _triangle(l1: int, l2: int, l3: int) -> bool:
@@ -28,17 +29,12 @@ def _triangle(l1: int, l2: int, l3: int) -> bool:
     return abs(l1 - l2) <= l3 <= (l1 + l2)
 
 
-def _gammaln(x: float) -> float:
-    """Scalar wrapper around `scipy.special.gammaln`."""
-    return float(gammaln(x))
-
-
 def _log_factorial(n: int) -> float:
     """Return `log(n!)` for non-negative integer `n`."""
 
     if n < 0:
         raise ValueError("factorial arguments must be non-negative")
-    return _gammaln(n + 1.0)
+    return math.lgamma(n + 1)
 
 
 # NOTE:
@@ -99,7 +95,8 @@ def wigner_3j(l1: int, l2: int, l3: int, m1: int, m2: int, m3: int) -> float:
     if kmin > kmax:
         return 0.0
 
-    s = 0.0
+    terms = []
+    log_prefactor = log_delta + log_m
     for k in range(kmin, kmax + 1):
         denom_args = [
             k,
@@ -113,20 +110,20 @@ def wigner_3j(l1: int, l2: int, l3: int, m1: int, m2: int, m3: int) -> float:
             continue
         log_denom = sum(_log_factorial(arg) for arg in denom_args)
         sign = -1.0 if (k % 2) else 1.0
-        s += sign * np.exp(-log_denom)
+        # Combine factorial scales before exponentiation. The separately
+        # reconstructed prefactor can overflow even for a bounded 3j symbol.
+        terms.append(sign * math.exp(log_prefactor - log_denom))
 
-    if s == 0.0:
-        return 0.0
-
-    return float(phase * np.exp(log_delta + log_m) * s)
+    return phase * math.fsum(terms)
 
 
 def wigner_d(l: int, m: int, m_prime: int, beta: float) -> float:
     """Return the real Wigner small-`d` coefficient `d^l_{m,m'}(beta)`.
 
-    This closed-form sum follows the CELES/SMUTHI phase convention used by the
-    SVWF rotation layer and is faster than the equivalent recurrence in the
-    moderate-`lmax` regime targeted by `pyceles`.
+    A Jacobi polynomial avoids the large alternating factorial sum. Combine
+    the factorial normalization and half-angle powers before exponentiation;
+    the SVWF rotation layer supplies its own basis-phase conversion. The
+    polynomial form is Eq. 10 of Wang et al., Phys. Rev. C 106, 054320 (2022).
     """
 
     l = int(l)
@@ -138,33 +135,24 @@ def wigner_d(l: int, m: int, m_prime: int, beta: float) -> float:
     if abs(m) > l or abs(m_prime) > l:
         return 0.0
 
-    k_min = max(0, m - m_prime)
-    k_max = min(l + m, l - m_prime)
-    if k_min > k_max:
-        return 0.0
-
-    prefactor = math.sqrt(
-        math.factorial(l + m)
-        * math.factorial(l - m)
-        * math.factorial(l + m_prime)
-        * math.factorial(l - m_prime)
+    mu, nu = abs(m - m_prime), abs(m + m_prime)
+    degree = l - max(abs(m), abs(m_prime))
+    log_scale = 0.5 * (
+        math.lgamma(degree + 1)
+        - math.lgamma(degree + mu + 1)
+        + math.lgamma(degree + mu + nu + 1)
+        - math.lgamma(degree + nu + 1)
     )
     c_half = math.cos(0.5 * beta)
     s_half = math.sin(0.5 * beta)
-
-    total = 0.0
-    for k in range(k_min, k_max + 1):
-        denom = (
-            math.factorial(l + m - k)
-            * math.factorial(k)
-            * math.factorial(m_prime - m + k)
-            * math.factorial(l - m_prime - k)
-        )
-        pow_c = 2 * l + m - m_prime - 2 * k
-        pow_s = m_prime - m + 2 * k
-        total += ((-1) ** k) * (prefactor / denom) * (c_half**pow_c) * (s_half**pow_s)
-
-    return float(total)
+    for base, power in ((s_half, mu), (c_half, nu)):
+        if power:
+            if base == 0:
+                return 0.0
+            log_scale += power * math.log(abs(base))
+    phase = -1.0 if max(m - m_prime, 0) % 2 else 1.0
+    phase *= math.copysign(1, s_half) ** mu * math.copysign(1, c_half) ** nu
+    return float(phase * math.exp(log_scale) * eval_jacobi(degree, mu, nu, math.cos(beta)))
 
 
 def wigner_D(l: int, m: int, m_prime: int, alpha: float, beta: float, gamma: float) -> complex:

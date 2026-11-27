@@ -101,6 +101,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and near-field showcase plotting. Particle-centre fields use analytic limits.
 
 ### Fixed
+- Wigner coefficients balance factorial scales before exponentiation, and
+  SVWF rotations use Jacobi polynomials to avoid alternating-sum cancellation
+  and intermediate overflow at higher angular orders.
 - Gaussian source constructors consistently validate wavelength, width, angles,
   and amplitude. `GaussianBeam` defaults to a finite width of 2000 and rejects
   infinite widths; plane-wave illumination uses `PlaneWave`.
