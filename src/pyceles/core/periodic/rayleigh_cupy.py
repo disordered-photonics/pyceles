@@ -8,10 +8,11 @@ from typing import Any
 import numpy as np
 
 from pyceles._optional import import_cupy
-from pyceles.core.indexing import index_vswf
+from pyceles.core.indexing import n_modes
 from pyceles.core.periodic.rayleigh import (
     RayleighPlan,
     _cartesian_xy_z_layout,
+    _rayleigh_destination_tables,
     resolve_rayleigh_mode_chunk_size,
 )
 
@@ -777,14 +778,18 @@ def apply_rayleigh_far_to_points_cupy(
     points: Any,
     *,
     cupy: Any,
+    receiving_lmax: int = 1,
 ) -> Any:
-    """Return far-source point-local regular ``l=1`` coefficients on the GPU.
+    """Return far-source regular coefficients at an independent receiving order.
 
     Complete Cartesian ``XY x Z`` point sets use a compact path: the delayed
     Rayleigh scan is evaluated only on unique z coordinates, lateral phases
     only on unique xy coordinates, and the two are recombined with GEMM.
     Arbitrary point clouds retain the original point-wise implementation.
     """
+    if receiving_lmax < 1:
+        raise ValueError("receiving_lmax must be positive")
+    output_modes = n_modes(receiving_lmax)
     coeff_raw = cupy.asarray(coeffs)
     squeezed = int(coeff_raw.ndim) == 2
     if squeezed:
@@ -803,7 +808,7 @@ def apply_rayleigh_far_to_points_cupy(
     n_rhs = int(coeff_arr.shape[2])
     dtype = np.dtype(plan.source_tables.dtype)
     if n_points == 0:
-        empty = cupy.zeros((0, 6, n_rhs), dtype=dtype)
+        empty = cupy.zeros((0, output_modes, n_rhs), dtype=dtype)
         return empty[:, :, 0] if squeezed else empty
 
     reciprocal = cupy.asarray(plan.reciprocal_xy, dtype=cupy.float64)
@@ -811,19 +816,12 @@ def apply_rayleigh_far_to_points_cupy(
     coeff_sorted = cupy.asarray(coeff_arr[source_order], dtype=dtype)
     source_phase_all = cupy.asarray(plan.sorted_xy_phase, dtype=dtype)
     source_tables = cupy.asarray(plan.source_tables, dtype=dtype)
-    destination_tables = cupy.asarray(plan.destination_tables, dtype=dtype)
     gamma_all = cupy.asarray(plan.gamma, dtype=cupy.complex128)
     weights = cupy.asarray(plan.weights, dtype=dtype)
     source_z = cupy.asarray(plan.sorted_z, dtype=cupy.float64)
-    l1_indices = cupy.asarray(
-        [index_vswf(1, m, tau, plan.lmax) for tau in (1, 2) for m in (-1, 0, 1)],
-        dtype=cupy.int64,
-    )
-    # The six destination l=1 rows are invariant across point batches and
-    # reciprocal chunks. Gather them once instead of allocating one take()
-    # result for every direction/chunk pair below.
-    destination_l1_tables = cupy.ascontiguousarray(
-        cupy.take(destination_tables, l1_indices, axis=-1)
+    # Receiver tables are independent of point batches and reciprocal chunks.
+    destination_tables = cupy.ascontiguousarray(
+        cupy.asarray(_rayleigh_destination_tables(plan, receiving_lmax), dtype=dtype)
     )
 
     layout = _cartesian_xy_z_layout(pts_np)
@@ -833,13 +831,12 @@ def apply_rayleigh_far_to_points_cupy(
         n_z = int(z_unique.size)
         xy_cp = cupy.asarray(xy_unique, dtype=cupy.float64)
         z_cp = cupy.asarray(z_unique, dtype=cupy.float64)
-        y_grid = cupy.zeros((n_z, n_xy, 6, n_rhs), dtype=dtype)
-        # Account for both the two-polarization incoming scan and the projected
-        # six-mode table when sizing a reciprocal chunk.
+        y_grid = cupy.zeros((n_z, n_xy, output_modes, n_rhs), dtype=dtype)
+        # Account for both the two-polarization scan and the receiving modes.
         chunk = resolve_rayleigh_mode_chunk_size(
             n_modes_reciprocal=plan.n_modes_reciprocal,
             n_particles=int(coeff_arr.shape[0]),
-            n_destinations=max(1, 4 * n_z),
+            n_destinations=max(1, (1 + (output_modes + 1) // 2) * n_z),
             n_phase_rows=n_xy,
             n_rhs=n_rhs,
             dtype=dtype,
@@ -870,19 +867,19 @@ def apply_rayleigh_far_to_points_cupy(
                     upward=upward,
                     cupy=cupy,
                 )
-                destination_l1 = destination_l1_tables[direction, start:stop]
+                destination = destination_tables[direction, start:stop]
                 projected = cupy.einsum(
                     "qpm,zqpr->zqmr",
-                    destination_l1,
+                    destination,
                     incoming,
                     optimize=True,
                 )
                 projected *= weight[None, :, None, None]
                 projected_rows = cupy.ascontiguousarray(projected.transpose(0, 2, 3, 1)).reshape(
-                    n_z * 6 * n_rhs, q_count
+                    n_z * output_modes * n_rhs, q_count
                 )
                 contribution = projected_rows @ destination_phase.T
-                y_grid += contribution.reshape(n_z, 6, n_rhs, n_xy).transpose(0, 3, 1, 2)
+                y_grid += contribution.reshape(n_z, output_modes, n_rhs, n_xy).transpose(0, 3, 1, 2)
                 del source, incoming, projected, projected_rows, contribution
         z_inverse_cp = cupy.asarray(z_inverse, dtype=cupy.int64)
         xy_inverse_cp = cupy.asarray(xy_inverse, dtype=cupy.int64)
@@ -893,7 +890,7 @@ def apply_rayleigh_far_to_points_cupy(
     destination_inverse = np.empty_like(destination_order)
     destination_inverse[destination_order] = np.arange(n_points, dtype=np.int64)
     pts_sorted = cupy.asarray(pts_np[destination_order], dtype=cupy.float64)
-    y_sorted = cupy.zeros((n_points, 6, n_rhs), dtype=dtype)
+    y_sorted = cupy.zeros((n_points, output_modes, n_rhs), dtype=dtype)
     chunk = resolve_rayleigh_mode_chunk_size(
         n_modes_reciprocal=plan.n_modes_reciprocal,
         n_particles=int(coeff_arr.shape[0]),
@@ -926,10 +923,10 @@ def apply_rayleigh_far_to_points_cupy(
                 upward=upward,
                 cupy=cupy,
             )
-            destination_l1 = destination_l1_tables[direction, start:stop]
+            destination = destination_tables[direction, start:stop]
             y_sorted += cupy.einsum(
                 "qpm,dqpr,dq,q->dmr",
-                destination_l1,
+                destination,
                 incoming,
                 destination_phase,
                 weights[start:stop],

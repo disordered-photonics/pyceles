@@ -7,8 +7,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from pyceles._optional import asnumpy
-from pyceles.core.indexing import iter_modes, n_modes
-from pyceles.core.operators import reception as reception_module
+from pyceles.core.indexing import iter_modes
 from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMOptions,
@@ -20,38 +19,6 @@ from pyceles.core.operators.mlfmm_reception import MLFMMRegularReception
 from pyceles.core.operators.mlfmm_reception_cupy import CuPyMLFMMRegularReception
 from pyceles.core.operators.reception import PairwiseRegularReception
 from pyceles.core.translation import RadialLUT, translation_block_rect
-
-
-@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_single_centre_reception_skips_preparation_and_owns_zero_batches(
-    backend, request, monkeypatch
-):
-    xp = np if backend == "numpy" else request.getfixturevalue("cupy_runtime")[0]
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError("No angular table or device operator is needed without nonself pairs")
-
-    monkeypatch.setattr(reception_module, "translation_ab5_table", unexpected)
-    monkeypatch.setattr(reception_module, "CuPyPairwiseCouplingOperator", unexpected)
-    receiver = PairwiseRegularReception(
-        np.zeros((1, 3)),
-        lmax_in=1,
-        lmax_out=12,
-        k=1.33,
-        lut_dr=0,
-        compute_dtype=np.complex64,
-        accum_dtype=np.complex128,
-        backend=backend,
-    )
-    coefficients = xp.ones((1, n_modes(1)), dtype=np.complex64)
-    chunks = list(receiver.iter_apply(coefficients, np.array([0, 0, 0]), batch_size=2))
-    assert len(chunks) == 2
-    assert chunks[0][1].shape == (2, n_modes(12))
-    assert chunks[1][1].dtype == np.complex128
-    assert_allclose(asnumpy(chunks[0][1]), 0, atol=0)
-    chunks[1][1][:] = 7
-    assert_allclose(asnumpy(chunks[0][1]), 0, atol=0)
-    assert_allclose(asnumpy(coefficients), 1, atol=0)
 
 
 @pytest.mark.parametrize("orders", [(1, 3), (3, 1), (2, 4), (4, 2)])

@@ -275,8 +275,8 @@ def apply_periodic_reception_cupy(
 ) -> np.ndarray:
     """Return rectangular regular reception using existing Ewald/Rayleigh kernels.
 
-    Point-local receiving order one retains plane synthesis and Rayleigh scans.
-    Higher-order reception uses bounded Ewald source batches. Inputs survive
+    Rayleigh scans support arbitrary regular receiving orders. Exact near
+    reception uses bounded Ewald source batches. Inputs survive
     subsequent calls and the returned NumPy array owns its values.
     It uses explicit shell ranges when supplied, otherwise a centralized
     one-shot shell resolver chooses fixed ranges compatible with the NumPy
@@ -327,9 +327,6 @@ def apply_periodic_reception_cupy(
         result = np.asarray(cp.asnumpy(values), dtype=accum_dtype)
         result *= point_phase
         return result
-
-    if lmax_out != 1:
-        method = "ewald"
 
     point_batch_size = max(1, int(point_batch_size))
     if source_batch_size is None:
@@ -387,12 +384,14 @@ def apply_periodic_reception_cupy(
             periodic=periodic,
             k_parallel=k_parallel,
             dtype=accum_dtype,
+            receiving_lmax=lmax_out,
         )
         local_cp = apply_rayleigh_far_to_points_cupy(
             plan,
             coeff_arr,
             pts,
             cupy=cp,
+            receiving_lmax=lmax_out,
         ).astype(accum_dtype_cp, copy=False)
         _indptr, destination_indices, source_indices = near_point_source_csr(
             pts,
@@ -481,7 +480,10 @@ def apply_periodic_reception_cupy(
         )
         plane_groups: list[tuple[float, np.ndarray, np.ndarray]] = []
         fast_destinations = np.zeros((pts.shape[0],), dtype=bool)
-        if rayleigh_z_cut is not None:
+        # Plane synthesis retains the cached point-local source projection.
+        # Higher-order receiving fields keep projection within pair batches
+        # instead of materializing all source-by-structural-by-mode entries.
+        if rayleigh_z_cut is not None and source_projection_cp is not None:
             for plane_z, destination_group in _repeated_horizontal_planes(pts):
                 near_sources = np.flatnonzero(
                     np.abs(pos[:, 2] - float(plane_z)) <= float(rayleigh_z_cut)

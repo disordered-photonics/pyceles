@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Time-averaged optical force and torque on selected particles, with reusable
+  preparation, torque origins and explicit SI conversion. Finite pairwise/MLFMM
+  and periodic Ewald/Rayleigh support NumPy and CuPy; finite periodic image sums
+  use NumPy. Loads use Minkowski stress, with actual native spherical boundaries
+  in absorbing hosts and explicit material/combined scopes for enclosed emitters.
 - MLFMM exposes independent angular interpolation width and grid refinement
   controls without changing the modal or Hankel truncation order.
 

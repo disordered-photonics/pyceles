@@ -291,6 +291,7 @@ class RayleighPlan:
     """Reusable reciprocal-mode and multipole projection tables."""
 
     lmax: int
+    k: complex
     gamma: Array
     reciprocal_xy: Array
     sorted_xy_phase: Array
@@ -376,6 +377,7 @@ def build_rayleigh_plan(
     inverse_order[sort_order] = np.arange(sort_order.size, dtype=index_dtype)
     return RayleighPlan(
         lmax=lmax_i,
+        k=k_value,
         gamma=np.asarray(gamma, dtype=np.complex128),
         reciprocal_xy=np.asarray(q, dtype=float),
         sorted_xy_phase=np.asarray(xy_phase[sort_order], dtype=ctype),
@@ -388,6 +390,51 @@ def build_rayleigh_plan(
         z_cut=float(z_cut),
         half_width=int(half_width),
     )
+
+
+def _rayleigh_destination_tables(plan: RayleighPlan, receiving_lmax: int) -> Array:
+    """Receive existing reciprocal waves at an independent regular order.
+
+    Reuse source-order tables when possible. A higher receiving order builds
+    only its dagger transformations; source aggregation and the reciprocal
+    modes of the prepared plan remain unchanged.
+    """
+    if receiving_lmax < 1:
+        raise ValueError("receiving_lmax must be positive")
+    if receiving_lmax <= plan.lmax:
+        indices = np.asarray(
+            [
+                index_vswf(degree, m, tau, plan.lmax)
+                for tau, degree, m, _ in iter_modes(receiving_lmax)
+            ],
+            dtype=np.int64,
+        )
+        return np.take(plan.destination_tables, indices, axis=-1)
+    rho = np.linalg.norm(plan.reciprocal_xy, axis=1)
+    alpha = np.arctan2(plan.reciprocal_xy[:, 1], plan.reciprocal_xy[:, 0])
+    destination = np.empty(
+        (2, plan.n_modes_reciprocal, 2, n_modes(receiving_lmax)), dtype=np.complex128
+    )
+    mode_m = np.asarray([m for _, _, m, _ in iter_modes(receiving_lmax)])
+    for direction_index, direction in enumerate((1.0, -1.0)):
+        pi, tau = spherical_functions_trigon(
+            direction * plan.gamma / plan.k, rho / plan.k, receiving_lmax, xp=np
+        )
+        for tau_mode, degree, m, mode_index in iter_modes(receiving_lmax):
+            for polarization in (1, 2):
+                destination[direction_index, :, polarization - 1, mode_index] = (
+                    transformation_coefficients(
+                        pi,
+                        tau,
+                        tau_mode,
+                        degree,
+                        m,
+                        polarization,
+                        dagger=True,
+                    )
+                )
+    destination *= np.exp(-1j * alpha[:, None] * mode_m[None, :])[None, :, None, :]
+    return np.asarray(destination, dtype=plan.destination_tables.dtype)
 
 
 def rayleigh_structural_sums_2d_batch(
@@ -530,6 +577,7 @@ def prepare_rayleigh_plan(
     periodic: PeriodicSpec,
     k_parallel: npt.ArrayLike,
     dtype: npt.DTypeLike,
+    receiving_lmax: int | None = None,
 ) -> RayleighPlan:
     """Resolve hybrid-policy defaults and build one reusable Rayleigh plan."""
     options = periodic.options
@@ -542,7 +590,7 @@ def prepare_rayleigh_plan(
         lattice=periodic.lattice,
         k=complex(k),
         k_parallel=k_parallel,
-        lmax=int(lmax),
+        lmax=max(int(lmax), int(lmax if receiving_lmax is None else receiving_lmax)),
         z_cut=z_cut,
         tolerance=float(options.shell_tolerance),
         max_shells=int(options.max_shells),
@@ -822,14 +870,19 @@ def apply_rayleigh_far_to_points_numpy(
     plan: RayleighPlan,
     coeffs: npt.ArrayLike,
     points: npt.ArrayLike,
+    *,
+    receiving_lmax: int = 1,
 ) -> Array:
-    """Return far-source point-local regular ``l=1`` coefficients.
+    """Return far-source regular coefficients at an independent receiving order.
 
     Complete Cartesian ``XY x Z`` point sets share the same compact
     factorization as the CuPy path: one delayed scan on unique z values, one
     lateral phase table on unique xy values, and a dense matrix product for
     recombination. Arbitrary point clouds retain the point-wise reference path.
     """
+    if receiving_lmax < 1:
+        raise ValueError("receiving_lmax must be positive")
+    output_modes = n_modes(receiving_lmax)
     coeff_raw = np.asarray(coeffs)
     squeezed = coeff_raw.ndim == 2
     if squeezed:
@@ -847,26 +900,22 @@ def apply_rayleigh_far_to_points_numpy(
     n_points = int(pts.shape[0])
     n_rhs = int(coeff_arr.shape[2])
     if n_points == 0:
-        empty = np.zeros((0, 6, n_rhs), dtype=plan.source_tables.dtype)
+        empty = np.zeros((0, output_modes, n_rhs), dtype=plan.source_tables.dtype)
         return empty[:, :, 0] if squeezed else empty
 
     coeff_sorted = np.asarray(coeff_arr[plan.sort_order], dtype=plan.source_tables.dtype)
-    l1_indices = np.asarray(
-        [index_vswf(1, m, tau, plan.lmax) for tau in (1, 2) for m in (-1, 0, 1)],
-        dtype=np.int64,
-    )
-    destination_l1 = np.take(plan.destination_tables, l1_indices, axis=-1)
+    destination_tables = _rayleigh_destination_tables(plan, receiving_lmax)
 
     layout = _cartesian_xy_z_layout(pts)
     if layout is not None:
         xy_unique, z_unique, xy_inverse, z_inverse = layout
         n_xy = int(xy_unique.shape[0])
         n_z = int(z_unique.size)
-        y_grid = np.zeros((n_z, n_xy, 6, n_rhs), dtype=plan.source_tables.dtype)
+        y_grid = np.zeros((n_z, n_xy, output_modes, n_rhs), dtype=plan.source_tables.dtype)
         chunk = resolve_rayleigh_mode_chunk_size(
             n_modes_reciprocal=plan.n_modes_reciprocal,
             n_particles=coeff_arr.shape[0],
-            n_destinations=max(1, 4 * n_z),
+            n_destinations=max(1, (1 + (output_modes + 1) // 2) * n_z),
             n_phase_rows=n_xy,
             n_rhs=n_rhs,
             dtype=coeff_sorted.dtype,
@@ -898,16 +947,16 @@ def apply_rayleigh_far_to_points_numpy(
                 )
                 projected = np.einsum(
                     "qpm,zqpr->zqmr",
-                    destination_l1[direction, start:stop],
+                    destination_tables[direction, start:stop],
                     incoming,
                     optimize=True,
                 )
                 projected *= weight[None, :, None, None]
                 projected_rows = np.ascontiguousarray(projected.transpose(0, 2, 3, 1)).reshape(
-                    n_z * 6 * n_rhs, q_count
+                    n_z * output_modes * n_rhs, q_count
                 )
                 contribution = projected_rows @ destination_phase.T
-                y_grid += contribution.reshape(n_z, 6, n_rhs, n_xy).transpose(0, 3, 1, 2)
+                y_grid += contribution.reshape(n_z, output_modes, n_rhs, n_xy).transpose(0, 3, 1, 2)
                 del source, incoming, projected, projected_rows, contribution
         y = y_grid[z_inverse, xy_inverse]
         return cast(Array, y[:, :, 0] if squeezed else y)
@@ -921,7 +970,7 @@ def apply_rayleigh_far_to_points_numpy(
         destination_order.size, dtype=destination_index_dtype
     )
     pts_sorted = pts[destination_order]
-    y_sorted = np.zeros((n_points, 6, n_rhs), dtype=plan.source_tables.dtype)
+    y_sorted = np.zeros((n_points, output_modes, n_rhs), dtype=plan.source_tables.dtype)
     chunk = resolve_rayleigh_mode_chunk_size(
         n_modes_reciprocal=plan.n_modes_reciprocal,
         n_particles=coeff_arr.shape[0],
@@ -956,7 +1005,7 @@ def apply_rayleigh_far_to_points_numpy(
             )
             y_sorted += np.einsum(
                 "qpm,dqpr,dq,q->dmr",
-                destination_l1[direction, start:stop],
+                destination_tables[direction, start:stop],
                 incoming,
                 destination_phase,
                 weight,

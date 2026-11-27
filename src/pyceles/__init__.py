@@ -52,6 +52,12 @@ from pyceles.postprocessing.farfield import (
     compute_periodic_outgoing_amplitudes,
     periodic_outgoing_flux,
 )
+from pyceles.postprocessing.mechanics import (
+    OpticalForceTorque,
+    PreparedForceTorque,
+    compute_force_torque,
+    prepare_force_torque,
+)
 from pyceles.postprocessing.nearfield import (
     ElectricFieldComponents,
     NearFieldSlice,
@@ -96,6 +102,7 @@ __all__ = [
     "MultiSourceResult",
     "MultiSourceSolveResult",
     "NearFieldSlice",
+    "OpticalForceTorque",
     "PECSphere",
     "Particle",
     "ParticleCollection",
@@ -108,6 +115,7 @@ __all__ = [
     "PolarizationResult",
     "PowerBalance",
     "PowerFluxDecomposition",
+    "PreparedForceTorque",
     "RectangularLattice2D",
     "ResultRetention",
     "SLMSource",
@@ -124,6 +132,7 @@ __all__ = [
     "compute_dipole_reaction_field",
     "compute_dipole_source_work",
     "compute_electric_field",
+    "compute_force_torque",
     "compute_near_field",
     "compute_near_field_slice",
     "compute_periodic_near_field",
@@ -140,6 +149,7 @@ __all__ = [
     "pec_spheres_from_arrays",
     "periodic_outgoing_flux",
     "postprocessing",
+    "prepare_force_torque",
     "print_logo",
     "project_source_basis_to_svwf",
     "project_source_to_svwf",

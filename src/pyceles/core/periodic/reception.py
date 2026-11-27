@@ -56,8 +56,8 @@ def apply_periodic_reception(
     ``exclude_self`` removes only a coincident reference-cell source; it never
     removes its other images. Coordinates are reduced to a common cell before
     finite-image summation, with source and receiver Bloch phases restored.
-    Ewald supplies rectangular reception also for a Rayleigh solve: source
-    setup and sparse interior diagnostics do not require a second scan plan.
+    Rayleigh reception retains its reciprocal scans at arbitrary receiving
+    order; its exact near band uses the same rectangular Ewald contractions.
     """
     if backend not in {"numpy", "cupy"}:
         raise ValueError("backend must be 'numpy' or 'cupy'")
@@ -117,7 +117,7 @@ def apply_periodic_reception(
     )
     options = periodic.options
     far_plan = None
-    if options.method == "rayleigh" and lmax_out == 1:
+    if options.method == "rayleigh":
         from .rayleigh import apply_rayleigh_far_to_points_numpy, prepare_rayleigh_plan
 
         far_plan = prepare_rayleigh_plan(
@@ -128,8 +128,11 @@ def apply_periodic_reception(
             circumscribing_radii=circumscribing_radii,
             k_parallel=k_parallel,
             dtype=accum_dtype,
+            receiving_lmax=lmax_out,
         )
-        result += apply_rayleigh_far_to_points_numpy(far_plan, coeffs, points)
+        result += apply_rayleigh_far_to_points_numpy(
+            far_plan, coeffs, points, receiving_lmax=lmax_out
+        )
     near_offsets = near_destinations = None
     if far_plan is not None:
         from .rayleigh import near_point_source_csr

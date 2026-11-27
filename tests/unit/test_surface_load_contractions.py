@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from pyceles.core.indexing import n_modes
+from pyceles.core.indexing import index_vswf, n_modes
 from pyceles.core.optical_mechanics import (
     prepare_load_contractions,
     prepare_surface_load_contractions,
@@ -132,3 +132,64 @@ def test_variable_radii_share_angular_terms_and_keep_owned_results(backend, dtyp
     xp.testing.assert_array_equal(device_a, a)
     with pytest.raises(ValueError, match="one radius"):
         plan.apply(device_e, device_a, radii=radii[:1])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_device_coefficient_contractions_honor_accumulation_dtype_and_batching(cupy_runtime, dtype):
+    cupy, _ = cupy_runtime
+    rng = np.random.default_rng(23)
+    exciting = rng.normal(size=(2, n_modes(3))) + 1j * rng.normal(size=(2, n_modes(3)))
+    outgoing = 0.2 * (rng.normal(size=(2, n_modes(2))) + 1j * rng.normal(size=(2, n_modes(2))))
+    expected = prepare_load_contractions(2).apply(exciting, outgoing, k=4.0, n_medium=1.33)
+    maps = prepare_load_contractions(2, backend="cupy", accum_dtype=dtype)
+    device_e, device_a = cupy.asarray(exciting, dtype=dtype), cupy.asarray(outgoing, dtype=dtype)
+    actual = maps.apply(device_e, device_a, k=4.0, n_medium=1.33)
+    tolerance = 2e-6 if dtype == np.complex64 else 2e-13
+    for reference, result in zip(expected, actual, strict=True):
+        assert result.dtype == np.empty(0, dtype=dtype).real.dtype
+        assert_allclose(cupy.asnumpy(result), reference, rtol=tolerance, atol=tolerance * 1e-2)
+    assert_allclose(cupy.asnumpy(device_e), exciting.astype(dtype), rtol=0, atol=0)
+    assert_allclose(cupy.asnumpy(device_a), outgoing.astype(dtype), rtol=0, atol=0)
+
+
+def test_lossless_load_maps_obey_angular_momentum_and_vector_commutators():
+    maps = prepare_load_contractions(3)
+    rows = maps.outgoing_columns
+    angular = [operator[rows] for operator in maps.angular_momentum]
+    momentum = [operator[rows] for operator in maps.momentum]
+    for operator in (*angular, *momentum):
+        assert_allclose((operator - operator.conj().T).data, 0, atol=2e-14)
+    # J preserves angular degree, so the outgoing-order projection preserves
+    # the rotation algebra and K's vector transformation law.
+    for x, y, z in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        assert_allclose(
+            (angular[x] @ angular[y] - angular[y] @ angular[x] - 1j * angular[z]).data,
+            0,
+            atol=2e-14,
+        )
+        assert_allclose(
+            (angular[x] @ momentum[y] - momentum[y] @ angular[x] - 1j * momentum[z]).data,
+            0,
+            atol=2e-14,
+        )
+        assert_allclose((angular[x] @ momentum[x] - momentum[x] @ angular[x]).data, 0, atol=2e-14)
+
+
+def test_dipolar_load_uses_the_actual_quadrupolar_exciting_shell():
+    k, host = 4.0, 1.33
+    maps = prepare_load_contractions(1)
+    outgoing = np.zeros(n_modes(1), dtype=complex)
+    outgoing[index_vswf(1, 0, 2, 1)] = 1
+    exciting = np.zeros(n_modes(2), dtype=complex)
+    exciting[index_vswf(2, 0, 2, 2)] = 1j
+    # The adjacent vector-harmonic overlap is pi/sqrt(5); the regular and
+    # outgoing radial phases supply the sign. No particle response is needed.
+    force, torque = maps.apply(exciting, outgoing, k=k, n_medium=host)
+    expected = -np.pi * host**2 / (2 * k**2 * np.sqrt(5))
+    assert_allclose(force, [0, 0, expected], rtol=2e-15, atol=0)
+    assert_allclose(torque, 0, atol=0)
+    without_shell = maps.apply(np.zeros_like(exciting), outgoing, k=k, n_medium=host)
+    assert_allclose(without_shell[0], 0, atol=0)
+    with pytest.raises(ValueError, match=r"degree L\+1"):
+        maps.apply(np.zeros(n_modes(1)), outgoing, k=k, n_medium=host)
