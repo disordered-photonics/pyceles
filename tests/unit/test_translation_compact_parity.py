@@ -4,8 +4,10 @@ import numpy as np
 import pytest
 
 from pyceles.core.indexing import index_vswf, n_modes
-from pyceles.core.operators.mlfmm_cupy import _leaf_rect_pair_tables_and_ab
-from pyceles.core.operators.mode_metadata import mode_pair_p_range_tables
+from pyceles.core.operators.mode_metadata import (
+    mode_pair_p_range_tables,
+    rectangular_translation_data,
+)
 from pyceles.core.translation import _translation_ab5_compact_tables, translation_ab5_table
 
 
@@ -43,7 +45,7 @@ def test_rectangular_compact_tables_reconstruct_dense_reference(dtype, reverse) 
     in_modes = np.array([24, 7, 46], dtype=np.int32)
     if reverse:
         out_modes, in_modes = in_modes, out_modes
-    real, imag, offsets, starts, counts, _, _ = _leaf_rect_pair_tables_and_ab(
+    real, imag, offsets, starts, counts, _, _ = rectangular_translation_data(
         full_order=full_order,
         out_mode_indices=out_modes,
         in_mode_indices=in_modes,

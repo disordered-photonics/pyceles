@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import operator
 from dataclasses import dataclass
+from functools import cache
 from time import perf_counter
 from typing import Literal
 
@@ -14,11 +15,14 @@ from tqdm.auto import tqdm
 
 from pyceles.core.indexing import n_modes
 from pyceles.core.radial import passive_wavenumber, sph_hankel1
+from pyceles.core.spherical import legendre_normalized_trigon_scalar
 from pyceles.core.translation import (
     RadialLUT,
+    _mode_indices_within_larger_lmax,
+    _rectangular_radial_lut_from_base,
+    _translation_radial_values,
     translation_ab5_table,
     translation_block,
-    translation_block_rect,
 )
 
 from .base import CouplingOperator
@@ -44,7 +48,7 @@ from .mlfmm_partition import (
     uniform_box_coords,
     validate_leaf_size_floor,
 )
-from .mode_metadata import mode_reverse_m_indices
+from .mode_metadata import mode_reverse_m_indices, rectangular_translation_data
 
 MLFMMStage = Literal["direct", "single_level", "multilevel"]
 MLFMMLeafApplyMode = Literal["dense", "on_the_fly"]
@@ -1142,8 +1146,6 @@ def _build_leaf_box_maps(
             f"Unsupported leaf-map backend {leaf_map_backend!r}. Use 'numpy' or 'cupy'."
         )
 
-    full_order = max(int(lmax), int(box_order))
-    ab5 = translation_ab5_table(full_order, dtype=np.complex128)
     leaves = tuple(sorted(partition.leaves, key=lambda leaf: int(leaf.id)))
     n_leaves = len(leaves)
     aggregation_by_id: list[np.ndarray | None] = [None] * n_leaves
@@ -1151,19 +1153,15 @@ def _build_leaf_box_maps(
         leaf_id = int(leaf.id)
         leaf_center = np.asarray(leaf.center, dtype=float)
         particle_indices = np.asarray(leaf.particle_indices, dtype=np.int64)
-        agg_blocks = [
-            translation_block_rect(
-                int(box_order),
-                int(lmax),
-                k,
-                np.asarray(leaf_center - positions[int(pidx)], dtype=float),
-                ab5=ab5,
-                radial_lut=radial_lut,
-                family="interior",
-            )
-            for pidx in particle_indices
-        ]
-        aggregation_by_id[leaf_id] = np.hstack(agg_blocks).astype(dtype, copy=False)
+        agg_blocks = _leaf_translation_blocks_from_pair_deltas(
+            lmax_out=int(box_order),
+            lmax_in=int(lmax),
+            k=k,
+            pair_deltas=leaf_center - positions[particle_indices],
+            radial_lut=radial_lut,
+            dtype=dtype,
+        )
+        aggregation_by_id[leaf_id] = np.hstack(tuple(agg_blocks)).astype(dtype, copy=False)
     if any(agg is None for agg in aggregation_by_id):
         raise RuntimeError("Internal error: incomplete leaf aggregation build.")
     aggregation = tuple(
@@ -1223,8 +1221,6 @@ def _build_numpy_leaf_apply_groups_dense(
 
     positions_arr = np.asarray(positions, dtype=float).reshape(-1, 3)
     nmodes_in = int(n_modes(int(lmax)))
-    full_order = max(int(lmax), int(box_order))
-    ab5 = translation_ab5_table(full_order, dtype=np.complex128)
     groups: list[MLFMMLeafApplyGroup] = []
     for leaves in _group_leaves_by_occupancy(partition):
         occupancy = int(leaves[0].particle_indices.size)
@@ -1237,21 +1233,15 @@ def _build_numpy_leaf_apply_groups_dense(
         for local_idx, leaf in enumerate(leaves):
             particle_idx = np.asarray(leaf.particle_indices, dtype=np.int64).reshape(-1)
             particle_indices[local_idx] = particle_idx
-            agg_blocks = [
-                translation_block_rect(
-                    int(box_order),
-                    int(lmax),
-                    k,
-                    np.asarray(
-                        np.asarray(leaf.center, dtype=float) - positions_arr[int(pidx)], dtype=float
-                    ),
-                    ab5=ab5,
-                    radial_lut=radial_lut,
-                    family="interior",
-                )
-                for pidx in particle_idx
-            ]
-            aggregation[local_idx] = np.hstack(agg_blocks).astype(dtype, copy=False)
+            agg_blocks = _leaf_translation_blocks_from_pair_deltas(
+                lmax_out=int(box_order),
+                lmax_in=int(lmax),
+                k=k,
+                pair_deltas=np.asarray(leaf.center, dtype=float) - positions_arr[particle_idx],
+                radial_lut=radial_lut,
+                dtype=np.dtype(dtype),
+            )
+            aggregation[local_idx] = np.hstack(tuple(agg_blocks)).astype(dtype, copy=False)
         groups.append(
             MLFMMLeafApplyGroup(
                 occupancy=occupancy,
@@ -1301,6 +1291,39 @@ def _build_numpy_leaf_apply_groups_otf(
     return tuple(groups)
 
 
+@cache
+def _leaf_regular_translation_projection(
+    lmax_out: int, lmax_in: int
+) -> tuple[scipy.sparse.csr_matrix, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map regular angular/radial moments directly to rectangular mode pairs."""
+    full_order = max(lmax_out, lmax_in)
+    out_modes = np.asarray(_mode_indices_within_larger_lmax(lmax_out, full_order), dtype=np.int32)
+    in_modes = np.asarray(_mode_indices_within_larger_lmax(lmax_in, full_order), dtype=np.int32)
+    real, imag, offsets, starts, counts, m_out, m_in = rectangular_translation_data(
+        full_order=full_order,
+        out_mode_indices=out_modes,
+        in_mode_indices=in_modes,
+        out_dtype=np.dtype(np.complex128),
+    )
+    delta_m = (m_in[None, :] - m_out[:, None]).reshape(-1)
+    # Only parity-admissible p terms are stored. Zero-length mode pairs keep
+    # equal CSR pointers, without acquiring a neighbouring pair's coefficient.
+    degrees = np.repeat(starts, counts) + 2 * (np.arange(len(real)) - np.repeat(offsets, counts))
+    orders = np.repeat(np.abs(delta_m), counts)
+    columns = degrees * (degrees + 1) // 2 + orders
+    degree, order = np.tril_indices(2 * full_order + 1)
+    projection = scipy.sparse.csr_matrix(
+        (real + 1j * imag, columns, np.r_[offsets, len(real)]),
+        shape=(len(delta_m), len(degree)),
+    )
+    return projection, delta_m, degree, order, out_modes, in_modes
+
+
+def clear_caches() -> None:
+    """Release process-global MLFMM regular-translation projections."""
+    _leaf_regular_translation_projection.cache_clear()
+
+
 def _leaf_translation_blocks_from_pair_deltas(
     *,
     lmax_out: int,
@@ -1310,24 +1333,46 @@ def _leaf_translation_blocks_from_pair_deltas(
     radial_lut: RadialLUT | None,
     dtype: np.dtype,
 ) -> np.ndarray:
-    """Build rectangular interior translation blocks for grouped leaf pair deltas."""
+    """Build regular rectangular blocks without a square high-order ab5 table.
 
+    CPU and CUDA share the same compact coefficients. Geometry, normalized
+    Legendre values and radial samples retain the reference complex128 path
+    before the requested final storage cast.
+    """
+    lmax_out, lmax_in = int(lmax_out), int(lmax_in)
     pair_rows = np.asarray(pair_deltas, dtype=float).reshape(-1, 3)
-    full_order = max(int(lmax_out), int(lmax_in))
-    ab5 = translation_ab5_table(full_order, dtype=np.complex128)
-    blocks = [
-        translation_block_rect(
-            int(lmax_out),
-            int(lmax_in),
-            k,
-            np.asarray(delta, dtype=float),
-            ab5=ab5,
-            radial_lut=radial_lut,
-            family="interior",
+    full_order = max(lmax_out, lmax_in)
+    projection, delta_m, degrees, orders, out_modes, in_modes = (
+        _leaf_regular_translation_projection(lmax_out, lmax_in)
+    )
+    lut = radial_lut
+    if lut is not None and lut.lmax < full_order:
+        lut = _rectangular_radial_lut_from_base(
+            full_order, lut.k, float(lut.r_grid[-1]), lut.dr, lut.dtype.str
         )
-        for delta in pair_rows
-    ]
-    return np.asarray(blocks, dtype=dtype)
+    blocks = np.empty((len(pair_rows), len(out_modes), len(in_modes)), dtype=dtype)
+    for index, delta in enumerate(pair_rows):
+        radius = float(np.linalg.norm(delta))
+        if radius == 0:
+            blocks[index] = out_modes[:, None] == in_modes[None, :]
+            continue
+        ct = float(delta[2] / radius)
+        st = np.sqrt(max(0.0, 1.0 - ct * ct))
+        phi = float(np.arctan2(delta[1], delta[0]))
+        radial = _translation_radial_values(
+            full_order,
+            k,
+            radius,
+            out_dtype=np.dtype(np.complex128),
+            family="interior",
+            radial_lut=lut,
+        )
+        legendre = legendre_normalized_trigon_scalar(ct, st, 2 * full_order)
+        moments = legendre[degrees, orders] * radial[degrees]
+        values = projection @ moments
+        values *= np.exp(1j * phi * delta_m)
+        blocks[index] = values.reshape(len(out_modes), len(in_modes))
+    return blocks
 
 
 def _apply_reflection_to_channel_batches(
@@ -1672,6 +1717,7 @@ def build_single_level_mlfmm_operators(
     partition: MLFMMPartition,
     radial_lut: RadialLUT | None = None,
     box_order: int | None = None,
+    minimum_box_order: int | None = None,
     translator_order: int | None = None,
     accuracy_level: int = 3,
     order_additive: int = 2,
@@ -1702,6 +1748,8 @@ def build_single_level_mlfmm_operators(
         if box_order is None
         else int(box_order)
     )
+    if minimum_box_order is not None:
+        shared_box_order = max(shared_box_order, int(minimum_box_order))
     shared_translator_order = (
         int(shared_box_order) if translator_order is None else int(translator_order)
     )
@@ -1783,46 +1831,17 @@ def build_single_level_mlfmm_operators(
     )
 
 
-def apply_single_level_mlfmm(
+def _single_level_incoming_box(
     *,
     lmax: int,
     k: complex,
     positions: np.ndarray,
     x: np.ndarray,
     operators: MLFMMSingleLevelOperators,
-    radial_lut: RadialLUT | None = None,
-    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
-    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
-    far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
-    block_cache: dict[tuple[int, int], np.ndarray] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply exact leaf-near interactions and sampled single-level far interactions.
-
-    The return value keeps the exact near contribution separate from the
-    sampled far contribution so diagnostics can compare each piece directly
-    against pairwise references.
-    """
-
-    out_dtype = np.dtype(dtype)
-    if not operators.leaf_groups and (
-        len(operators.aggregation) == 0 or len(operators.receive) == 0
-    ):
-        raise RuntimeError(
-            "single-level MLFMM operators are missing reusable leaf apply data. "
-            "This operator was likely prepared for CuPy host-cache conversion only."
-        )
-    near_out_dtype = np.dtype(out_dtype if near_dtype is None else near_dtype)
-    far_out_dtype = np.dtype(out_dtype if far_dtype is None else far_dtype)
-    y_near = _exact_leaf_near_apply(
-        lmax=int(lmax),
-        k=k,
-        positions=np.asarray(positions, dtype=float),
-        x=np.asarray(x, dtype=near_out_dtype),
-        partition=operators.partition,
-        radial_lut=radial_lut,
-        dtype=near_out_dtype,
-        block_cache=block_cache,
-    )
+    radial_lut: RadialLUT | None,
+    far_out_dtype: np.dtype,
+) -> np.ndarray:
+    """Propagate solved-order outgoing coefficients to regular leaf box states."""
     if operators.leaf_groups:
         leaf_states = _aggregate_leaf_box_states(
             lmax=int(lmax),
@@ -1867,6 +1886,58 @@ def apply_single_level_mlfmm(
             incoming[leaf_id, 1],
         )
 
+    return incoming_box
+
+
+def apply_single_level_mlfmm(
+    *,
+    lmax: int,
+    k: complex,
+    positions: np.ndarray,
+    x: np.ndarray,
+    operators: MLFMMSingleLevelOperators,
+    radial_lut: RadialLUT | None = None,
+    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
+    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
+    far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
+    block_cache: dict[tuple[int, int], np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply exact leaf-near interactions and sampled single-level far interactions.
+
+    The return value keeps the exact near contribution separate from the
+    sampled far contribution so diagnostics can compare each piece directly
+    against pairwise references.
+    """
+
+    out_dtype = np.dtype(dtype)
+    if not operators.leaf_groups and (
+        len(operators.aggregation) == 0 or len(operators.receive) == 0
+    ):
+        raise RuntimeError(
+            "single-level MLFMM operators are missing reusable leaf apply data. "
+            "This operator was likely prepared for CuPy host-cache conversion only."
+        )
+    near_out_dtype = np.dtype(out_dtype if near_dtype is None else near_dtype)
+    far_out_dtype = np.dtype(out_dtype if far_dtype is None else far_dtype)
+    y_near = _exact_leaf_near_apply(
+        lmax=int(lmax),
+        k=k,
+        positions=np.asarray(positions, dtype=float),
+        x=np.asarray(x, dtype=near_out_dtype),
+        partition=operators.partition,
+        radial_lut=radial_lut,
+        dtype=near_out_dtype,
+        block_cache=block_cache,
+    )
+    incoming_box = _single_level_incoming_box(
+        lmax=int(lmax),
+        k=k,
+        positions=np.asarray(positions, dtype=float),
+        x=x,
+        operators=operators,
+        radial_lut=radial_lut,
+        far_out_dtype=far_out_dtype,
+    )
     if operators.leaf_groups:
         y_far = _receive_leaf_boxes_to_particles(
             lmax=int(lmax),
@@ -1896,6 +1967,7 @@ def build_multilevel_mlfmm_operators(
     partition: MLFMMPartition,
     radial_lut: RadialLUT | None = None,
     box_order: int | None = None,
+    minimum_box_order: int | None = None,
     accuracy_level: int = 3,
     order_additive: int = 2,
     interpolation_half_width: int = 2,
@@ -2002,6 +2074,8 @@ def build_multilevel_mlfmm_operators(
             if box_order is None
             else int(box_order)
         )
+        if minimum_box_order is not None:
+            level_box_order = max(level_box_order, int(minimum_box_order))
         level_grid_order = _angular_grid_order(level_box_order, angular_grid_factor)
         if level < hf_start_level or level > hf_end_level:
             directional = dummy_directional
@@ -2464,46 +2538,17 @@ def _apply_multilevel_mlfmm_adjoint(
     return y_near.reshape(-1), y_far.reshape(-1)
 
 
-def apply_multilevel_mlfmm(
+def _multilevel_incoming_box(
     *,
     lmax: int,
     k: complex,
     positions: np.ndarray,
     x: np.ndarray,
     operators: MLFMMMultilevelOperators,
-    radial_lut: RadialLUT | None = None,
-    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
-    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
-    far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
-    block_cache: dict[tuple[int, int], np.ndarray] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply exact leaf-near interactions and multilevel sampled far interactions.
-
-    The far field is assembled by upward transfer, same-level directional
-    translation, downward transfer, and leaf-local receive maps, while the
-    near field remains an exact leaf-partition correction.
-    """
-
-    out_dtype = np.dtype(dtype)
-    if not operators.leaf_groups and (
-        len(operators.aggregation) == 0 or len(operators.receive) == 0
-    ):
-        raise RuntimeError(
-            "multilevel MLFMM operators are missing reusable leaf apply data. "
-            "This operator was likely prepared for CuPy host-cache conversion only."
-        )
-    near_out_dtype = np.dtype(out_dtype if near_dtype is None else near_dtype)
-    far_out_dtype = np.dtype(out_dtype if far_dtype is None else far_dtype)
-    y_near = _exact_leaf_near_apply(
-        lmax=int(lmax),
-        k=k,
-        positions=np.asarray(positions, dtype=float),
-        x=np.asarray(x, dtype=near_out_dtype),
-        partition=operators.partition,
-        radial_lut=radial_lut,
-        dtype=near_out_dtype,
-        block_cache=block_cache,
-    )
+    radial_lut: RadialLUT | None,
+    far_out_dtype: np.dtype,
+) -> np.ndarray:
+    """Propagate solved-order outgoing coefficients to regular leaf box states."""
     outgoing = [
         np.zeros(
             (
@@ -2623,6 +2668,59 @@ def apply_multilevel_mlfmm(
             incoming[leaf_level][leaf_id, 1],
         )
 
+    return incoming_box
+
+
+def apply_multilevel_mlfmm(
+    *,
+    lmax: int,
+    k: complex,
+    positions: np.ndarray,
+    x: np.ndarray,
+    operators: MLFMMMultilevelOperators,
+    radial_lut: RadialLUT | None = None,
+    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
+    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
+    far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
+    block_cache: dict[tuple[int, int], np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply exact leaf-near interactions and multilevel sampled far interactions.
+
+    The far field is assembled by upward transfer, same-level directional
+    translation, downward transfer, and leaf-local receive maps, while the
+    near field remains an exact leaf-partition correction.
+    """
+
+    out_dtype = np.dtype(dtype)
+    if not operators.leaf_groups and (
+        len(operators.aggregation) == 0 or len(operators.receive) == 0
+    ):
+        raise RuntimeError(
+            "multilevel MLFMM operators are missing reusable leaf apply data. "
+            "This operator was likely prepared for CuPy host-cache conversion only."
+        )
+    near_out_dtype = np.dtype(out_dtype if near_dtype is None else near_dtype)
+    far_out_dtype = np.dtype(out_dtype if far_dtype is None else far_dtype)
+    y_near = _exact_leaf_near_apply(
+        lmax=int(lmax),
+        k=k,
+        positions=np.asarray(positions, dtype=float),
+        x=np.asarray(x, dtype=near_out_dtype),
+        partition=operators.partition,
+        radial_lut=radial_lut,
+        dtype=near_out_dtype,
+        block_cache=block_cache,
+    )
+    leaf_level = int(operators.leaf_level)
+    incoming_box = _multilevel_incoming_box(
+        lmax=int(lmax),
+        k=k,
+        positions=np.asarray(positions, dtype=float),
+        x=x,
+        operators=operators,
+        radial_lut=radial_lut,
+        far_out_dtype=far_out_dtype,
+    )
     if operators.leaf_groups:
         y_far = _receive_leaf_boxes_to_particles(
             lmax=int(lmax),
@@ -2658,6 +2756,7 @@ def prepare_mlfmm_coupling(
     show_progress: bool = False,
     leaf_map_backend: Literal["numpy", "cupy"] = "numpy",
     build_leaf_maps: bool = True,
+    minimum_box_order: int | None = None,
 ) -> CouplingOperator:
     """Prepare the native NumPy MLFMM coupling operator or direct fallback.
 
@@ -2748,6 +2847,7 @@ def prepare_mlfmm_coupling(
             accuracy_level=int(resolved_options.accuracy_level),
             order_additive=int(resolved_options.order_additive),
             angular_grid_factor=resolved_options.angular_grid_factor,
+            minimum_box_order=minimum_box_order,
             dtype=far_out_dtype,
             leaf_map_backend=leaf_backend_lit,
             build_leaf_maps=bool(build_leaf_maps),
@@ -2781,6 +2881,7 @@ def prepare_mlfmm_coupling(
         order_additive=int(resolved_options.order_additive),
         interpolation_half_width=resolved_options.interpolation_half_width,
         angular_grid_factor=resolved_options.angular_grid_factor,
+        minimum_box_order=minimum_box_order,
         dtype=far_out_dtype,
         leaf_map_backend=leaf_backend_lit,
         build_leaf_maps=bool(build_leaf_maps),
@@ -2820,6 +2921,7 @@ __all__ = [
     "box_order_rokhlin_like",
     "build_multilevel_mlfmm_operators",
     "build_single_level_mlfmm_operators",
+    "clear_caches",
     "estimate_rokhlin_order",
     "prepare_mlfmm_coupling",
     "resolve_mlfmm_plan",

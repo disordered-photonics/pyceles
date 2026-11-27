@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from functools import cache
 
 import numpy as np
@@ -161,49 +162,119 @@ def _mode_indices_within_larger_lmax(small_lmax: int, large_lmax: int) -> tuple[
     return tuple(index_vswf(l, m, tau, large) for tau, l, m, _ in iter_modes(small))
 
 
+def _translation_pair_coefficients(
+    tau1: int, l1: int, m1: int, tau2: int, l2: int, m2: int
+) -> Iterator[tuple[int, complex]]:
+    """Canonical source/destination angular coefficients at admissible degrees."""
+    phase = abs(m1 - m2) - abs(m1) - abs(m2) + l2 - l1
+    sign = -1.0 if (m1 - m2) % 2 else 1.0
+    pref = np.sqrt((2 * l1 + 1) * (2 * l2 + 1) / (2 * l1 * (l1 + 1) * l2 * (l2 + 1)))
+    for p in _translation_orders(tau1, l1, m1, tau2, l2, m2):
+        if tau1 == tau2:
+            factor = (l1 * (l1 + 1) + l2 * (l2 + 1) - p * (p + 1)) * np.sqrt(2 * p + 1)
+            zero_m = wigner_3j(l1, l2, p, 0, 0, 0)
+        else:
+            factor = np.sqrt(
+                (l1 + l2 + 1 + p) * (l1 + l2 + 1 - p) * (p + l1 - l2) * (p - l1 + l2) * (2 * p + 1)
+            )
+            zero_m = wigner_3j(l1, l2, p - 1, 0, 0, 0)
+        w = wigner_3j(l1, l2, p, m1, -m2, -m1 + m2) * zero_m
+        value = (1j) ** (phase + p) * sign * pref * factor * w
+        yield p, complex(value)
+
+
 @cache
 def _translation_ab5_table_cached(lmax: int, dtype_str: str) -> np.ndarray:
-    """Port of CELES `translation_table_ab.m`.
-
-    Returns an array `ab5` of shape `(Nm, Nm, 2*lmax+1)` used directly by
-    `translation_block` in the CELES/SMUTHI contraction order.
-    """
-    lmax = int(lmax)
-    dtype = np.dtype(dtype_str)
-    Nm = n_modes(lmax)
-    ab5 = np.zeros((Nm, Nm, 2 * lmax + 1), dtype=dtype)
-
-    for tau1, l1, m1, _ in iter_modes(lmax):
-        j1 = index_vswf(l1, m1, tau1, lmax)
-        for tau2, l2, m2, _ in iter_modes(lmax):
-            j2 = index_vswf(l2, m2, tau2, lmax)
-            phase_exp_base = abs(m1 - m2) - abs(m1) - abs(m2) + l2 - l1
-            sign_dm = -1.0 if ((m1 - m2) % 2) else 1.0  # (-1)^(m1-m2)
-            pref = np.sqrt((2 * l1 + 1) * (2 * l2 + 1) / (2 * l1 * (l1 + 1) * l2 * (l2 + 1)))
-
-            for p in range(0, 2 * lmax + 1):
-                if tau1 == tau2:
-                    i_phase = (1j) ** (phase_exp_base + p)
-                    factor = (l1 * (l1 + 1) + l2 * (l2 + 1) - p * (p + 1)) * np.sqrt(2 * p + 1)
-                    w = wigner_3j(l1, l2, p, m1, -m2, -m1 + m2) * wigner_3j(l1, l2, p, 0, 0, 0)
-                    ab5[j2, j1, p] = i_phase * sign_dm * pref * factor * w
-                else:
-                    if p == 0:
-                        continue
-                    i_phase = (1j) ** (phase_exp_base + p)
-                    inside = (
-                        (l1 + l2 + 1 + p)
-                        * (l1 + l2 + 1 - p)
-                        * (p + l1 - l2)
-                        * (p - l1 + l2)
-                        * (2 * p + 1)
-                    )
-                    if inside < 0:
-                        continue
-                    factor = np.sqrt(inside)
-                    w = wigner_3j(l1, l2, p, m1, -m2, -m1 + m2) * wigner_3j(l1, l2, p - 1, 0, 0, 0)
-                    ab5[j2, j1, p] = i_phase * sign_dm * pref * factor * w
+    """CELES-order dense angular table, indexed (destination, source, degree)."""
+    size = n_modes(lmax)
+    ab5 = np.zeros((size, size, 2 * lmax + 1), dtype=np.dtype(dtype_str))
+    for tau1, l1, m1, source in iter_modes(lmax):
+        for tau2, l2, m2, destination in iter_modes(lmax):
+            for p, value in _translation_pair_coefficients(tau1, l1, m1, tau2, l2, m2):
+                ab5[destination, source, p] = value
     return expose_read_only_view(ab5)
+
+
+@cache
+def _rectangular_translation_entries(lmax_out: int, lmax_in: int) -> tuple[np.ndarray, ...]:
+    """Only nonzero angular entries; fixed receiving order costs O(L_in**2)."""
+    rows: list[int] = []
+    columns: list[int] = []
+    degrees: list[int] = []
+    orders: list[int] = []
+    values: list[complex] = []
+    for tau1, l1, m1, source in iter_modes(lmax_in):
+        for tau2, l2, m2, destination in iter_modes(lmax_out):
+            for p, value in _translation_pair_coefficients(tau1, l1, m1, tau2, l2, m2):
+                if value == 0:
+                    continue
+                rows.append(destination)
+                columns.append(source)
+                degrees.append(p)
+                orders.append(m1 - m2)
+                values.append(value)
+    return tuple(
+        expose_read_only_view(np.asarray(entries, dtype=dtype))
+        for entries, dtype in (
+            (rows, np.int64),
+            (columns, np.int64),
+            (degrees, np.int64),
+            (orders, np.int64),
+            (values, np.complex128),
+        )
+    )
+
+
+def translate_coefficients(
+    coefficients: np.ndarray,
+    *,
+    lmax_in: int,
+    lmax_out: int,
+    k: complex,
+    displacement: np.ndarray,
+    family: str,
+    dtype: npt.DTypeLike = np.complex128,
+) -> np.ndarray:
+    """Receive one expansion without building a square translation matrix.
+
+    Native radial and angular samples and the contraction use double precision
+    before the requested storage cast. This is especially useful for local
+    field/gradient reception, whose output order is fixed at one or two.
+    """
+    if min(lmax_in, lmax_out) < 1:
+        raise ValueError("Translation orders must be positive")
+    values = np.asarray(coefficients, dtype=np.complex128)
+    if values.shape != (n_modes(lmax_in),):
+        raise ValueError("coefficients must contain the specified input order")
+    regular = family in {"interior", "regular_to_regular"}
+    if not regular and family != "outgoing_to_regular":
+        raise ValueError("Unknown translation family")
+    result = np.zeros(n_modes(lmax_out), dtype=np.complex128)
+    wave_number = passive_wavenumber(k)
+    vector = np.asarray(displacement, dtype=float).reshape(3)
+    radius = float(np.linalg.norm(vector))
+    if radius == 0:
+        if not regular:
+            raise ValueError("Outgoing reception is singular at the expansion origin")
+        for tau, degree, m, _ in iter_modes(min(lmax_out, lmax_in)):
+            result[index_vswf(degree, m, tau, lmax_out)] = values[
+                index_vswf(degree, m, tau, lmax_in)
+            ]
+        return np.asarray(result, dtype=dtype)
+    maximum = lmax_in + lmax_out
+    argument = wave_number * radius
+    radial = (
+        spherical_jn(np.arange(maximum + 1), argument.real if argument.imag == 0 else argument)
+        if regular
+        else sph_hankel1(np.arange(maximum + 1), argument)
+    )
+    cosine = vector[2] / radius
+    plm = legendre_normalized_trigon_scalar(cosine, np.sqrt(max(0.0, 1 - cosine * cosine)), maximum)
+    rows, columns, degrees, orders, angular = _rectangular_translation_entries(lmax_out, lmax_in)
+    weights = angular * radial[degrees] * plm[degrees, np.abs(orders)]
+    weights *= np.exp(1j * np.arctan2(vector[1], vector[0]) * orders)
+    np.add.at(result, rows, weights * values[columns])
+    return np.asarray(result, dtype=dtype)
 
 
 def translation_ab5_table(lmax: int, dtype=np.complex128) -> np.ndarray:
@@ -235,6 +306,7 @@ def clear_caches() -> None:
     _translation_plm_coeff_table_cached.cache_clear()
     _translation_mode_pair_tables.cache_clear()
     _rectangular_radial_lut_from_base.cache_clear()
+    _rectangular_translation_entries.cache_clear()
 
 
 @cache

@@ -51,6 +51,8 @@ from .operators import (
     prepare_matvec,
     rhs_Tb_numpy,
 )
+from .operators.mlfmm import clear_caches as _clear_mlfmm_caches
+from .operators.mode_metadata import clear_caches as _clear_mode_metadata_caches
 from .particles import (
     LayeredSphere,
     Particle,
@@ -97,6 +99,8 @@ def clear_caches() -> None:
     translation, rotation, and angular-recurrence tables warm.
     """
 
+    _clear_mlfmm_caches()
+    _clear_mode_metadata_caches()
     _clear_translation_caches()
     _clear_periodic_structural_caches()
     _clear_spherical_caches()

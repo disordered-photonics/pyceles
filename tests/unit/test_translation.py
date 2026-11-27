@@ -10,10 +10,54 @@ from pyceles.core.translation import (
     _translation_ab5_compact_tables,
     _translation_plm_coeff_table,
     spherical_bessel_jy,
+    translate_coefficients,
     translation_ab5_table,
     translation_block,
+    translation_block_rect,
 )
 from pyceles.core.wigner import wigner_3j
+
+
+@pytest.mark.parametrize("receiving_order", [1, 2])
+@pytest.mark.parametrize("family", ["interior", "outgoing_to_regular"])
+def test_fixed_order_reception_matches_dense_translation(receiving_order, family):
+    source_order = 5
+    rng = np.random.default_rng(17)
+    coefficients = rng.normal(size=n_modes(source_order)) + 1j * rng.normal(
+        size=n_modes(source_order)
+    )
+    vector = np.array([0.3, -0.5, 0.7])
+    expected = (
+        translation_block_rect(receiving_order, source_order, 4 + 0.2j, vector, family=family)
+        @ coefficients
+    )
+    actual = translate_coefficients(
+        coefficients,
+        lmax_in=source_order,
+        lmax_out=receiving_order,
+        k=4 + 0.2j,
+        displacement=vector,
+        family=family,
+    )
+    np.testing.assert_allclose(actual, expected, rtol=5e-14, atol=5e-14)
+
+
+def test_regular_origin_reception_preserves_each_polarization_and_rejects_outgoing():
+    coefficients = np.arange(n_modes(4), dtype=complex)
+    actual = translate_coefficients(
+        coefficients, lmax_in=4, lmax_out=2, k=1, displacement=np.zeros(3), family="interior"
+    )
+    for tau, degree, m, row in iter_modes(2):
+        assert actual[row] == coefficients[index_vswf(degree, m, tau, 4)]
+    with pytest.raises(ValueError, match="singular"):
+        translate_coefficients(
+            coefficients,
+            lmax_in=4,
+            lmax_out=2,
+            k=1,
+            displacement=np.zeros(3),
+            family="outgoing_to_regular",
+        )
 
 
 def test_translation_z_axis_preserves_m():

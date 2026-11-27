@@ -37,6 +37,7 @@ from .groups import (
 )
 from .mlfmm import MLFMMCouplingOperator, MLFMMOptions, prepare_mlfmm_coupling
 from .mlfmm_cupy import CuPyMLFMMHostCachePolicy, prepare_mlfmm_cupy_coupling
+from .reception import RegularReception
 from .single_body import CompositeParticleTOperator, ParticleTOperator, build_T_mode_diagonal
 from .single_body_cupy import wrap_particle_t_groups_cupy
 
@@ -75,6 +76,87 @@ def _wrap_mlfmm_cupy_coupling(
             ),
         ),
     )
+
+
+def prepare_mlfmm_reception(
+    *,
+    lmax_in: int,
+    lmax_out: int,
+    k: complex,
+    positions: np.ndarray,
+    circumscribing_radii: np.ndarray,
+    lut_dr: float,
+    compute_dtype: npt.DTypeLike,
+    accum_dtype: npt.DTypeLike,
+    backend: str,
+    options: MLFMMOptions | None,
+    source_backend: str | None = None,
+) -> RegularReception:
+    """Prepare receiving maps over a source-order hierarchy, without particle T.
+
+    Observables need no surviving Simulation cache. Reconstruct the
+    same geometry/numerical plan with compact source maps, then retain it for
+    repeated channels. Source aggregation and sampled propagation stay at the
+    solved order; only local receiving and exact-near maps change order.
+    """
+    from .mlfmm_reception import MLFMMRegularReception
+    from .reception import PairwiseRegularReception
+
+    compute, accum = resolve_compute_accum_dtypes(
+        compute_dtype=compute_dtype, accum_dtype=accum_dtype
+    )
+    if backend not in {"numpy", "cupy"}:
+        raise ValueError("backend must be 'numpy' or 'cupy'")
+    # Numerical defaults belong to the original solve backend, even when
+    # postprocessing is explicitly evaluated on the other backend.
+    original_backend = backend if source_backend is None else source_backend
+    resolved = (
+        _CUPY_MLFMM_DEFAULT_OPTIONS if original_backend == "cupy" and options is None else options
+    )
+    lut = RadialLUT(
+        max(lmax_in, lmax_out),
+        k,
+        conservative_set_diameter(positions),
+        1e-2 / abs(k) if lut_dr == 0 else lut_dr,
+        dtype=compute,
+    )
+    coupling = prepare_mlfmm_coupling(
+        lmax=lmax_in,
+        k=k,
+        positions=positions,
+        particle_circumscribing_radii=circumscribing_radii,
+        radial_lut=lut,
+        options=resolved,
+        dtype=compute,
+        build_leaf_maps=False,
+        leaf_map_backend="cupy" if backend == "cupy" else "numpy",
+        minimum_box_order=lmax_out,
+    )
+    if isinstance(coupling, PairwiseCouplingOperator):
+        # The geometry itself resolved to direct work, exactly as in the solve.
+        return PairwiseRegularReception(
+            positions,
+            lmax_in=lmax_in,
+            lmax_out=lmax_out,
+            k=k,
+            lut_dr=lut_dr,
+            compute_dtype=compute,
+            accum_dtype=accum,
+            backend=backend,
+        )
+    hierarchy = cast(MLFMMCouplingOperator, coupling)
+    if backend == "cupy":
+        from .mlfmm_reception_cupy import CuPyMLFMMRegularReception
+
+        return CuPyMLFMMRegularReception(
+            hierarchy,
+            lmax_out=lmax_out,
+            accum_dtype=accum,
+            host_cache_policy=CuPyMLFMMHostCachePolicy(
+                collect_stream_stats=bool(resolved is not None and resolved.collect_stream_stats)
+            ),
+        )
+    return MLFMMRegularReception(hierarchy, lmax_out=lmax_out, accum_dtype=accum)
 
 
 def _prepare_diagonal_group(

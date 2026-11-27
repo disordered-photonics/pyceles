@@ -7,7 +7,10 @@ from typing import cast
 import numpy as np
 import pytest
 
+from pyceles._optional import asnumpy
 from pyceles.core.indexing import n_modes
+from pyceles.core.operators.coupling_pairwise import PairwiseCouplingOperator
+from pyceles.core.operators.coupling_pairwise_cupy import CuPyPairwiseCouplingOperator
 from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMLevelOperators,
@@ -24,10 +27,13 @@ from pyceles.core.operators.mlfmm import (
 )
 from pyceles.core.operators.mlfmm_cupy import (
     CuPyLeafTranslationTablesData,
+    CuPyMLFMMCouplingOperator,
     _launch_leaf_otf_aggregate_fused,
     _leaf_otf_receive_shared_bytes,
     _leaf_otf_receive_threads,
     _leaf_otf_translation_shared_bytes,
+    build_mlfmm_cupy_host_cache,
+    prepare_mlfmm_cupy_coupling,
 )
 from pyceles.core.operators.mlfmm_directional import (
     MLFMMDirectionalStructuredTransforms,
@@ -88,6 +94,88 @@ def _adjoint_hierarchy_fixture() -> tuple[np.ndarray, np.ndarray, float]:
     positions = np.vstack((corners, corners + np.array([1.0, 1.0, 1.0])))
     radii = np.full((positions.shape[0],), 1.0, dtype=float)
     return positions, radii, 2.0 * np.pi / 550.0
+
+
+@pytest.mark.parametrize("lut_lmax", (0, 1, 3))
+def test_cupy_host_cache_packs_near_radials_at_source_order(lut_lmax: int) -> None:
+    """Host packing must match the CUDA kernel stride, independently of LUT order."""
+    positions, radii, k = _adjoint_hierarchy_fixture()
+    radial_lut = RadialLUT(lmax=lut_lmax, k=k, r_max=5000.0, dr=5.0)
+    coupling = prepare_mlfmm_coupling(
+        lmax=1,
+        k=k,
+        positions=positions,
+        particle_circumscribing_radii=radii,
+        radial_lut=radial_lut,
+        options=MLFMMOptions(
+            max_leaf_particles=1,
+            max_depth=2,
+            accuracy_level=1,
+            order_additive=0,
+        ),
+        leaf_map_backend="cupy",
+        build_leaf_maps=False,
+    )
+    assert isinstance(coupling, MLFMMCouplingOperator)
+    if lut_lmax < coupling.lmax:
+        with pytest.raises(ValueError, match="radial table must cover the source order"):
+            build_mlfmm_cupy_host_cache(coupling)
+        return
+
+    cache = build_mlfmm_cupy_host_cache(coupling)
+    reference = RadialLUT(lmax=1, k=k, r_max=5000.0, dr=5.0)
+    shape = (reference.r_grid.size, 2 * coupling.lmax + 1)
+    np.testing.assert_array_equal(cache.near_lut_re.reshape(shape), reference.h.real.T)
+    np.testing.assert_array_equal(cache.near_lut_im.reshape(shape), reference.h.imag.T)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("method", ["pairwise", "mlfmm"])
+def test_gpu_coupling_with_higher_order_lut_matches_numpy_actions(cupy_runtime, method, dtype):
+    cupy, _ = cupy_runtime
+    positions, radii, k = _adjoint_hierarchy_fixture()
+    # A third occupant of one root child gives a genuine sampled level with
+    # occupancy 2, without changing the small exact-near diagnostic pairs.
+    positions = np.vstack((positions, positions[:1] + np.array([400.0, 200.0, 300.0])))
+    radii = np.r_[radii, 1.0]
+    lut = RadialLUT(lmax=3, k=k, r_max=5000.0, dr=5.0)
+    device_coupling: CuPyMLFMMCouplingOperator | CuPyPairwiseCouplingOperator
+    if method == "mlfmm":
+        coupling = prepare_mlfmm_coupling(
+            lmax=1,
+            k=k,
+            positions=positions,
+            particle_circumscribing_radii=radii,
+            radial_lut=lut,
+            dtype=dtype,
+            options=MLFMMOptions(max_leaf_particles=2, max_depth=2),
+            build_leaf_maps=False,
+        )
+        assert isinstance(coupling, MLFMMCouplingOperator)
+        device_coupling = prepare_mlfmm_cupy_coupling(coupling)
+    else:
+        coupling = PairwiseCouplingOperator(
+            lmax=1,
+            k=k,
+            positions=positions,
+            ab5=translation_ab5_table(1, dtype=dtype),
+            radial_lut=lut,
+            dtype=np.dtype(dtype),
+        )
+        device_coupling = CuPyPairwiseCouplingOperator(
+            lmax=1, k=k, positions=positions, ab5=None, radial_lut=lut, dtype=np.dtype(dtype)
+        )
+    rng = np.random.default_rng(21)
+    values = (
+        rng.normal(size=6 * len(positions)) + 1j * rng.normal(size=6 * len(positions))
+    ).astype(dtype)
+    device_values = cupy.asarray(values)
+    for name in ("apply", "apply_adjoint"):
+        expected = getattr(coupling, name)(values)
+        actual = asnumpy(getattr(device_coupling, name)(device_values))
+        tolerance = 5e-6 if dtype == np.complex64 else 2e-12
+        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < tolerance
 
 
 @pytest.mark.parametrize("max_depth", (2, 3, 4))

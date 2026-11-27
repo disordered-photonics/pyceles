@@ -75,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retain double-precision sample generation and expose physical outgoing intervals.
 
 ### Changed
+- CPU and GPU rectangular translations share canonical angular coefficients
+  and bounded receiving workspaces, including independently selected output
+  orders for multilevel and exact-near reception.
 - MLFMM small-box minimum orders now follow a linear extrapolation of the
   historical levels 1 to 6, so higher accuracy levels extend both the asymptotic
   estimate and its empirical floor. The additive order margin is retained.
@@ -101,6 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and near-field showcase plotting. Particle-centre fields use analytic limits.
 
 ### Fixed
+- GPU pairwise and MLFMM coupling pack radial LUT rows at the kernel order,
+  including when a higher-order table is reused. Workspace-free resident
+  MLFMM traversal retains each computed outgoing level.
 - Periodic Ewald preparation qualifies the requested order and regular self
   images, preserves coordinate-unit scaling in probes and coplanar routing,
   and balances reciprocal factorial coefficients and dimensional powers.

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cache
 from importlib import import_module
@@ -26,14 +26,13 @@ from pyceles._cupy_memory import (
     cupy_allocator_snapshot,
 )
 from pyceles._optional import coerce_array, import_cupy
-from pyceles.core.indexing import _translation_orders, index_vswf, iter_modes, n_modes
+from pyceles.core.indexing import index_vswf, iter_modes, n_modes
 from pyceles.core.spherical import _legendre_scalar_tables
 from pyceles.core.translation import (
     RadialLUT,
     _translation_ab5_compact_tables,
     _translation_plm_coeff_table,
 )
-from pyceles.core.wigner import wigner_3j
 
 from .mlfmm import (
     MLFMMCouplingOperator,
@@ -62,7 +61,7 @@ from .mode_metadata import (
     mode_m_table,
     mode_pair_p_range_tables,
     mode_reverse_m_indices,
-    mode_tau_l_tables,
+    rectangular_translation_data,
 )
 
 COMPLEX128_DTYPE = np.dtype(np.complex128)
@@ -578,102 +577,6 @@ def _pack_index_lists(
     return offsets, flat
 
 
-def _leaf_rect_pair_tables_and_ab(
-    *,
-    full_order: int,
-    out_mode_indices: np.ndarray,
-    in_mode_indices: np.ndarray,
-    out_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return compact rectangular `(out_mode, in_mode)` translation metadata.
-
-    Unlike the full square CELES tables, this helper builds only the mode-pair
-    subset needed by leaf on-the-fly aggregation/disaggregation:
-    `n_modes(box_order) x n_modes(particle_lmax)`. Entries within a pair
-    correspond to `p = pair_pmin + 2 * ip`, including zero-length ranges.
-    """
-
-    full = int(full_order)
-    out_idx = np.ascontiguousarray(np.asarray(out_mode_indices, dtype=np.int32).reshape(-1))
-    in_idx = np.ascontiguousarray(np.asarray(in_mode_indices, dtype=np.int32).reshape(-1))
-    n_out = int(out_idx.size)
-    n_in = int(in_idx.size)
-    if n_out <= 0 or n_in <= 0:
-        raise ValueError("Rectangular leaf translation tables require non-empty mode index sets.")
-
-    mode_m_full = mode_m_table(full)
-    mode_tau_full, mode_l_full = mode_tau_l_tables(full)
-    mode_m_out = np.ascontiguousarray(mode_m_full[out_idx], dtype=np.int32)
-    mode_m_in = np.ascontiguousarray(mode_m_full[in_idx], dtype=np.int32)
-
-    pair_offset = np.zeros((n_out * n_in,), dtype=np.int32)
-    pair_pmin = np.zeros_like(pair_offset)
-    pair_pcount = np.zeros_like(pair_offset)
-    re_entries: list[float] = []
-    im_entries: list[float] = []
-    offset = 0
-
-    for out_local, n_out_mode in enumerate(out_idx.tolist()):
-        tau2 = int(mode_tau_full[n_out_mode])
-        l2 = int(mode_l_full[n_out_mode])
-        m2 = int(mode_m_full[n_out_mode])
-        for in_local, n_in_mode in enumerate(in_idx.tolist()):
-            tau1 = int(mode_tau_full[n_in_mode])
-            l1 = int(mode_l_full[n_in_mode])
-            m1 = int(mode_m_full[n_in_mode])
-
-            orders = _translation_orders(tau1, l1, m1, tau2, l2, m2)
-            pair_meta_idx = out_local * n_in + in_local
-            pair_offset[pair_meta_idx] = offset
-            pair_pmin[pair_meta_idx] = orders.start
-            pair_pcount[pair_meta_idx] = len(orders)
-
-            phase_exp_base = abs(m1 - m2) - abs(m1) - abs(m2) + l2 - l1
-            sign_dm = -1.0 if ((m1 - m2) % 2) else 1.0
-            pref = np.sqrt((2 * l1 + 1) * (2 * l2 + 1) / (2 * l1 * (l1 + 1) * l2 * (l2 + 1)))
-
-            for p in orders:
-                if tau1 == tau2:
-                    i_phase = (1j) ** (phase_exp_base + p)
-                    factor = (l1 * (l1 + 1) + l2 * (l2 + 1) - p * (p + 1)) * np.sqrt(2 * p + 1)
-                    w = wigner_3j(l1, l2, p, m1, -m2, -m1 + m2) * wigner_3j(l1, l2, p, 0, 0, 0)
-                    entry = i_phase * sign_dm * pref * factor * w
-                else:
-                    if p == 0:
-                        entry = 0.0 + 0.0j
-                    else:
-                        inside = (
-                            (l1 + l2 + 1 + p)
-                            * (l1 + l2 + 1 - p)
-                            * (p + l1 - l2)
-                            * (p - l1 + l2)
-                            * (2 * p + 1)
-                        )
-                        if inside < 0:
-                            entry = 0.0 + 0.0j
-                        else:
-                            i_phase = (1j) ** (phase_exp_base + p)
-                            factor = np.sqrt(inside)
-                            w = wigner_3j(l1, l2, p, m1, -m2, -m1 + m2) * wigner_3j(
-                                l1, l2, p - 1, 0, 0, 0
-                            )
-                            entry = i_phase * sign_dm * pref * factor * w
-                re_entries.append(float(np.real(entry)))
-                im_entries.append(float(np.imag(entry)))
-                offset += 1
-
-    real_dtype = np.float32 if out_dtype == np.dtype(np.complex64) else np.float64
-    return (
-        np.ascontiguousarray(np.asarray(re_entries, dtype=real_dtype)),
-        np.ascontiguousarray(np.asarray(im_entries, dtype=real_dtype)),
-        np.ascontiguousarray(pair_offset, dtype=np.int32),
-        np.ascontiguousarray(pair_pmin, dtype=np.int32),
-        np.ascontiguousarray(pair_pcount, dtype=np.int32),
-        mode_m_out,
-        mode_m_in,
-    )
-
-
 def _leaf_legendre_coefficients(max_degree: int, dtype: Any = np.float64) -> np.ndarray:
     """Pack canonical angular recurrences once, before repeated leaf actions."""
     degree = int(max_degree)
@@ -985,7 +888,7 @@ def build_leaf_box_maps_cupy(
         pair_pcount_raw,
         mode_m_out_raw,
         mode_m_in_raw,
-    ) = _leaf_rect_pair_tables_and_ab(
+    ) = rectangular_translation_data(
         full_order=int(full_order),
         out_mode_indices=out_mode_idx,
         in_mode_indices=in_mode_idx,
@@ -1301,7 +1204,7 @@ def _build_host_leaf_otf_payload(
         pair_pcount_raw,
         mode_m_out_raw,
         mode_m_in_raw,
-    ) = _leaf_rect_pair_tables_and_ab(
+    ) = rectangular_translation_data(
         full_order=int(full_order),
         out_mode_indices=out_mode_indices,
         in_mode_indices=in_mode_indices,
@@ -1638,8 +1541,19 @@ def _build_mlfmm_cupy_host_cache(
         [leaf.particle_indices for leaf in partition.leaves]
     )
     dst_leaf_indices, src_leaf_indices = _build_exact_near_leaf_pair_schedule(partition)
+    near_n_orders = 2 * int(coupling.lmax) + 1
+    near_radials = np.asarray(coupling.radial_lut.h)
+    if near_radials.shape[0] < near_n_orders:
+        raise ValueError(
+            "CuPy MLFMM exact-near radial table must cover the source order "
+            f"lmax={int(coupling.lmax)} (need {near_n_orders} radial degrees, "
+            f"got {near_radials.shape[0]})."
+        )
+    # The exact-near kernel's radial stride is fixed by the source order.
+    # A higher-order LUT may also serve rectangular receiving maps, but its
+    # extra degree columns must not change this packed kernel layout.
     near_lut_re, near_lut_im = _split_complex_table_transposed(
-        np.asarray(coupling.radial_lut.h),
+        near_radials[:near_n_orders],
         real_dtype=real_dtype,
     )
     compact_re_ab = None
@@ -1824,9 +1738,11 @@ def _upload_leaf_translation_tables(
     tables: CuPyHostLeafTranslationTablesData,
     *,
     cupy: Any,
+    dtype: np.dtype = COMPLEX128_DTYPE,
 ) -> CuPyLeafTranslationTablesData:
     """Upload compact on-the-fly leaf translation ingredients to device memory."""
 
+    real_dtype = cupy.float32 if np.dtype(dtype) == np.dtype(np.complex64) else cupy.float64
     return CuPyLeafTranslationTablesData(
         full_order=int(tables.full_order),
         nmodes_in=int(tables.nmodes_in),
@@ -1853,15 +1769,11 @@ def _upload_leaf_translation_tables(
         pair_pcount=cupy.asarray(
             np.ascontiguousarray(tables.pair_pcount, dtype=np.int32), dtype=cupy.int32
         ),
-        legendre_coeffs=cupy.asarray(tables.legendre_coeffs, dtype=cupy.float64),
-        compact_re_ab=cupy.asarray(
-            np.ascontiguousarray(tables.compact_re_ab, dtype=np.float64), dtype=cupy.float64
-        ),
-        compact_im_ab=cupy.asarray(
-            np.ascontiguousarray(tables.compact_im_ab, dtype=np.float64), dtype=cupy.float64
-        ),
-        re_j=cupy.asarray(np.ascontiguousarray(tables.re_j, dtype=np.float64), dtype=cupy.float64),
-        im_j=cupy.asarray(np.ascontiguousarray(tables.im_j, dtype=np.float64), dtype=cupy.float64),
+        legendre_coeffs=cupy.asarray(tables.legendre_coeffs, dtype=real_dtype),
+        compact_re_ab=cupy.asarray(np.ascontiguousarray(tables.compact_re_ab), dtype=real_dtype),
+        compact_im_ab=cupy.asarray(np.ascontiguousarray(tables.compact_im_ab), dtype=real_dtype),
+        re_j=cupy.asarray(np.ascontiguousarray(tables.re_j), dtype=real_dtype),
+        im_j=cupy.asarray(np.ascontiguousarray(tables.im_j), dtype=real_dtype),
         inv_dr=float(tables.inv_dr),
         last_index=int(tables.last_index),
     )
@@ -3572,6 +3484,7 @@ def _leaf_translation_blocks_from_pair_deltas(
     pair_blocks_scratch: dict[str, Any] | None,
     cupy: Any,
     conjugate_radial: bool = False,
+    dtype: np.dtype = COMPLEX128_DTYPE,
 ) -> Any:
     """Build on-the-fly leaf translation blocks for one grouped pair schedule.
 
@@ -3579,27 +3492,29 @@ def _leaf_translation_blocks_from_pair_deltas(
     tensor, so peak temporary memory scales with `n_pairs * nmodes_out * nmodes_in`.
     """
 
-    deltas = cupy.asarray(pair_deltas, dtype=cupy.float64).reshape(-1, 3)
+    dtype = np.dtype(dtype)
+    real_dtype = np.float32 if dtype == np.dtype(np.complex64) else np.float64
+    deltas = cupy.asarray(pair_deltas, dtype=real_dtype).reshape(-1, 3)
     n_pairs = int(deltas.shape[0])
     if n_pairs == 0:
-        return cupy.empty((0, int(tables.nmodes_out), int(tables.nmodes_in)), dtype=cupy.complex128)
+        return cupy.empty((0, int(tables.nmodes_out), int(tables.nmodes_in)), dtype=dtype)
     nmodes_out = int(tables.nmodes_out)
     nmodes_in = int(tables.nmodes_in)
     required = int(n_pairs * nmodes_out * nmodes_in)
     if pair_blocks_scratch is not None:
         backing = pair_blocks_scratch.get("buffer")
-        if backing is None or int(backing.size) < required:
-            backing = cupy.empty((required,), dtype=cupy.complex128)
+        if backing is None or int(backing.size) < required or backing.dtype != dtype:
+            backing = cupy.empty((required,), dtype=dtype)
             pair_blocks_scratch["buffer"] = backing
         blocks = backing[:required].reshape(n_pairs, nmodes_out, nmodes_in)
     else:
-        blocks = cupy.empty((n_pairs, nmodes_out, nmodes_in), dtype=cupy.complex128)
+        blocks = cupy.empty((n_pairs, nmodes_out, nmodes_in), dtype=dtype)
 
     # R(k)=G(conj(k))^H: cache the radial sign per host type and leaf order,
     # keeping its selection out of the per-pair CUDA loop.
     kernel = _leaf_translation_blocks_rect_raw_kernel(
         int(tables.full_order),
-        np.dtype(np.complex128).str,
+        dtype.str,
         conjugate_radial=conjugate_radial,
     )
     props = cupy.cuda.runtime.getDeviceProperties(cupy.cuda.runtime.getDevice())
@@ -3629,7 +3544,7 @@ def _leaf_translation_blocks_from_pair_deltas(
                 tables.mode_m_in,
                 tables.re_j,
                 tables.im_j,
-                np.float64(float(tables.inv_dr)),
+                real_dtype(float(tables.inv_dr)),
                 np.int32(int(tables.last_index)),
                 tables.legendre_coeffs,
                 tables.compact_re_ab,
@@ -5166,6 +5081,7 @@ def _apply_single_level_far(
     leaf_otf_bytes_budget: int | None,
     workspace: CuPyMLFMMSingleLevelWorkspace | None,
     cupy: Any,
+    receive: Callable[[Any, Any], None] | None = None,
 ) -> Any:
     """Apply sampled single-level far interactions on device.
 
@@ -5216,6 +5132,9 @@ def _apply_single_level_far(
         out=(ws.incoming_box if ws is not None else None),
         cupy=cupy,
     )
+    if receive is not None:
+        receive(incoming_box, cupy.arange(single.n_leaves, dtype=cupy.int32))
+        return None
     return _receive_leaf_boxes_to_particles(
         incoming_box,
         leaf_groups=single.leaf_groups,
@@ -5542,6 +5461,7 @@ def _build_multilevel_outgoing_level_rolling(
     if int(target_level) == int(leaf_level):
         return leaf_values
 
+    child_values = leaf_values
     for parent_level in range(int(leaf_level) - 1, int(target_level) - 1, -1):
         transfer = transfer_by_parent.get(int(parent_level))
         if transfer is None:
@@ -5549,16 +5469,6 @@ def _build_multilevel_outgoing_level_rolling(
                 "Internal CuPy MLFMM error: missing transfer while building outgoing level "
                 f"{target_level} (parent level {parent_level})."
             )
-        child_level = int(transfer.child_level)
-        child_values = _multilevel_outgoing_roll_view(
-            workspace=workspace,
-            hf_start=hf_start,
-            level_idx=child_level,
-            level=levels[child_level],
-            nrhs=nrhs,
-            cupy=cupy,
-            zero=False,
-        )
         parent_values = _multilevel_outgoing_roll_view(
             workspace=workspace,
             hf_start=hf_start,
@@ -5601,16 +5511,11 @@ def _build_multilevel_outgoing_level_rolling(
                     transfer.phase_up_by_shift[shift],
                     cupy=cupy,
                 )
+        # Keep the values just computed. Without reusable workspace, asking
+        # for another rolling view allocates an unrelated empty array.
+        child_values = parent_values
 
-    return _multilevel_outgoing_roll_view(
-        workspace=workspace,
-        hf_start=hf_start,
-        level_idx=target_level,
-        level=levels[target_level],
-        nrhs=nrhs,
-        cupy=cupy,
-        zero=False,
-    )
+    return child_values
 
 
 def _resolve_stream_bytes_budget(
@@ -7187,6 +7092,7 @@ def _apply_multilevel_frontier_streamed(
     nrhs: int,
     cupy: Any,
     stream_stats: dict[str, object] | None,
+    receive: Callable[[Any, Any], None] | None = None,
 ) -> None:
     """Apply one streamed multilevel frontier window recursively."""
 
@@ -7244,21 +7150,24 @@ def _apply_multilevel_frontier_streamed(
                 key="leaf_receive_directional_to_box",
                 seconds=time.perf_counter() - receive_project_started,
             )
-            _receive_selected_leaf_boxes_to_particles(
-                incoming_box,
-                selected_leaf_ids=box_ids,
-                leaf_groups=leaf_groups,
-                leaf_apply_mode=leaf_apply_mode,
-                leaf_translation_tables=leaf_translation_tables,
-                leaf_otf_chunk_leaves=leaf_otf_chunk_leaves,
-                aggregation_adjoint_cache=aggregation_adjoint_cache,
-                nm=int(nm),
-                out=y_out,
-                cupy=cupy,
-                level_idx=int(leaf_level),
-                stream_stats=stream_stats,
-                conjugate_radial=conjugate_radial,
-            )
+            if receive is not None:
+                receive(incoming_box, box_ids)
+            else:
+                _receive_selected_leaf_boxes_to_particles(
+                    incoming_box,
+                    selected_leaf_ids=box_ids,
+                    leaf_groups=leaf_groups,
+                    leaf_apply_mode=leaf_apply_mode,
+                    leaf_translation_tables=leaf_translation_tables,
+                    leaf_otf_chunk_leaves=leaf_otf_chunk_leaves,
+                    aggregation_adjoint_cache=aggregation_adjoint_cache,
+                    nm=int(nm),
+                    out=y_out,
+                    cupy=cupy,
+                    level_idx=int(leaf_level),
+                    stream_stats=stream_stats,
+                    conjugate_radial=conjugate_radial,
+                )
             # Do not retain the previous projection while the next chunk's
             # boundary transform allocates its output and beta intermediates.
             del incoming_box
@@ -7338,6 +7247,7 @@ def _apply_multilevel_frontier_streamed(
                     nrhs=int(nrhs),
                     cupy=cupy,
                     stream_stats=stream_stats,
+                    receive=receive,
                 )
                 child_frontier = []
                 child_frontier_boxes = 0
@@ -7380,6 +7290,7 @@ def _apply_multilevel_frontier_streamed(
         nrhs=int(nrhs),
         cupy=cupy,
         stream_stats=stream_stats,
+        receive=receive,
     )
 
 
@@ -7394,6 +7305,7 @@ def _apply_multilevel_far_streamed(
     workspace: CuPyMLFMMMultilevelWorkspace | None,
     cupy: Any,
     stream_stats: dict[str, object] | None,
+    receive: Callable[[Any, Any], None] | None = None,
 ) -> Any:
     """Apply multilevel far interactions by streaming selected destination frontiers."""
 
@@ -7402,11 +7314,16 @@ def _apply_multilevel_far_streamed(
         raise RuntimeError("Internal CuPy MLFMM error: missing multilevel prepared data.")
     n_particles, nm, nrhs = (int(v) for v in x_states.shape)
     y_far = (
-        workspace.y_states
-        if workspace is not None
-        else cupy.zeros((n_particles, int(nm), int(nrhs)), dtype=cupy.complex128)
+        None
+        if receive is not None
+        else (
+            workspace.y_states
+            if workspace is not None
+            else cupy.zeros((n_particles, int(nm), int(nrhs)), dtype=cupy.complex128)
+        )
     )
-    y_far.fill(0)
+    if y_far is not None:
+        y_far.fill(0)
     _record_stream_pool_peak(cupy, stream_stats)
     levels = multilevel.levels
     transfer_by_parent: dict[int, CuPyMLFMMTransferData] = {}
@@ -7470,6 +7387,7 @@ def _apply_multilevel_far_streamed(
             nrhs=int(nrhs),
             cupy=cupy,
             stream_stats=stream_stats,
+            receive=receive,
         )
     _record_stream_pool_peak(cupy, stream_stats)
     return y_far
@@ -7488,6 +7406,7 @@ def _apply_multilevel_far(
     workspace: CuPyMLFMMMultilevelWorkspace | None,
     cupy: Any,
     stream_stats: dict[str, object] | None,
+    receive: Callable[[Any, Any], None] | None = None,
 ) -> Any:
     """Apply sampled multilevel far interactions on device.
 
@@ -7510,6 +7429,7 @@ def _apply_multilevel_far(
             workspace=workspace,
             cupy=cupy,
             stream_stats=stream_stats,
+            receive=receive,
         )
     n_particles, nm, nrhs = (int(v) for v in x_states.shape)
     levels = multilevel.levels
@@ -7645,6 +7565,9 @@ def _apply_multilevel_far(
         out=(ws.incoming_box if ws is not None else None),
         cupy=cupy,
     )
+    if receive is not None:
+        receive(incoming_box, cupy.arange(multilevel.n_leaves, dtype=cupy.int32))
+        return None
     return _receive_leaf_boxes_to_particles(
         incoming_box,
         leaf_groups=multilevel.leaf_groups,

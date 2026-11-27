@@ -44,6 +44,7 @@ def _source_parallel_kernel(
     rhs_tile_size: int = 1,
     selected_rows: bool = False,
     accum_dtype_str: str | None = None,
+    separate_points: bool = False,
 ):
     """Compile one fixed scalar-mode kernel for ``W`` or ``W^H``."""
 
@@ -52,7 +53,7 @@ def _source_parallel_kernel(
     accum_dtype = np.dtype(accum_dtype_str) if accum_dtype_str is not None else dtype
     if accum_dtype not in (dtype, np.dtype(np.complex128)):
         raise TypeError("Pairwise accumulation must preserve compute precision")
-    if selected_rows and adjoint:
+    if (selected_rows or separate_points) and adjoint:
         raise ValueError("Selected rows define forward reception, not an operator adjoint")
     if dtype == np.dtype(np.complex64):
         real_type = "float"
@@ -105,6 +106,13 @@ def _source_parallel_kernel(
     )
     valid_target = "target < ntargets" if selected_rows else "s1 < ns"
     output_target = "target" if selected_rows else "s1"
+    if separate_points:
+        name += f"_points_{accum_real_type}"
+        target_args = "const int ntargets, const double* __restrict__ target_positions,"
+        target_count = "ntargets"
+        valid_target = "s1 < ntargets"
+    pair_valid = valid_target if separate_points else f"{valid_target} && s1 != source_idx"
+    destination_positions = "target_positions" if separate_points else "positions"
 
     # W^H reverses the displacement, transposes the mode pair, and conjugates
     # the scalar translation coefficient.
@@ -182,13 +190,13 @@ extern "C" __global__ void {name}(
                 }}
                 __syncthreads();
 
-                if ({valid_target} && s1 != source_idx) {{
+                if ({pair_valid}) {{
                     const {real_type} x21 = ({real_type})
-                        (positions[3 * {geom_dst}] - positions[3 * {geom_src}]);
+                        ({destination_positions}[3 * {geom_dst}] - positions[3 * {geom_src}]);
                     const {real_type} y21 = ({real_type})
-                        (positions[3 * {geom_dst} + 1] - positions[3 * {geom_src} + 1]);
+                        ({destination_positions}[3 * {geom_dst} + 1] - positions[3 * {geom_src} + 1]);
                     const {real_type} z21 = ({real_type})
-                        (positions[3 * {geom_dst} + 2] - positions[3 * {geom_src} + 2]);
+                        ({destination_positions}[3 * {geom_dst} + 2] - positions[3 * {geom_src} + 2]);
                     const {real_type} r = {math["sqrt"]}(
                         x21 * x21 + y21 * y21 + z21 * z21);
                     const {real_type} ct = z21 / r;
@@ -382,7 +390,12 @@ class CuPyPairwiseCouplingOperator:
             coeff = _translation_plm_coeff_table(self.lmax, dtype=real_dtype).reshape(-1)
             self._plm_coeff_gpu = cupy.asarray(coeff, dtype=real_dtype)
         if self._lut_re_gpu is None or self._lut_im_gpu is None:
-            lut = np.asarray(radial_lut.h, dtype=self.dtype).T.copy()
+            n_orders = 2 * self.lmax + 1
+            if radial_lut.h.shape[0] < n_orders:
+                raise ValueError("CuPy pairwise radial table must cover the coupling order")
+            # The compiled kernel advances by n_orders at each radial sample,
+            # even when the supplied LUT also covers higher particle orders.
+            lut = np.asarray(radial_lut.h[:n_orders], dtype=self.dtype).T.copy()
             self._lut_re_gpu = cupy.asarray(
                 np.ascontiguousarray(lut.real.reshape(-1)), dtype=real_dtype
             )
@@ -551,6 +564,50 @@ class CuPyPairwiseCouplingOperator:
         indices = np.ascontiguousarray(indices, dtype=np.int32)
         out = self._apply_gpu(x, targets=indices, accum_dtype=accum_dtype)
         return out if is_cupy_array(x) else asnumpy(out)
+
+    def _apply_points_gpu(self, x, points: np.ndarray, *, accum_dtype: np.dtype):
+        """Receive at distinct points; the caller validates their radial domain."""
+        cupy, _ = import_cupy()
+        arr, squeezed = self._array(x)
+        nrhs = int(arr.shape[2])
+        _, output_dtype = resolve_compute_accum_dtypes(
+            compute_dtype=self.dtype, accum_dtype=accum_dtype
+        )
+        output = cupy.zeros((len(points), self.n_modes, nrhs), dtype=output_dtype)
+        if self.n_particles and len(points) and nrhs:
+            if self.radial_lut is None:
+                raise ValueError("Point reception requires a radial LUT")
+            resources = self._raw_kernel_resources(self.radial_lut)
+            rhs_tile = 1 if nrhs == 1 else min(4, nrhs)
+            kernel = _source_parallel_kernel(
+                self.lmax,
+                self.dtype.str,
+                rhs_tile_size=rhs_tile,
+                accum_dtype_str=output_dtype.str,
+                separate_points=True,
+            )
+            blocks_x, threads, grid_y, grid_z = self._launch_config(nrhs, len(points))
+            kernel(
+                (blocks_x, grid_y, grid_z),
+                (threads,),
+                (
+                    np.int32(self.n_particles),
+                    np.int32(nrhs),
+                    *resources[1:4],
+                    self.real_dtype.type(self.radial_lut._inv_dr),
+                    np.int32(self.radial_lut._last_index),
+                    *resources[4:],
+                    arr.reshape(-1),
+                    np.int32(len(points)),
+                    cupy.asarray(np.ascontiguousarray(points, dtype=np.float64).reshape(-1)),
+                    output.reshape(-1),
+                ),
+            )
+        return (
+            output.reshape(len(points) * self.n_modes)
+            if squeezed
+            else output.reshape(len(points) * self.n_modes, nrhs)
+        )
 
     def apply(self, x: np.ndarray | object) -> np.ndarray | object:
         out = self._apply_gpu(x)
