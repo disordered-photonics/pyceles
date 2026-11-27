@@ -12,9 +12,9 @@ from .common import (
     _as_complex_triplet,
     _as_float_triplet,
     _complex_triplet_tuple,
+    _dipole_expansion_coefficients,
     _dipole_outgoing_coeffs,
     _float_triplet_tuple,
-    _incident_coeffs_from_outgoing_expansion,
     _normalize_dipole_collection_inputs,
 )
 
@@ -38,7 +38,6 @@ class DipoleSource:
     dipole_moment: tuple[complex, complex, complex] = (1.0 + 0j, 0.0 + 0j, 0.0 + 0j)
     position: tuple[float, float, float] = (0.0, 0.0, 0.0)
     amplitude: complex = 1.0
-    radial_lut_dr: float = 0.0
 
     def __post_init__(self) -> None:
         passive_wavenumber(self.medium_n)
@@ -50,8 +49,6 @@ class DipoleSource:
         object.__setattr__(self, "position", _float_triplet_tuple("position", self.position))
         if not np.isfinite(self.amplitude):
             raise ValueError(f"`amplitude` must be finite. Got {self.amplitude!r}.")
-        if not np.isfinite(self.radial_lut_dr) or self.radial_lut_dr < 0.0:
-            raise ValueError(f"`radial_lut_dr` must be >= 0. Got {self.radial_lut_dr!r}.")
 
     def has_finite_incident_power(self) -> bool:
         """Beam-power diagnostics do not apply to local dipole emitters."""
@@ -124,14 +121,13 @@ class DipoleSource:
         del polar_angles, azimuthal_angles
         ctype = np.dtype(dtype)
         pos_rcv = np.asarray(positions, dtype=float).reshape(-1, 3)
-        return _incident_coeffs_from_outgoing_expansion(
+        return _dipole_expansion_coefficients(
             receiver_positions=pos_rcv,
             source_positions=self.source_positions(),
-            outgoing_coeffs=self.outgoing_coeffs(dtype=ctype),
-            outgoing_lmax=self.outgoing_lmax,
+            moments=self.dipole_moments(),
             lmax=int(lmax),
             k_medium=self.angular_frequency() * self.medium_n,
-            radial_lut_dr=float(self.radial_lut_dr),
+            k0=self.angular_frequency(),
             dtype=ctype,
         )
 
@@ -151,7 +147,6 @@ class DipoleCollection:
         default_factory=lambda: np.zeros((0, 3), dtype=np.complex128)
     )
     amplitude: complex = 1.0
-    radial_lut_dr: float = 0.0
 
     def __post_init__(self) -> None:
         passive_wavenumber(self.medium_n)
@@ -166,8 +161,6 @@ class DipoleCollection:
         object.__setattr__(self, "dipole_moments", moments)
         if not np.isfinite(self.amplitude):
             raise ValueError(f"`amplitude` must be finite. Got {self.amplitude!r}.")
-        if not np.isfinite(self.radial_lut_dr) or self.radial_lut_dr < 0.0:
-            raise ValueError(f"`radial_lut_dr` must be >= 0. Got {self.radial_lut_dr!r}.")
 
     def has_finite_incident_power(self) -> bool:
         """Beam-power diagnostics do not apply to local dipole emitters."""
@@ -230,13 +223,12 @@ class DipoleCollection:
         del polar_angles, azimuthal_angles
         ctype = np.dtype(dtype)
         pos_rcv = np.asarray(positions, dtype=float).reshape(-1, 3)
-        return _incident_coeffs_from_outgoing_expansion(
+        return _dipole_expansion_coefficients(
             receiver_positions=pos_rcv,
             source_positions=self.source_positions(),
-            outgoing_coeffs=self.outgoing_coeffs(dtype=ctype),
-            outgoing_lmax=self.outgoing_lmax,
+            moments=self.dipole_moments_array(),
             lmax=int(lmax),
             k_medium=self.angular_frequency() * self.medium_n,
-            radial_lut_dr=float(self.radial_lut_dr),
+            k0=self.angular_frequency(),
             dtype=ctype,
         )

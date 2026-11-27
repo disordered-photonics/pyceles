@@ -59,7 +59,6 @@ def embedded_runs(request, cupy_runtime):
             dipole_moments=np.array(
                 [[1, 0.3j, -0.2], [0.1j, 0.5, 0], [0.2, -0.1j, 0.3], [-0.1j, 0.6, 0.2j], [0, 0, 0]]
             ),
-            radial_lut_dr=0.25,
         ),
     }
     cpu = Simulation(config, particles=particles)

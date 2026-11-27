@@ -12,6 +12,7 @@ from pyceles.core.periodic.reception import apply_periodic_reception
 from pyceles.core.periodic.types import periodic_source_k_parallel
 from pyceles.core.sources import DipoleCollection, DipoleSource
 from pyceles.core.sources.embedded import prepare_dipole_source
+from pyceles.core.svwf import regular_l1_fields_at_origin
 from pyceles.postprocessing.farfield.periodic import periodic_outgoing_amplitudes
 
 from .classification import classify_periodic_internal_points
@@ -19,7 +20,6 @@ from .components import NearFieldComponents
 from .excitation import exciting_coefficients, spherical_exciting_fields
 from .internal import compute_internal_field
 from .periodic_exterior import _accumulate_order_field
-from .periodic_interior import _local_regular_l1_fields_at_center
 from .slice import reshape_field_points
 
 if TYPE_CHECKING:
@@ -115,7 +115,7 @@ def periodic_outgoing_fields(
         backend=run.config.resolved_postprocessing_backend(),
         circumscribing_radii=circumscribing_radii,
     )
-    e[regular_points], h[regular_points] = _local_regular_l1_fields_at_center(
+    e[regular_points], h[regular_points] = regular_l1_fields_at_origin(
         local_l1_coeffs=local_l1,
         n_medium=run.config.n_medium,
         out_dtype=np.dtype(run.accum_dtype),

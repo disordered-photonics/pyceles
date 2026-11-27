@@ -62,7 +62,6 @@ def test_absorbing_host_dipole_fields_and_source_blocks_exclude_self_power(metho
         position=(0, 0, -170),
         dipole_moment=(1, 0.2j, 0.3),
         amplitude=0.8 + 0.1j,
-        radial_lut_dr=600 / 4096,
     )
     simulation = pcl.Simulation(
         pcl.SimulationConfig(

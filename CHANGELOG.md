@@ -75,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retain double-precision sample generation and expose physical outgoing intervals.
 
 ### Changed
+- Electric dipoles use native Green fields and coefficient projections without
+  radial interpolation. Their redundant `radial_lut_dr` option is removed;
+  general local expansions use the near-field evaluation's `lut_dr` setting.
 - CPU and GPU rectangular translations share canonical angular coefficients
   and bounded receiving workspaces, including independently selected output
   orders for multilevel and exact-near reception.

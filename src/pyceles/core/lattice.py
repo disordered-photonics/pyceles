@@ -50,7 +50,12 @@ def periodic_image_mask(
     exactly. Compare with the constructed image instead of that subtraction.
     """
     _, shifts = nearest_image_points(points, center, ax=ax, ay=ay)
-    return np.all(np.asarray(points).reshape(-1, 3) == np.asarray(center) + shifts, axis=1)
+    points = np.asarray(points).reshape(-1, 3)
+    # Either operand may be the explicitly constructed image. Testing both
+    # directions keeps the relation symmetric without a distance tolerance.
+    return np.all(points == np.asarray(center) + shifts, axis=1) | np.all(
+        points - shifts == np.asarray(center), axis=1
+    )
 
 
 @dataclass(frozen=True)

@@ -55,14 +55,12 @@ def test_internal_emission_and_external_illumination_obey_cluster_reciprocity(so
         medium_n=simulation.config.n_medium,
         position=(60, 0, 0),
         dipole_moment=(1, 0.3j, -0.2),
-        radial_lut_dr=0.25,
     )
     external = DipoleSource(
         550,
         medium_n=simulation.config.n_medium,
         position=(600, 0, 0),
         dipole_moment=(-0.1j, 0.6, 0.2j),
-        radial_lut_dr=0.25,
     )
     internal_run = simulation.run(internal, include_farfield=False)
     external_run = simulation.run(external, include_farfield=False)
@@ -91,14 +89,10 @@ def test_mixed_collection_fields_and_coefficients_are_coherent_sums(dtype):
     )
     positions = np.array([[20, 0, 0], [350, 0, 0], [600, 0, 0]])
     moments = np.array([[1, 0.3j, -0.2], [0.1j, 0.5, 0.1], [-0.1j, 0.6, 0.2j]])
-    collection = DipoleCollection(
-        550, medium_n=host, positions=positions, dipole_moments=moments, radial_lut_dr=0.25
-    )
+    collection = DipoleCollection(550, medium_n=host, positions=positions, dipole_moments=moments)
     simulation = _simulation(particles, host=host, dtype=dtype)
     singles = {
-        str(i): DipoleSource(
-            550, medium_n=host, position=tuple(pos), dipole_moment=tuple(moment), radial_lut_dr=0.25
-        )
+        str(i): DipoleSource(550, medium_n=host, position=tuple(pos), dipole_moment=tuple(moment))
         for i, (pos, moment) in enumerate(zip(positions, moments, strict=True))
     }
     basis = simulation.run_sources(singles, include_farfield=False)
@@ -225,7 +219,6 @@ def test_embedded_mlfmm_matches_pairwise_for_coefficients_fields_and_work(host, 
         medium_n=host,
         positions=positions[[0, 17]],
         dipole_moments=np.array([[1, 0.2j, 0], [0.3, 1, -0.1j]]),
-        radial_lut_dr=0.25,
     )
     expected = pairwise.run(source, include_farfield=False)
     actual = mlfmm.run(source, include_farfield=False)
@@ -334,9 +327,7 @@ def test_transparent_sphere_does_not_change_bulk_emission_or_reaction(position):
     host = 1.33 + 0.08j
     scatterer = Sphere((300, 0, 0), 40, 1.7 + 0.1j)
     transparent = LayeredSphere((0, 0, 0), (50, 80), (host, host))
-    source = DipoleSource(
-        550, medium_n=host, position=position, dipole_moment=(1, 0.3j, -0.2), radial_lut_dr=0.25
-    )
+    source = DipoleSource(550, medium_n=host, position=position, dipole_moment=(1, 0.3j, -0.2))
     reference = _simulation((scatterer,), host=host).run(source, include_farfield=False)
     actual = _simulation((transparent, scatterer), host=host).run(source, include_farfield=False)
     np.testing.assert_allclose(actual.coeffs[0], 0, atol=0)

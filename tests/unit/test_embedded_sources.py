@@ -244,6 +244,58 @@ def test_transparent_fractional_centre_in_another_cell_does_not_receive_singular
     assert placement.host_source is source and not placement.embedded
 
 
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("offset", [0.0, 10.0])
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("layered", [False, True])
+def test_matched_host_enclosure_is_distinct_from_centre_reception_exclusion(
+    periodic, offset, active, layered
+):
+    from pyceles.core.lattice import RectangularLattice2D
+
+    centre = np.array([-0.1, 20.2, 0.3])
+    particle = (
+        LayeredSphere(tuple(centre), (50, 80), (1.33, 1.33))
+        if layered
+        else Sphere(tuple(centre), 80, 1.33)
+    )
+    lattice = RectangularLattice2D(600, 650) if periodic else None
+    shift = np.array([600, -650, 0]) if periodic else np.zeros(3)
+    source = DipoleSource(
+        550,
+        medium_n=1.33,
+        position=tuple(centre + np.array([offset, 0, 0]) + shift),
+        dipole_moment=(1 if active else 0, 0, 0),
+    )
+    placement = locate_dipole_source(
+        ParticleCollection.from_particles((particle,)),
+        source,
+        lattice=lattice,
+        k_parallel=None if lattice is None else np.array([0.0013, -0.0007]),
+    )
+    assert placement.matched_enclosing_particles == ((0,) if active else ())
+    assert placement.nonreceiving_particles == ((0,) if active and offset == 0 else ())
+    assert placement.host_source is source and not placement.embedded
+    np.testing.assert_array_equal(placement.particle_indices, [-1])
+    assert len(placement.matched) == int(active)
+    if active:
+        local = placement.matched[0]
+        phase = 1 if lattice is None else np.exp(-1j * (shift[:2] @ np.array([0.0013, -0.0007])))
+        np.testing.assert_allclose(
+            local.local_source.dipole_moments(), source.dipole_moments() * phase
+        )
+        outside, enclosed, owners = placement.partition_host_enclosures(
+            np.array([0]),
+            lattice=lattice,
+            k_parallel=None if lattice is None else np.array([0.0013, -0.0007]),
+        )
+        assert not outside.source_positions().size
+        np.testing.assert_array_equal(owners, [0])
+        np.testing.assert_allclose(
+            enclosed.dipole_moments_array(), local.local_source.dipole_moments()
+        )
+
+
 def test_nonemitting_imported_particles_retain_dense_mode_coupling():
     lmax = 2
     matrix = np.eye(n_modes(lmax), dtype=complex) * (0.01 + 0.02j)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from typing import cast
 
@@ -16,7 +16,8 @@ from ..indexing import n_modes
 from ..lattice import RectangularLattice2D, nearest_image_points, periodic_image_mask
 from ..particles import LayeredSphere, ParticleCollection, Sphere, particle_contains_points
 from ..spherical_response import spherical_material_profile, spherical_response_coefficients
-from ..svwf import expansion_fields, iter_mode_tensors
+from ..svwf import expansion_fields
+from .common import _dipole_expansion_coefficients
 from .dipole import DipoleCollection, DipoleSource
 
 
@@ -38,6 +39,10 @@ class DipolePlacement:
     Host-only consumers need no material-interface solve. The original source
     retains its exterior-host convention; local source phases account for a
     periodic representative beside the containing particle.
+
+    ``matched_enclosing_particles`` records fully host-matched native bounds
+    containing active host emitters. Their emission stays in ``host_source``.
+    Only exact centre coincidences belong to ``nonreceiving_particles``.
     """
 
     source: DipoleSource | DipoleCollection
@@ -48,6 +53,99 @@ class DipolePlacement:
     local_refractive_indices: np.ndarray
     embedded: tuple[PlacedDipole, ...]
     nonreceiving_particles: tuple[int, ...]
+    matched: tuple[PlacedDipole, ...]
+
+    @property
+    def matched_enclosing_particles(self) -> tuple[int, ...]:
+        """Native bounds enclosing active emitters that remain host sources."""
+        return tuple(sorted({item.particle_index for item in self.matched}))
+
+    def partition_host_enclosures(
+        self,
+        particle_indices: np.ndarray,
+        *,
+        lattice: RectangularLattice2D | None = None,
+        k_parallel: np.ndarray | None = None,
+    ) -> tuple[DipoleCollection, DipoleCollection, np.ndarray]:
+        """Separate enclosed host sources, coalescing coincident coherent moments.
+
+        Enclosed sources use representatives beside their selected body. Bloch
+        phases move with those representatives; all other host sources retain
+        their original coordinates. The last array maps enclosed points to bodies.
+        """
+        active = (self.particle_indices == -1) & np.any(self.moments != 0, axis=1)
+        positions, moments, owners = [], [], []
+        for item, moment in self._coherent_enclosures(
+            self.matched, particle_indices, active, lattice=lattice, k_parallel=k_parallel
+        ):
+            positions.append(item.local_source.position)
+            moments.append(moment)
+            owners.append(item.particle_index)
+
+        def collection(positions, moments):
+            return DipoleCollection(
+                self.source.wavelength,
+                medium_n=self.source.medium_n,
+                positions=np.asarray(positions, dtype=float).reshape(-1, 3),
+                dipole_moments=np.asarray(moments, dtype=complex).reshape(-1, 3),
+            )
+
+        return (
+            collection(self.positions[active], self.moments[active]),
+            collection(positions, moments),
+            np.asarray(owners, dtype=np.intp),
+        )
+
+    def embedded_groups(
+        self,
+        particle_indices: np.ndarray,
+        *,
+        lattice: RectangularLattice2D | None = None,
+        k_parallel: np.ndarray | None = None,
+    ) -> tuple[PlacedDipole, ...]:
+        """Coherent native emitters in the reference cell, omitting canceled groups."""
+        active = (self.particle_indices >= 0) & np.any(self.moments != 0, axis=1)
+        return tuple(
+            replace(item, local_source=replace(item.local_source, dipole_moment=tuple(moment)))
+            for item, moment in self._coherent_enclosures(
+                self.embedded, particle_indices, active, lattice=lattice, k_parallel=k_parallel
+            )
+            if np.any(moment != 0)
+        )
+
+    def _coherent_enclosures(
+        self,
+        items: tuple[PlacedDipole, ...],
+        particle_indices: np.ndarray,
+        active: np.ndarray,
+        *,
+        lattice: RectangularLattice2D | None,
+        k_parallel: np.ndarray | None,
+    ) -> Iterator[tuple[PlacedDipole, np.ndarray]]:
+        """Consume a local active mask after putting coincident moments in one phase."""
+        selected_bodies = set(particle_indices)
+        for item in items:
+            if item.particle_index not in selected_bodies or not active[item.emitter_index]:
+                continue
+            point = np.asarray(item.local_source.position)
+            same = (
+                np.all(self.positions == point, axis=1)
+                if lattice is None
+                else periodic_image_mask(
+                    self.positions, self.positions[item.emitter_index], ax=lattice.ax, ay=lattice.ay
+                )
+            ) & active
+            local_moments = self.moments[same]
+            if lattice is not None:
+                _, shifts = nearest_image_points(
+                    self.positions[same], point, ax=lattice.ax, ay=lattice.ay
+                )
+                if k_parallel is not None:
+                    local_moments = (
+                        local_moments * np.exp(-1j * (shifts[:, :2] @ k_parallel))[:, None]
+                    )
+            active[same] = False
+            yield item, local_moments.sum(axis=0)
 
 
 @dataclass(frozen=True)
@@ -128,13 +226,25 @@ def locate_dipole_source(
             candidates.append(np.flatnonzero(distances <= particles.circumscribing_radii))
     embedded = []
     nonreceiving = set()
+    matched = []
     profiles: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+    def placed(emitter, index, particle, point, shift):
+        phase = 1.0 + 0j if k_parallel is None else complex(np.exp(1j * (shift[:2] @ k_parallel)))
+        local_source = DipoleSource(
+            source.wavelength,
+            medium_n=source.medium_n,
+            position=tuple(point),
+            dipole_moment=tuple(moments[emitter] * phase.conjugate()),
+        )
+        return PlacedDipole(emitter, index, particle, local_source, phase)
+
     for emitter, possible in enumerate(candidates):
         if not np.any(moments[emitter]):
             continue
         owner = None
         local_position = positions[emitter]
-        reference_phase = 1.0 + 0j
+        local_shift = np.zeros(3)
         for raw_index in possible:
             index = int(raw_index)
             particle = particles[index]
@@ -169,6 +279,8 @@ def locate_dipole_source(
                         )
                     if coincident:
                         nonreceiving.add(index)
+                        point = np.asarray(particle.position)
+                    matched.append(placed(emitter, index, particle, point, shift))
                     continue
                 real_interfaces = indices[:-1] != indices[1:]
                 if np.any(distance == radii[real_interfaces]):
@@ -178,11 +290,7 @@ def locate_dipole_source(
                     raise ValueError("A dipole cannot belong to overlapping particle interiors")
                 owner = index
                 local_position = point
-                reference_phase = (
-                    1.0 + 0j
-                    if k_parallel is None
-                    else complex(np.exp(1j * (shift[:2] @ k_parallel)))
-                )
+                local_shift = shift
             elif (
                 not isinstance(particle, (Sphere, LayeredSphere))
                 and distance < particle.circumscribing_radius()
@@ -203,13 +311,7 @@ def locate_dipole_source(
             radii, np.linalg.norm(local_position - container.position), "right"
         )
         local_indices[emitter] = indices[region]
-        local_source = DipoleSource(
-            source.wavelength,
-            medium_n=source.medium_n,
-            position=tuple(local_position),
-            dipole_moment=tuple(moments[emitter] * reference_phase.conjugate()),
-        )
-        embedded.append(PlacedDipole(emitter, owner, container, local_source, reference_phase))
+        embedded.append(placed(emitter, owner, container, local_position, local_shift))
         owners[emitter] = owner
     host_source: DipoleSource | DipoleCollection = source
     if embedded:
@@ -219,7 +321,6 @@ def locate_dipole_source(
             medium_n=source.medium_n,
             positions=positions[host],
             dipole_moments=moments[host],
-            radial_lut_dr=source.radial_lut_dr,
         )
     return DipolePlacement(
         source,
@@ -230,6 +331,7 @@ def locate_dipole_source(
         expose_read_only_view(local_indices),
         tuple(embedded),
         tuple(sorted(nonreceiving)),
+        tuple(matched),
     )
 
 
@@ -267,19 +369,19 @@ def source_expansion_coefficients(
     Angular modes have norm pi in the package convention, giving i*k*k0**2/pi.
     This is O(lmax**2) and needs no general mode-to-mode translation table.
     """
-    k0 = 2 * np.pi / source.wavelength
-    k = k0 * source.medium_n
-    prefactor = 1j * k * k0**2 / np.pi
-    moment = source.dipole_moments()[0]
-    coefficients = np.zeros(n_modes(lmax), dtype=np.complex128)
-    if not np.any(moment):
-        return coefficients
-    for m_indices, n_indices, m_all, n_all in iter_mode_tensors(
-        source.source_positions(), centre=centre, k=k, lmax=lmax, outgoing=inward
-    ):
-        coefficients[m_indices] = prefactor * (m_all[0, ::-1] @ moment)
-        coefficients[n_indices] = prefactor * (n_all[0, ::-1] @ moment)
-    return coefficients
+    return cast(
+        np.ndarray,
+        _dipole_expansion_coefficients(
+            receiver_positions=np.asarray(centre).reshape(1, 3),
+            source_positions=source.source_positions(),
+            moments=source.dipole_moments(),
+            k0=source.angular_frequency(),
+            k_medium=source.angular_frequency() * source.medium_n,
+            lmax=lmax,
+            inward=inward,
+            dtype=np.dtype(np.complex128),
+        )[0],
+    )
 
 
 @dataclass(frozen=True)

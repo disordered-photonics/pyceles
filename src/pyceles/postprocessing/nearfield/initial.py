@@ -20,6 +20,8 @@ from pyceles.core.geometry_bounds import coincident_point_mask
 from pyceles.core.radial import passive_wavenumber
 from pyceles.core.sources import (
     BlochPlaneWave,
+    DipoleCollection,
+    DipoleSource,
     FinitePlaneSpectrumSource,
     GaussianBeam,
     LocalExpansionSource,
@@ -28,6 +30,7 @@ from pyceles.core.sources import (
     is_normal_incidence,
     polarization_to_jones,
 )
+from pyceles.core.sources.dipole_fields import dipole_fields
 from pyceles.core.sources.plane_wave import _plane_wave_geometry
 
 from .scattered import compute_scattered_field
@@ -380,6 +383,7 @@ def compute_initial_field(
     polar_angles: np.ndarray,
     azimuthal_angles: np.ndarray,
     batch_size: int = 2048,
+    lut_dr: float = 0.0,
     show_progress: bool = True,
     force_general_initial_field: bool = False,
     backend: str = "numpy",
@@ -391,6 +395,8 @@ def compute_initial_field(
     Plane-wave phases use double precision. The general spectral path uses
     compute_dtype for contractions and accum_dtype for angular-row sums of
     both fields; the magnetic material factor follows angular accumulation.
+    ``lut_dr`` controls general local-multipole field tables; electric dipoles
+    and plane waves use analytic fields without radial interpolation.
     """
     k_valid = passive_wavenumber(k)
     k = k_valid.real if k_valid.imag == 0 else k_valid
@@ -422,6 +428,7 @@ def compute_initial_field(
         polar_angles=np.asarray(polar_angles, float),
         azimuthal_angles=np.asarray(azimuthal_angles, float),
         batch_size=int(batch_size),
+        lut_dr=lut_dr,
         show_progress=show_progress,
         backend=backend,
         compute_dtype=np.dtype(compute_dtype),
@@ -438,6 +445,7 @@ def _compute_initial_field_general(
     polar_angles: np.ndarray,
     azimuthal_angles: np.ndarray,
     batch_size: int,
+    lut_dr: float,
     show_progress: bool,
     backend: str,
     compute_dtype: np.dtype,
@@ -446,6 +454,22 @@ def _compute_initial_field_general(
     """General alpha-beta quadrature evaluator kept for flexible fallback paths."""
     pts = np.asarray(field_points, np.float64)
     n_medium_c = complex(n_medium)
+
+    if isinstance(beam, (DipoleSource, DipoleCollection)):
+        moments = (
+            beam.dipole_moments() if isinstance(beam, DipoleSource) else beam.dipole_moments_array()
+        )
+        return dipole_fields(
+            pts,
+            beam.source_positions(),
+            moments,
+            k=k,
+            k0=beam.angular_frequency(),
+            backend=backend,
+            compute_dtype=compute_dtype,
+            accum_dtype=accum_dtype,
+            batch_size=batch_size,
+        )
 
     if isinstance(beam, LocalExpansionSource):
         src_pos = np.asarray(beam.source_positions(), dtype=float).reshape(-1, 3)
@@ -462,7 +486,7 @@ def _compute_initial_field_general(
             k=k,
             lmax=beam.outgoing_lmax,
             n_medium=n_medium_c,
-            particle_distance_resolution=float(getattr(beam, "radial_lut_dr", 0.0)),
+            particle_distance_resolution=lut_dr,
             batch_size=int(batch_size),
             show_progress=show_progress,
             backend=backend,

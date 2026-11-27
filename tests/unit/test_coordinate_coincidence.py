@@ -33,7 +33,7 @@ def test_coincidence_rejects_invalid_tolerance(tolerance: float) -> None:
 
 
 def test_dipole_projection_does_not_confuse_large_coordinates_with_zero_separation() -> None:
-    source = DipoleSource(wavelength=550.0, radial_lut_dr=0.5)
+    source = DipoleSource(wavelength=550.0)
     receivers = np.asarray([[128, 256, 128], [-256, 128, 128]], dtype=float)
     shift = np.full(3, 2.0**30)
     shifted_source = replace(source, position=tuple(shift))
@@ -44,20 +44,10 @@ def test_dipole_projection_does_not_confuse_large_coordinates_with_zero_separati
         shifted_source.incident_coeffs(shift[None, :], lmax=1)
 
 
-def test_initial_local_field_masks_only_true_centers_and_reuses_owned_results(monkeypatch) -> None:
+def test_initial_dipole_field_masks_only_true_centers_after_large_translation() -> None:
     shift = np.full(3, 2.0**30)
     source = DipoleSource(wavelength=550.0, position=tuple(shift))
     points = shift[None, :] + np.asarray([[0, 0, 0], [128, 128, 128]])
-    electric = np.ones((2, 3), dtype=np.complex128)
-    magnetic = np.full((2, 3), 2, dtype=np.complex128)
-
-    def evaluate(_points, _positions, _coeffs, **kwargs):
-        # Exclude physical singularities before radial evaluation, while
-        # retaining the evaluator's owned output arrays for the final mask.
-        np.testing.assert_array_equal(kwargs["active_mask"], [False, True])
-        return electric, magnetic
-
-    monkeypatch.setattr(initial, "compute_scattered_field", evaluate)
     e, h = initial.compute_initial_field(
         points,
         k=2 * np.pi / 550,
@@ -67,11 +57,18 @@ def test_initial_local_field_masks_only_true_centers_and_reuses_owned_results(mo
         azimuthal_angles=np.empty(0),
         show_progress=False,
     )
-    assert e is electric
-    assert h is magnetic
     assert np.all(np.isnan(e[0])) and np.all(np.isnan(h[0]))
-    np.testing.assert_array_equal(e[1], 1)
-    np.testing.assert_array_equal(h[1], 2)
+    reference_e, reference_h = initial.compute_initial_field(
+        points[1:] - shift,
+        k=2 * np.pi / 550,
+        n_medium=1,
+        beam=replace(source, position=(0, 0, 0)),
+        polar_angles=np.empty(0),
+        azimuthal_angles=np.empty(0),
+        show_progress=False,
+    )
+    np.testing.assert_array_equal(e[1:], reference_e)
+    np.testing.assert_array_equal(h[1:], reference_h)
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
@@ -92,10 +89,11 @@ def test_zero_dipole_field_has_no_singularity_at_its_center(dtype):
     np.testing.assert_array_equal(source.incident_coeffs(np.array([[0, 0, 0]]), lmax=2), 0)
 
 
-def test_dipole_translation_rejects_queries_in_lut_padding():
-    source = DipoleSource(wavelength=550, medium_n=1.33 + 0.5j, radial_lut_dr=1)
-    with pytest.raises(ValueError, match="padding"):
-        source.incident_coeffs(np.array([[0.25, 0, 0]]), 2)
+def test_native_dipole_projection_has_no_artificial_lut_padding_boundary():
+    source = DipoleSource(wavelength=550, medium_n=1.33 + 0.5j)
+    assert np.all(np.isfinite(source.incident_coeffs(np.array([[0.25, 0, 0]]), 2)))
+    with pytest.raises(ValueError, match="coincide"):
+        source.incident_coeffs(np.zeros((1, 3)), 2)
 
 
 @pytest.mark.parametrize("factory", [DipoleSource, DipoleCollection])
@@ -107,7 +105,6 @@ def test_dipole_translation_rejects_queries_in_lut_padding():
         {"medium_n": 1 - 0.1j},
         {"medium_n": complex(1, np.nan)},
         {"amplitude": complex(1, np.inf)},
-        {"radial_lut_dr": np.nan},
     ],
 )
 def test_dipoles_validate_physical_parameters(factory, kwargs):

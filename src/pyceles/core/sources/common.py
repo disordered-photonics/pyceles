@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.spatial import cKDTree
 from scipy.special import eval_genlaguerre
 
-from ..geometry_bounds import coincident_point_mask, conservative_cross_set_max_distance
+from ..geometry_bounds import coincident_point_mask
 from ..indexing import index_vswf, n_modes
 from ..radial import passive_wavenumber
-from ..translation import RadialLUT, translation_ab5_table, translation_block_rect
+from ..svwf import iter_mode_tensors
 
 
 def _real_beam_wavenumber(k: complex) -> float:
@@ -103,70 +102,55 @@ def _dipole_outgoing_coeffs(
     return out
 
 
-def _incident_coeffs_from_outgoing_expansion(
+def _dipole_expansion_coefficients(
     *,
     receiver_positions: np.ndarray,
     source_positions: np.ndarray,
-    outgoing_coeffs: np.ndarray,
-    outgoing_lmax: int,
+    moments: np.ndarray,
     lmax: int,
     k_medium: complex,
-    radial_lut_dr: float,
+    k0: float,
+    inward: bool = True,
     dtype: np.dtype,
 ) -> np.ndarray:
-    """Translate outgoing multipoles to regular SVWFs at receiver centers."""
+    """Native Green addition theorem for electric dipoles, O(pairs * L**2).
+
+    Evaluate sensitive radial factors and source sums in double precision
+    before the requested coefficient storage cast. Angular duality reverses
+    m without conjugating radial factors; the SVWF angular norm is pi.
+    """
     pos_rcv = np.asarray(receiver_positions, dtype=float)
     pos_src = np.asarray(source_positions, dtype=float)
-    coeffs_src = np.asarray(outgoing_coeffs, dtype=dtype)
-    # Zero emitters have no singularity and do not set the radial table extent.
-    active = np.any(coeffs_src != 0, axis=1)
-    pos_src, coeffs_src = pos_src[active], coeffs_src[active]
-    dr_user = float(radial_lut_dr)
-    if dr_user < 0.0:
-        raise ValueError(f"`radial_lut_dr` must be >= 0. Got {radial_lut_dr!r}.")
-    k_abs = float(abs(k_medium))
-    if k_abs <= 0.0:
-        raise ValueError(f"`k_medium` must be non-zero for radial LUT setup. Got {k_medium!r}.")
+    moments = np.asarray(moments, dtype=np.complex128)
+    # Zero emitters have no singularity or projection work.
+    active = np.any(moments != 0, axis=1)
+    pos_src, moments = pos_src[active], moments[active]
     ns = int(pos_rcv.shape[0])
     nm = n_modes(int(lmax))
-    out = np.zeros((ns, nm), dtype=dtype)
+    out = np.zeros((ns, nm), dtype=np.complex128)
     if ns == 0 or pos_src.shape[0] == 0:
-        return out
+        return out.astype(dtype)
 
-    if np.any(coincident_point_mask(pos_rcv, pos_src)):
+    if inward and np.any(coincident_point_mask(pos_rcv, pos_src)):
         raise ValueError(
             "Outgoing source center and receiver center coincide for at least one pair. "
             "Outgoing-to-regular translation is singular at zero separation."
         )
 
-    full_order = max(int(lmax), int(outgoing_lmax))
-    ab5 = translation_ab5_table(full_order, dtype=dtype)
-    r_max = conservative_cross_set_max_distance(pos_rcv, pos_src)
-    radial_lut = RadialLUT(
-        lmax=full_order,
-        k=k_medium,
-        r_max=float(r_max),
-        dr=(1.0e-2 / k_abs) if dr_user == 0.0 else dr_user,
-        dtype=dtype,
-    )
-    distances, _ = cKDTree(pos_src).query(pos_rcv, k=1)
-    radial_lut.validate_interval(float(distances.min()), r_max)
-
-    for j in range(pos_src.shape[0]):
-        c_out = coeffs_src[j]
-        for i in range(ns):
-            rvec = pos_rcv[i] - pos_src[j]
-            wij = translation_block_rect(
-                int(lmax),
-                int(outgoing_lmax),
-                k_medium,
-                rvec,
-                ab5=ab5,
-                radial_lut=radial_lut,
-            )
-            out[i] += np.asarray(wij @ c_out, dtype=dtype)
-
-    return out
+    for position, moment in zip(pos_src, moments, strict=True):
+        for start in range(0, ns, 2048):
+            rows = slice(start, min(start + 2048, ns))
+            for m_columns, n_columns, m, n in iter_mode_tensors(
+                position - pos_rcv[rows],
+                centre=np.zeros(3),
+                k=k_medium,
+                lmax=lmax,
+                outgoing=inward,
+            ):
+                out[rows, m_columns] += (1j * k_medium * k0**2 / np.pi) * (m[:, ::-1] @ moment)
+                out[rows, n_columns] += (1j * k_medium * k0**2 / np.pi) * (n[:, ::-1] @ moment)
+    with np.errstate(over="raise", invalid="raise"):
+        return out.astype(dtype)
 
 
 def _validated_int(name: str, value: int | float, *, minimum: int | None = None) -> int:

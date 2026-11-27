@@ -8,16 +8,17 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from pyceles._dtypes import resolve_compute_accum_dtypes
-from pyceles._optional import asnumpy, import_cupy
 from pyceles.core.lattice import periodic_image_mask
 from pyceles.core.particles import LayeredSphere, ParticleCollection, Sphere
 from pyceles.core.periodic.types import periodic_source_k_parallel
 from pyceles.core.sources import DipoleCollection, DipoleSource
 from pyceles.core.sources.common import _validated_int
+from pyceles.core.sources.dipole_fields import dipole_fields
 from pyceles.core.sources.embedded import PreparedDipoleSource, dipole_arrays, prepare_dipole_source
+from pyceles.core.svwf import regular_l1_fields_at_origin
 from pyceles.postprocessing.nearfield.excitation import (
     exciting_coefficients,
-    spherical_exciting_fields,
+    spherical_reaction_coefficients,
 )
 from pyceles.postprocessing.nearfield.scattered import compute_scattered_field
 
@@ -106,35 +107,18 @@ def _host_mutual_fields(
     differences precede the compute cast; accumulate in the requested dtype.
     Use the selected backend without a radial LUT or a source-distance floor.
     """
-    compute, accum = resolve_compute_accum_dtypes(
-        compute_dtype=run.compute_dtype, accum_dtype=run.accum_dtype
-    )
     host_emitters = np.flatnonzero((prepared.particle_indices == -1) & np.any(moments != 0, axis=1))
-    if len(host_emitters) < 2:
-        return np.zeros((len(targets), 3), dtype=accum)
-    xp = import_cupy()[0] if run.config.resolved_postprocessing_backend() == "cupy" else np
-    real = np.float32 if compute == np.dtype(np.complex64) else np.float64
-    fields = xp.zeros((len(targets), 3), dtype=accum)
-    k = xp.asarray(run.k, dtype=compute)
-    k0 = xp.asarray(run.k0, dtype=real)
-    for emitter in host_emitters:
-        selected = np.flatnonzero(targets != emitter)
-        if not len(selected):
-            continue
-        displacement = positions[targets[selected]] - positions[emitter]
-        radii = np.linalg.norm(displacement, axis=1)
-        direction = xp.asarray(displacement / radii[:, None], dtype=real)
-        r = xp.asarray(radii, dtype=real)
-        moment = xp.asarray(moments[emitter], dtype=compute)
-        longitudinal = direction * (direction @ moment)[:, None]
-        scalar = xp.exp(1j * k * r) / (4 * np.pi * r)
-        value = (k0**2 * scalar)[:, None] * (
-            moment
-            - longitudinal
-            + (1 / (k * r) ** 2 - 1j / (k * r))[:, None] * (3 * longitudinal - moment)
-        )
-        fields[selected] += value
-    return np.asarray(asnumpy(fields), dtype=accum)
+    return dipole_fields(
+        positions[targets],
+        positions[host_emitters],
+        moments[host_emitters],
+        k=run.k,
+        k0=run.k0,
+        exclude_self=True,
+        backend=run.config.resolved_postprocessing_backend(),
+        compute_dtype=run.compute_dtype,
+        accum_dtype=run.accum_dtype,
+    )[0]
 
 
 def _reaction_field(
@@ -222,43 +206,25 @@ def _reaction_field(
     for local, owner in enumerate(owners):
         targets = active[prepared.particle_indices[active] == owner]
         particle = cast(Sphere | LayeredSphere, particles[int(owner)])
-        e, _ = spherical_exciting_fields(
+        local_coefficients = spherical_reaction_coefficients(
             positions[targets],
             particle=particle,
             incident=incoming[local],
             wavelength=run.config.wavelength,
             n_medium=run.config.n_medium,
-            lmax=run.config.lmax,
-            compute_dtype=compute,
+            incident_lmax=run.config.lmax,
+            receiving_lmax=1,
             accum_dtype=accum,
-            backend=backend,
+            source_responses=(
+                item.response for item in prepared.embedded if item.particle_index == owner
+            ),
         )
-        field[targets] = e
-        for emitter in prepared.embedded:
-            if emitter.particle_index != owner:
-                continue
-            response = emitter.response
-            regions = np.searchsorted(
-                response.radii,
-                np.linalg.norm(positions[targets] - response.centre, axis=1),
-                "right",
-            )
-            for region in np.unique(regions):
-                for self_term in (False, True):
-                    rows = targets[
-                        (regions == region) & ((targets == emitter.emitter_index) == self_term)
-                    ]
-                    if not len(rows):
-                        continue
-                    e, _ = response.region_fields(
-                        positions[rows],
-                        int(region),
-                        include_bulk=not self_term,
-                        compute_dtype=compute,
-                        accum_dtype=accum,
-                        backend=backend,
-                    )
-                    field[rows] += e
+        local_n = prepared.placement.local_refractive_indices[targets]
+        for material in np.unique(local_n):
+            rows = local_n == material
+            field[targets[rows]] = regular_l1_fields_at_origin(
+                local_l1_coeffs=local_coefficients[rows], n_medium=material, out_dtype=accum
+            )[0]
     return field * local_phase[:, None]
 
 

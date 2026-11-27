@@ -29,7 +29,6 @@ def test_host_shell_flux_loss_equals_volume_absorption(host, kind, dtype):
             medium_n=host,
             position=(0, -0.4, -0.1),
             dipole_moment=(1, 0.3j, -0.2),
-            radial_lut_dr=wavelength / 32768,
         )
     )
     run = pcl.Simulation(

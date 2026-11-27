@@ -6,6 +6,7 @@ import numpy as np
 
 from pyceles.core.periodic import PeriodicSpec, plane_wave_k_parallel
 from pyceles.core.periodic.reception import apply_periodic_reception
+from pyceles.core.svwf import regular_l1_fields_at_origin
 
 from .classification import classify_periodic_internal_points
 from .components import NearFieldComponents
@@ -15,46 +16,6 @@ from .slice import reshape_field_points
 
 if TYPE_CHECKING:
     from pyceles.simulation import ChannelResult
-
-
-def _local_regular_l1_fields_at_center(
-    *,
-    local_l1_coeffs: np.ndarray,
-    n_medium: complex,
-    out_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate point-local `E/H` from CELES-order local `l=1` coefficients.
-
-    The column ordering is the CELES-mode order restricted to `l=1`:
-    `tau=1,m=-1..1`, then `tau=2,m=-1..1`.
-
-    Only the `l=1` regular sector contributes to the field exactly at the
-    point-centered expansion origin; higher regular orders vanish there.
-    """
-    coeffs = np.asarray(local_l1_coeffs, dtype=np.complex128).reshape(-1, 6)
-    n_points = int(coeffs.shape[0])
-    e = np.zeros((n_points, 3), dtype=np.complex128)
-    h = np.zeros((n_points, 3), dtype=np.complex128)
-
-    a_m1 = coeffs[:, 0]
-    a_0 = coeffs[:, 1]
-    a_p1 = coeffs[:, 2]
-    b_m1 = coeffs[:, 3]
-    b_0 = coeffs[:, 4]
-    b_p1 = coeffs[:, 5]
-
-    c12 = 1.0 / np.sqrt(12.0)
-    c6 = 1.0 / np.sqrt(6.0)
-    medium = complex(n_medium)
-
-    e[:, 0] = c12 * (b_m1 + b_p1)
-    e[:, 1] = 1j * c12 * (b_p1 - b_m1)
-    e[:, 2] = c6 * b_0
-
-    h[:, 0] = -1j * medium * c12 * (a_m1 + a_p1)
-    h[:, 1] = medium * c12 * (a_p1 - a_m1)
-    h[:, 2] = -1j * medium * c6 * a_0
-    return np.asarray(e, dtype=out_dtype), np.asarray(h, dtype=out_dtype)
 
 
 def compute_periodic_near_field_interior(
@@ -150,7 +111,7 @@ def compute_periodic_near_field_interior(
                 compute_dtype=run.config.compute_dtype,
                 accum_dtype=run.accum_dtype,
             )
-            e_valid, h_valid = _local_regular_l1_fields_at_center(
+            e_valid, h_valid = regular_l1_fields_at_origin(
                 local_l1_coeffs=local_l1,
                 n_medium=run.config.n_medium,
                 out_dtype=np.dtype(np.complex128),

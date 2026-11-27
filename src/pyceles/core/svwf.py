@@ -47,6 +47,32 @@ def contract_modes(mode_coeffs: np.ndarray, mode_tensor: np.ndarray) -> np.ndarr
     return cast(np.ndarray, np.matmul(np.transpose(mode_tensor, (0, 2, 1)), mode_coeffs))
 
 
+def regular_l1_fields_at_origin(
+    *,
+    local_l1_coeffs: np.ndarray,
+    n_medium: complex,
+    out_dtype: np.dtype,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact E/Z0*H origin limit of local regular degree-one coefficients.
+
+    Columns are M,m=-1..1 followed by N,m=-1..1. Higher regular degrees
+    vanish at the origin. Sensitive basis combinations precede the storage cast.
+    """
+    coeffs = np.asarray(local_l1_coeffs, dtype=np.complex128).reshape(-1, 6)
+    e = np.empty((len(coeffs), 3), dtype=np.complex128)
+    h = np.empty_like(e)
+    a_m1, a_0, a_p1, b_m1, b_0, b_p1 = coeffs.T
+    c12, c6 = 1 / np.sqrt(12.0), 1 / np.sqrt(6.0)
+    medium = complex(n_medium)
+    e[:, 0] = c12 * (b_m1 + b_p1)
+    e[:, 1] = 1j * c12 * (b_p1 - b_m1)
+    e[:, 2] = c6 * b_0
+    h[:, 0] = -1j * medium * c12 * (a_m1 + a_p1)
+    h[:, 1] = medium * c12 * (a_p1 - a_m1)
+    h[:, 2] = -1j * medium * c6 * a_0
+    return np.asarray(e, dtype=out_dtype), np.asarray(h, dtype=out_dtype)
+
+
 def build_mode_tensors(
     *,
     l: int,

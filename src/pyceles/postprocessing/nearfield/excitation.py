@@ -6,23 +6,86 @@ from collections.abc import Iterable
 
 import numpy as np
 import numpy.typing as npt
-from scipy.spatial import cKDTree
 
 from pyceles._dtypes import resolve_compute_accum_dtypes
-from pyceles._optional import asnumpy
-from pyceles.core.geometry_bounds import conservative_set_diameter
-from pyceles.core.operators.coupling_pairwise_cupy import CuPyPairwiseCouplingOperator
+from pyceles.core.indexing import n_modes, n_scalar
+from pyceles.core.operators.reception import PairwiseRegularReception
 from pyceles.core.particles import LayeredSphere, ParticleCollection, Sphere
 from pyceles.core.periodic.reception import apply_periodic_reception
 from pyceles.core.periodic.types import PeriodicSpec
 from pyceles.core.sources import DipoleCollection, DipoleSource, Source
-from pyceles.core.sources.embedded import EmbeddedDipoleResponse
+from pyceles.core.sources.embedded import EmbeddedDipoleResponse, source_expansion_coefficients
 from pyceles.core.spherical_response import (
     spherical_material_profile,
     spherical_response_coefficients,
 )
 from pyceles.core.svwf import expansion_fields
-from pyceles.core.translation import RadialLUT, translation_ab5_table, translation_block
+from pyceles.core.translation import translate_coefficients
+
+
+def spherical_reaction_coefficients(
+    points: np.ndarray,
+    *,
+    particle: Sphere | LayeredSphere,
+    incident: np.ndarray,
+    wavelength: float,
+    n_medium: complex,
+    incident_lmax: int,
+    receiving_lmax: int,
+    source_responses: Iterable[EmbeddedDipoleResponse],
+    accum_dtype: npt.DTypeLike = np.complex128,
+) -> np.ndarray:
+    """Local regular reception with each point's entire bulk source omitted.
+
+    The homogeneous interface response, including the target's own reflection,
+    remains. Other emitters add a bare field only in their actual emitting layer.
+    Native preparation uses double precision; fixed local receiving order has
+    O(lmax**2) storage/work and does not build a full square translation.
+    """
+    radii, indices = spherical_material_profile(particle, n_medium)
+    responses = tuple(source_responses)
+    lmax = max((incident_lmax, *(response.lmax for response in responses)))
+    regular = np.zeros((len(indices), n_modes(lmax)), dtype=np.complex128)
+    outgoing = np.zeros_like(regular)
+
+    def add(target: np.ndarray, values: np.ndarray, order: int) -> None:
+        target.reshape(len(indices), 2, -1)[:, :, : n_scalar(order)] += values.reshape(
+            len(indices), 2, -1
+        )
+
+    # Keep the external field at its receiving order. Refining source-interface
+    # reaction must not silently change the globally truncated scattering model.
+    transmitted = spherical_response_coefficients(
+        wavelength=wavelength, radii=radii, indices=indices, lmax=incident_lmax, incident=incident
+    )
+    add(regular, transmitted[0], incident_lmax)
+    add(outgoing, transmitted[1], incident_lmax)
+    for response in responses:
+        add(regular, response.regular, response.lmax)
+        add(outgoing, response.outgoing, response.lmax)
+    regions = np.searchsorted(radii, np.linalg.norm(points - particle.position, axis=1), "right")
+    result = np.zeros((len(points), n_modes(receiving_lmax)), dtype=np.complex128)
+    for row, (point, region) in enumerate(zip(points, regions, strict=True)):
+        k = 2 * np.pi / wavelength * indices[region]
+        common = dict(
+            lmax_in=lmax,
+            lmax_out=receiving_lmax,
+            k=k,
+            displacement=point - np.asarray(particle.position),
+        )
+        result[row] = translate_coefficients(regular[region], family="interior", **common)
+        if np.any(outgoing[region] != 0):
+            result[row] += translate_coefficients(
+                outgoing[region], family="outgoing_to_regular", **common
+            )
+        for response in responses:
+            if response.emitter_layer == region and not np.array_equal(
+                point, response.local_source.position
+            ):
+                result[row] += source_expansion_coefficients(
+                    response.local_source, centre=point, lmax=receiving_lmax, inward=True
+                )
+    return np.asarray(result, dtype=accum_dtype)
 
 
 def exciting_coefficients(
@@ -83,41 +146,17 @@ def exciting_coefficients(
     )
     if len(particles) < 2 or not len(owners):
         return incoming
-    lut = RadialLUT(
-        lmax=lmax,
+    reception = PairwiseRegularReception(
+        positions,
+        lmax_out=lmax,
+        lmax_in=lmax,
         k=k,
-        r_max=conservative_set_diameter(positions),
-        dr=1e-2 / abs(k) if lut_dr == 0 else lut_dr,
-        dtype=compute_dtype,
+        lut_dr=lut_dr,
+        compute_dtype=compute_dtype,
+        accum_dtype=accum_dtype,
+        backend=backend,
     )
-    # The outgoing table may contain a padded singular prefix. Validate the
-    # physical distances used by these rows before either unchecked backend
-    # samples it; unrelated source-source pairs are not part of this action.
-    distances, _ = cKDTree(positions).query(positions[owners], k=2)
-    lut.validate_interval(float(np.min(distances[:, 1])), conservative_set_diameter(positions))
-    if backend == "cupy":
-        coupling = CuPyPairwiseCouplingOperator(
-            lmax=lmax,
-            k=k,
-            positions=positions,
-            ab5=None,
-            radial_lut=lut,
-            dtype=compute_dtype,
-        )
-        received = coupling.apply_rows(
-            np.asarray(coeffs).reshape(-1), owners, accum_dtype=accum_dtype
-        )
-        incoming += np.asarray(asnumpy(received)).reshape(len(owners), -1)
-        return incoming
-    ab5 = translation_ab5_table(lmax, dtype=compute_dtype)
-    outgoing = np.asarray(coeffs, dtype=compute_dtype).astype(accum_dtype, copy=False)
-    for local, owner in enumerate(owners):
-        for emitter in range(len(particles)):
-            if emitter != owner:
-                block = translation_block(
-                    lmax, k, positions[owner] - positions[emitter], ab5=ab5, radial_lut=lut
-                )
-                incoming[local] += block.astype(accum_dtype) @ outgoing[emitter]
+    incoming += reception.apply(coeffs, owners)
     return incoming
 
 
