@@ -322,7 +322,7 @@ def test_dipole_source_work_inherits_resolved_postprocessing_backend(monkeypatch
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
-def test_coherent_host_mutual_work_matches_numpy_on_gpu(cupy_runtime, dtype):
+def test_coherent_host_mutual_work_matches_numpy_on_gpu(dtype):
     source = pcl.DipoleCollection(
         550,
         medium_n=1.33,

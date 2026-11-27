@@ -202,7 +202,7 @@ def test_absorbing_hierarchy_numpy_actions_and_solve(absorbing_hierarchy):
 
 
 @pytest.mark.gpu
-def test_absorbing_hierarchy_cupy_actions_and_solve(cupy_runtime, absorbing_hierarchy):
+def test_absorbing_hierarchy_cupy_actions_and_solve(absorbing_hierarchy):
     reference, coupling, particles, options, far_targets, dense = absorbing_hierarchy
     # Sampled cases upload either dense or on-the-fly maps explicitly below;
     # the depth-1 case exercises public MLFMM preparation's exact fallback.

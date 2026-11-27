@@ -379,9 +379,7 @@ def test_complex_host_cpu_ewald_adjoint_matches_inner_product(cache: bool) -> No
 
 
 @pytest.mark.fake_gpu
-def test_native_lsqr_forwards_operator_and_accumulation_dtypes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_native_lsqr_forwards_operator_and_accumulation_dtypes() -> None:
     # Keep this test self-contained: importing a helper from test_solvers makes
     # mypy discover that un-packaged test module under two different names.
     cupy = SimpleNamespace(
@@ -484,10 +482,7 @@ def test_native_lsqr_forwards_operator_and_accumulation_dtypes(
 
 
 @pytest.mark.fake_gpu
-def test_native_lsqr_can_carry_a_known_correction_residual(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    del monkeypatch
+def test_native_lsqr_can_carry_a_known_correction_residual() -> None:
     cupy = SimpleNamespace(
         asarray=np.asarray,
         asnumpy=np.asarray,

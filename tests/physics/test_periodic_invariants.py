@@ -211,11 +211,9 @@ def test_periodic_observables_are_invariant_to_wrapped_xy_translation_numpy(
 @pytest.mark.parametrize("method", ["ewald", "rayleigh"])
 @pytest.mark.parametrize("polar_angle", [0.0, 0.35])
 def test_periodic_observables_are_invariant_to_wrapped_xy_translation_cupy(
-    cupy_runtime: tuple[Any, Any],
     method: Literal["ewald", "rayleigh"],
     polar_angle: float,
 ) -> None:
-    del cupy_runtime
     particles = _mixed_periodic_particles()
     reference = _run_periodic_case(
         particles,
@@ -273,11 +271,9 @@ def test_periodic_seam_crossing_preserves_close_pair_observables_numpy(
 )
 @pytest.mark.parametrize("method", ["ewald", "rayleigh"])
 def test_periodic_seam_crossing_preserves_close_pair_observables_cupy(
-    cupy_runtime: tuple[Any, Any],
     z_separation: float,
     method: Literal["ewald", "rayleigh"],
 ) -> None:
-    del cupy_runtime
     particles, translated_particles = _seam_pair_and_translation(z_separation)
 
     reference = _run_periodic_case(

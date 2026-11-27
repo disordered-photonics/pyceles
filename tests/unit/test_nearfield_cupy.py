@@ -40,14 +40,12 @@ pytestmark = pytest.mark.gpu
     ],
 )
 def test_fused_scattered_near_field_matches_numpy(
-    cupy_runtime: tuple[Any, Any],
     lmax: int,
     compute_dtype: Any,
     accum_dtype: Any,
     rtol: float,
     atol: float,
 ) -> None:
-    del cupy_runtime
     rng = np.random.default_rng(1024 + lmax)
     positions = rng.uniform(-300.0, 300.0, size=(5, 3))
     points = rng.uniform(-500.0, 500.0, size=(9, 3)) + np.asarray([0.0, 0.0, 900.0])
@@ -102,7 +100,6 @@ def test_fused_scattered_near_field_matches_numpy(
 )
 @pytest.mark.parametrize("host", [1.0, 1.33 + 0.5j])
 def test_batched_sphere_internal_field_matches_numpy(
-    cupy_runtime: tuple[Any, Any],
     lmax: int,
     compute_dtype: Any,
     rtol: float,
@@ -110,7 +107,6 @@ def test_batched_sphere_internal_field_matches_numpy(
     host: complex,
 ) -> None:
     """Exercise the multi-pair CuPy internal-field contraction path."""
-    del cupy_runtime
     centers = np.array(
         [[0.0, 0.0, 0.0], [320.0, 0.0, 0.0], [0.0, 320.0, 0.0]],
         dtype=float,
@@ -163,11 +159,9 @@ def test_batched_sphere_internal_field_matches_numpy(
 
 
 def test_cupy_internal_field_parity_crosses_real_batch_boundaries(
-    cupy_runtime: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check real-device parity when one field spans several pair batches."""
-    del cupy_runtime
     import pyceles.postprocessing.nearfield.internal as internal_module
 
     def tiny_batch(**kwargs: Any) -> int:
@@ -237,7 +231,6 @@ def test_cupy_internal_workspace_planner_does_not_change_pool_limit(
 )
 @pytest.mark.parametrize("host", [1.0, 1.33 + 0.5j])
 def test_batched_layered_internal_field_matches_numpy(
-    cupy_runtime: tuple[Any, Any],
     lmax: int,
     compute_dtype: Any,
     rtol: float,
@@ -245,7 +238,6 @@ def test_batched_layered_internal_field_matches_numpy(
     host: complex,
 ) -> None:
     """Exercise batched core/shell radial combinations on a real GPU."""
-    del cupy_runtime
     centers = np.array(
         [[0.0, 0.0, 0.0], [320.0, 0.0, 0.0], [0.0, 320.0, 0.0]],
         dtype=float,
@@ -302,11 +294,8 @@ def test_batched_layered_internal_field_matches_numpy(
     np.testing.assert_allclose(h_gpu, h_ref, rtol=rtol, atol=atol)
 
 
-def test_mixed_sphere_layered_internal_field_matches_numpy(
-    cupy_runtime: tuple[Any, Any],
-) -> None:
+def test_mixed_sphere_layered_internal_field_matches_numpy() -> None:
     """Ensure sphere and layered archetypes compose under CuPy dispatch."""
-    del cupy_runtime
     particles = [
         Sphere(position=(0.0, 0.0, 0.0), radius=90.0, refractive_index=1.5 + 0.0j),
         LayeredSphere(

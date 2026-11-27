@@ -51,9 +51,7 @@ def _config(method, dtype, host):
 @pytest.mark.parametrize("method", ["ewald", "rayleigh"])
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
-def test_periodic_dipoles_gpu_matches_cpu_for_solve_fields_and_reaction(
-    cupy_runtime, method, dtype, host
-):
+def test_periodic_dipoles_gpu_matches_cpu_for_solve_fields_and_reaction(method, dtype, host):
     cfg = _config(method, dtype, host)
     matrix = np.eye(n_modes(2), dtype=complex) * (0.001 + 0.002j)
     matrix[0, 7], matrix[5, 2] = 0.003 - 0.001j, -0.002j
@@ -117,9 +115,7 @@ def test_periodic_dipoles_gpu_matches_cpu_for_solve_fields_and_reaction(
     "dtype,accum",
     [(np.complex64, np.complex64), (np.complex64, np.complex128), (np.complex128, np.complex128)],
 )
-def test_rectangular_gpu_reception_keeps_self_images_and_owned_outputs(
-    cupy_runtime, orders, dtype, accum
-):
+def test_rectangular_gpu_reception_keeps_self_images_and_owned_outputs(orders, dtype, accum):
     out, inc = orders
     boundary = PeriodicSpec(
         RectangularLattice2D(600, 650),
@@ -171,7 +167,7 @@ def test_rectangular_gpu_reception_keeps_self_images_and_owned_outputs(
 
 
 @pytest.mark.parametrize("solver", ["direct", "bicgstab", "lsqr"])
-def test_periodic_embedded_gpu_sources_use_existing_solver_interfaces(cupy_runtime, solver):
+def test_periodic_embedded_gpu_sources_use_existing_solver_interfaces(solver):
     cfg = replace(_config("ewald", "complex128", 1.33 + 0.08j), solver_method=solver)
     particles = (LayeredSphere((590, 20, 0), (20, 35), (1.5, 1.8 + 0.1j)),)
     source = DipoleSource(
@@ -189,7 +185,7 @@ def test_periodic_embedded_gpu_sources_use_existing_solver_interfaces(cupy_runti
     assert np.all(np.isnan(fields.E_total)) and np.all(np.isnan(fields.H_total))
 
 
-def test_periodic_gpu_source_blocks_share_one_bloch_boundary(cupy_runtime):
+def test_periodic_gpu_source_blocks_share_one_bloch_boundary():
     cfg = _config("rayleigh", "complex64", 1.33 + 0.08j)
     particles = (LayeredSphere((590, 20, 0), (20, 35), (1.5, 1.8 + 0.1j)),)
     source = DipoleSource(550, medium_n=cfg.n_medium, position=(615.1, 20.3, 0.7))
@@ -210,7 +206,7 @@ def test_periodic_gpu_source_blocks_share_one_bloch_boundary(cupy_runtime):
 
 
 @pytest.mark.parametrize("method", ["ewald", "rayleigh"])
-def test_periodic_gpu_reception_rejects_active_source_origins(cupy_runtime, method):
+def test_periodic_gpu_reception_rejects_active_source_origins(method):
     cfg = _config(method, "complex128", 1.33 + 0.08j)
     positions = np.asarray([[10.0, 20.0, 30.0]])
     points = positions + np.asarray([600.0, -650.0, 0.0])

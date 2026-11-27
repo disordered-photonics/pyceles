@@ -188,7 +188,7 @@ def test_selected_reception_matches_independent_blocks_and_preserves_inputs(cupy
     )
 
 
-def test_cupy_expansion_crosses_batches_with_promoted_accumulation(cupy_runtime, monkeypatch):
+def test_cupy_expansion_crosses_batches_with_promoted_accumulation(monkeypatch):
     import pyceles.core.svwf as svwf
 
     monkeypatch.setattr(svwf, "_cupy_svwf_pair_batch_size", lambda **kwargs: 2)
@@ -213,7 +213,7 @@ def test_cupy_expansion_crosses_batches_with_promoted_accumulation(cupy_runtime,
         np.testing.assert_allclose(value, target, rtol=3e-6, atol=1e-8)
 
 
-def test_high_order_cupy_reaction_combines_radial_factors_before_cast(cupy_runtime):
+def test_high_order_cupy_reaction_combines_radial_factors_before_cast():
     source = DipoleSource(550, position=(65, 0, 0))
     particle = LayeredSphere((0, 0, 0), (50, 80), (1.5 + 0.1j, 1.7))
     config = SimulationConfig(

@@ -341,9 +341,8 @@ def host_dense_assembly_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.fake_gpu
-def test_solve_sources_core_direct_cupy_dense_fallback_releases_dense_cache(
-    monkeypatch, host_dense_assembly_adapter
-):
+@pytest.mark.usefixtures("host_dense_assembly_adapter")
+def test_solve_sources_core_direct_cupy_dense_fallback_releases_dense_cache(monkeypatch):
     sim = _single_sphere_sim(operator_backend="cupy", solver_method="direct")
     recorded: dict[str, object] = {}
     lu_payload = ("lu", "piv")
@@ -404,9 +403,8 @@ def test_solve_sources_core_direct_cupy_dense_fallback_releases_dense_cache(
 
 
 @pytest.mark.fake_gpu
-def test_solve_sources_core_direct_cupy_reuses_lu_without_reassembling_dense_A(
-    monkeypatch, host_dense_assembly_adapter
-):
+@pytest.mark.usefixtures("host_dense_assembly_adapter")
+def test_solve_sources_core_direct_cupy_reuses_lu_without_reassembling_dense_A(monkeypatch):
     sim = _single_sphere_sim(operator_backend="cupy", solver_method="direct")
     apply_calls = 0
     factorize_calls = 0

@@ -128,10 +128,8 @@ def test_shifted_ewald_routing_is_independent_of_coordinate_units(cupy_runtime, 
 
 @pytest.mark.parametrize("method", ("ewald", "rayleigh"))
 def test_periodic_cupy_complex_host_simulation_matches_numpy(
-    cupy_runtime: tuple[Any, Any],
     method: Literal["ewald", "rayleigh"],
 ) -> None:
-    del cupy_runtime
     host = 1.33 + 0.08j
     wavelength = 550.0
     lattice = RectangularLattice2D(ax=900.0, ay=850.0)

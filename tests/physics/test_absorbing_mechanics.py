@@ -178,7 +178,7 @@ def test_fixed_minkowski_model_has_a_continuous_lossless_host_limit():
 
 
 @pytest.mark.gpu
-def test_absorbing_periodic_enclosures_keep_source_images_and_bloch_phase(cupy_runtime):
+def test_absorbing_periodic_enclosures_keep_source_images_and_bloch_phase():
     host, q = 1.33 + 0.08j, np.array([0.23, -0.17])
     source = pcl.DipoleSource(
         1, medium_n=host, position=(0.012, 0.007, 0.003), dipole_moment=(1, 0.7j, 0.2)
