@@ -20,7 +20,7 @@ from pyceles.core.operators.mlfmm_directional import (
     directional_transforms,
     structured_directional_transforms,
 )
-from pyceles.core.translation import translation_ab5_table, translation_block_regular
+from pyceles.core.translation import translate_coefficients
 
 
 def _directional_legendre_4pi_reference(n: int, x: float) -> np.ndarray:
@@ -252,34 +252,46 @@ def test_directional_grid_beta_order_matches_validated_multilevel_convention() -
 
 
 @pytest.mark.reference
-def test_directional_phase_mediation_tracks_exact_axial_recenter_channels() -> None:
+def test_directional_phase_mediation_matches_exact_recenter_channels() -> None:
     """Directional phase mediation oracle against exact regular translation.
 
     Reference context:
     Dufva et al., PIER B 4 (2008) 79-99, translational addition-theorem
     framework used for the exact regular-translation baseline.
     """
-    box_order = 4
-    transforms = directional_transforms(box_order, grid_order=6)
+    source_order = 4
+    box_order = 15
+    transforms = directional_transforms(box_order, grid_order=17)
     rng = np.random.default_rng(31)
-    box_state = rng.standard_normal(n_modes(box_order)) + 1j * rng.standard_normal(
-        n_modes(box_order)
+    source_state = rng.standard_normal(n_modes(source_order)) + 1j * rng.standard_normal(
+        n_modes(source_order)
     )
 
     k = 2.0 * np.pi / 550.0
     delta = np.array([30.0, 0.0, 130.0], dtype=float)
     phase = np.exp(1j * k * (transforms.grid.directions @ delta))
+    # Translating a finite expansion generates higher angular orders.
+    box_state = translate_coefficients(
+        source_state,
+        lmax_in=source_order,
+        lmax_out=box_order,
+        k=k,
+        displacement=np.zeros(3),
+        family="interior",
+    )
 
     sampled_channels = tuple(
         channel * phase for channel in box_outgoing_to_directional(transforms, box_state)
     )
 
-    exact_state = translation_block_regular(
-        box_order,
-        k,
-        delta,
-        ab5=translation_ab5_table(box_order, dtype=np.complex128),
-    ) @ np.asarray(box_state, dtype=np.complex128)
+    exact_state = translate_coefficients(
+        source_state,
+        lmax_in=source_order,
+        lmax_out=box_order,
+        k=k,
+        displacement=delta,
+        family="interior",
+    )
     exact_channels = box_outgoing_to_directional(transforms, exact_state)
 
     rel = np.linalg.norm(
@@ -287,7 +299,7 @@ def test_directional_phase_mediation_tracks_exact_axial_recenter_channels() -> N
             [lhs - rhs for lhs, rhs in zip(sampled_channels, exact_channels, strict=True)]
         )
     ) / np.linalg.norm(np.concatenate(exact_channels))
-    assert rel < 0.8
+    assert rel < 2e-9
 
 
 @pytest.mark.parametrize("beta_perm", ([1, 2, 0], [0, 0, 2], [0, 1, 3]))

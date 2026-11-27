@@ -36,22 +36,15 @@ from pyceles.linear import solve_linear_system
     ],
     ids=lambda case: f"depth{case[0]}-{'dense' if case[1] else 'otf'}-{case[2]}",
 )
-def absorbing_hierarchy(request):
+def absorbing_hierarchy(request, sampled_mlfmm_positions):
     depth, dense, dtype = request.param
-    corners = np.array([[x, y, z] for x in (-4.0, 4.0) for y in (-4.0, 4.0) for z in (-4.0, 4.0)])
-    positions = np.vstack(
-        [
-            corners + offset
-            for offset in ([0, 0, 0], [0.2, 0.15, 0.1], [0.5, 0.3, 0.25], [0.6, 0.5, 0.4])
-        ]
-        + [corners[0] + [[1.1, 0.2, 0.1], [2.3, 0.45, 0.3], [0.6, 1.2, 0.3]]]
-    )
+    positions = sampled_mlfmm_positions(depth)
     host = 1.33 + 0.1j
     particles = spheres_from_arrays(
         positions=positions, radii=np.full(len(positions), 0.04), refractive_indices=1.7 + 0.03j
     )
     options = MLFMMOptions(
-        max_leaf_particles=2, max_depth=depth, accuracy_level=2, order_additive=1
+        max_leaf_particles=2, max_depth=depth, order_additive=4, interpolation_half_width=3
     )
     reference = prepare_matvec(
         lmax=1,
@@ -126,7 +119,7 @@ def _check_hierarchy(reference, candidate, far_targets, backend):
     assert error / (np.linalg.norm(asnumpy(wx)) * np.linalg.norm(y)) < tolerance
 
     # Isolate far destinations so strong exact-near interactions cannot conceal
-    # approximation errors. Accuracy level 2 is an ordinal setting, not rtol.
+    # approximation errors. The default accuracy level is ordinal, not rtol.
     for source, targets in far_targets.items():
         probe = np.zeros((len(reference.positions), 6), dtype=dtype)
         probe[source] = rng.normal(size=6) + 1j * rng.normal(size=6)
@@ -136,7 +129,7 @@ def _check_hierarchy(reference, candidate, far_targets, backend):
             assert (
                 np.linalg.norm(actual[targets] - expected[targets])
                 / np.linalg.norm(expected[targets])
-                < 0.01
+                < 1e-3
             )
         else:
             np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=1e-12)

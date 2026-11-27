@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
 
@@ -13,9 +12,7 @@ from pyceles.core.operators.coupling_pairwise import PairwiseCouplingOperator
 from pyceles.core.operators.coupling_pairwise_cupy import CuPyPairwiseCouplingOperator
 from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
-    MLFMMLevelOperators,
     MLFMMOptions,
-    MLFMMTransferOperators,
     apply_multilevel_mlfmm,
     apply_single_level_mlfmm,
     box_order_rokhlin_like,
@@ -46,19 +43,10 @@ from pyceles.core.operators.mlfmm_directional import (
 from pyceles.core.operators.mlfmm_partition import MLFMMBox, build_uniform_mlfmm_partition
 from pyceles.core.translation import (
     RadialLUT,
+    translate_coefficients,
     translation_ab5_table,
     translation_block,
-    translation_block_rect,
 )
-
-
-@dataclass(frozen=True)
-class _TransferScaffold:
-    levels: tuple[MLFMMLevelOperators, ...]
-    transfer: MLFMMTransferOperators
-    child_level: int
-    parent_level: int
-    leaf_level: int
 
 
 def _single_level_fixture() -> tuple[np.ndarray, np.ndarray, int, float]:
@@ -353,91 +341,21 @@ def _transfer_fixture() -> tuple[np.ndarray, np.ndarray, int, float]:
 
 
 @pytest.fixture(scope="module")
-def transfer_scaffold():
+def transfer_operators():
     positions, radii, lmax, k = _transfer_fixture()
     partition = build_uniform_mlfmm_partition(
         positions,
         particle_circumscribing_radii=radii,
-        depth=2,
+        depth=3,
     )
     operators = build_multilevel_mlfmm_operators(
         lmax=lmax,
         k=k,
         positions=positions,
         partition=partition,
-        box_order=11,
+        build_leaf_maps=False,
     )
-    child_level = int(operators.leaf_level)
-    parent_level = int(child_level - 1)
-    levels = list(operators.levels)
-    for level_idx in (parent_level, child_level):
-        level = levels[level_idx]
-        levels[level_idx] = MLFMMLevelOperators(
-            level=int(level.level),
-            coords=level.coords,
-            centers=level.centers,
-            parent_indices=level.parent_indices,
-            children=level.children,
-            box_order=int(level.box_order),
-            translator_order=int(level.translator_order),
-            grid_order=int(level.grid_order),
-            directional=directional_transforms(
-                int(level.box_order), grid_order=int(level.grid_order)
-            ),
-            far_offset_batches=level.far_offset_batches,
-            offset_diagonals=level.offset_diagonals,
-        )
-    child = levels[child_level]
-    parent = levels[parent_level]
-    interpolation = directional_interpolation(child.grid_order, parent.grid_order)
-    anterpolation = directional_anterpolation(child.grid_order, parent.grid_order)
-    grouped: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
-    for child_idx, parent_idx_raw in enumerate(child.parent_indices):
-        parent_idx = int(parent_idx_raw)
-        shift = (
-            int(child.coords[child_idx, 0] - 2 * parent.coords[parent_idx, 0]),
-            int(child.coords[child_idx, 1] - 2 * parent.coords[parent_idx, 1]),
-            int(child.coords[child_idx, 2] - 2 * parent.coords[parent_idx, 2]),
-        )
-        grouped.setdefault(shift, []).append((int(child_idx), parent_idx))
-    batches = {
-        shift: (
-            np.asarray([pair[0] for pair in pairs], dtype=np.int64),
-            np.asarray([pair[1] for pair in pairs], dtype=np.int64),
-        )
-        for shift, pairs in grouped.items()
-    }
-    phase_up: dict[tuple[int, int, int], np.ndarray] = {}
-    phase_down: dict[tuple[int, int, int], np.ndarray] = {}
-    for shift, (child_indices, parent_indices) in batches.items():
-        delta = np.asarray(
-            parent.centers[int(parent_indices[0])] - child.centers[int(child_indices[0])],
-            dtype=float,
-        )
-        phase_up[shift] = np.asarray(
-            np.exp(1j * complex(k) * (parent.directional.grid.directions @ delta)),
-            dtype=np.complex128,
-        )
-        phase_down[shift] = np.asarray(
-            np.exp(1j * complex(k) * (parent.directional.grid.directions @ (-delta))),
-            dtype=np.complex128,
-        )
-    scaffold = _TransferScaffold(
-        levels=tuple(levels),
-        transfer=MLFMMTransferOperators(
-            child_level=child_level,
-            parent_level=parent_level,
-            interpolation=interpolation,
-            anterpolation=anterpolation,
-            batches_by_shift=batches,
-            phase_up_by_shift=phase_up,
-            phase_down_by_shift=phase_down,
-        ),
-        child_level=child_level,
-        parent_level=parent_level,
-        leaf_level=int(operators.leaf_level),
-    )
-    return scaffold, k
+    return operators, lmax, k
 
 
 def _full_exact_apply(
@@ -1176,21 +1094,27 @@ def test_directional_receive_adjoint_factors_match_canonical_basis() -> None:
 
 
 @pytest.mark.reference
-@pytest.mark.slow
-def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_scaffold) -> None:
-    scaffold, k = transfer_scaffold
-    transfer = scaffold.transfer
+def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_operators) -> None:
+    operators, lmax, k = transfer_operators
+    transfer = operators.transfers[0]
     shift = sorted(transfer.batches_by_shift)[0]
     child_idx_batch, parent_idx_batch = transfer.batches_by_shift[shift]
     child_idx = int(child_idx_batch[0])
     parent_idx = int(parent_idx_batch[0])
-    child_level = scaffold.levels[scaffold.child_level]
-    parent_level = scaffold.levels[scaffold.parent_level]
+    child_level = operators.levels[transfer.child_level]
+    parent_level = operators.levels[transfer.parent_level]
 
     rng = np.random.default_rng(123)
-    child_box_state = rng.standard_normal(
-        n_modes(child_level.box_order)
-    ) + 1j * rng.standard_normal(n_modes(child_level.box_order))
+    # Leave room for the angular content introduced by recentering the source.
+    source_state = rng.standard_normal(n_modes(lmax)) + 1j * rng.standard_normal(n_modes(lmax))
+    child_box_state = translate_coefficients(
+        source_state,
+        lmax_in=lmax,
+        lmax_out=child_level.box_order,
+        k=k,
+        displacement=np.zeros(3),
+        family="interior",
+    )
     child_channels = np.vstack(
         box_outgoing_to_directional(child_level.directional, child_box_state)
     )
@@ -1205,41 +1129,55 @@ def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_scaff
     delta = np.asarray(
         parent_level.centers[parent_idx] - child_level.centers[child_idx], dtype=float
     )
-    exact_parent_state = translation_block_rect(
-        parent_level.box_order,
-        child_level.box_order,
-        k,
-        delta,
-        ab5=translation_ab5_table(
-            max(parent_level.box_order, child_level.box_order), dtype=np.complex128
-        ),
+    exact_parent_state = translate_coefficients(
+        source_state,
+        lmax_in=lmax,
+        lmax_out=parent_level.box_order,
+        k=k,
+        displacement=delta,
         family="interior",
-    ) @ np.asarray(child_box_state, dtype=np.complex128)
+    )
     exact_parent_channels = np.vstack(
         box_outgoing_to_directional(parent_level.directional, exact_parent_state)
     )
     rel = np.linalg.norm(sampled_parent_channels - exact_parent_channels) / np.linalg.norm(
         exact_parent_channels
     )
-    assert rel < 0.80
+    assert rel < 2e-9
 
 
 @pytest.mark.reference
-@pytest.mark.slow
-def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_scaffold) -> None:
-    scaffold, k = transfer_scaffold
-    transfer = scaffold.transfer
+def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_operators) -> None:
+    operators, lmax, k = transfer_operators
+    transfer = operators.transfers[0]
     shift = sorted(transfer.batches_by_shift)[0]
     child_idx_batch, parent_idx_batch = transfer.batches_by_shift[shift]
     child_idx = int(child_idx_batch[0])
     parent_idx = int(parent_idx_batch[0])
-    child_level = scaffold.levels[scaffold.child_level]
-    parent_level = scaffold.levels[scaffold.parent_level]
+    child_level = operators.levels[transfer.child_level]
+    parent_level = operators.levels[transfer.parent_level]
 
     rng = np.random.default_rng(321)
-    parent_channels = rng.standard_normal(
-        (2, parent_level.directional.grid.directions.shape[0])
-    ) + 1j * rng.standard_normal((2, parent_level.directional.grid.directions.shape[0]))
+    source_state = rng.standard_normal(n_modes(lmax)) + 1j * rng.standard_normal(n_modes(lmax))
+    parent_state = translate_coefficients(
+        source_state,
+        lmax_in=lmax,
+        lmax_out=parent_level.box_order,
+        k=k,
+        displacement=np.zeros(3),
+        family="interior",
+    )
+    # A bandlimited regular field has quadrature-weighted incoming channels.
+    parent_channels = (
+        np.vstack(box_outgoing_to_directional(parent_level.directional, parent_state))
+        * parent_level.directional.grid.weights
+    )
+    np.testing.assert_allclose(
+        directional_to_box_regular(parent_level.directional, *parent_channels),
+        parent_state,
+        rtol=2e-12,
+        atol=2e-14,
+    )
     shifted = (
         parent_channels
         * np.asarray(transfer.phase_down_by_shift[shift], dtype=np.complex128)[None, :]
@@ -1256,25 +1194,18 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_sca
     delta = np.asarray(
         child_level.centers[child_idx] - parent_level.centers[parent_idx], dtype=float
     )
-    parent_state = directional_to_box_regular(
-        parent_level.directional,
-        parent_channels[0],
-        parent_channels[1],
-    )
-    exact_child_state = translation_block_rect(
-        child_level.box_order,
-        parent_level.box_order,
-        k,
-        delta,
-        ab5=translation_ab5_table(
-            max(child_level.box_order, parent_level.box_order), dtype=np.complex128
-        ),
+    exact_child_state = translate_coefficients(
+        source_state,
+        lmax_in=lmax,
+        lmax_out=child_level.box_order,
+        k=k,
+        displacement=delta,
         family="interior",
-    ) @ np.asarray(parent_state, dtype=np.complex128)
+    )
     rel = np.linalg.norm(sampled_child_state - exact_child_state) / np.linalg.norm(
         exact_child_state
     )
-    assert rel < 0.50
+    assert rel < 1e-10
 
 
 def test_leaf_receive_shared_memory_falls_back_to_four_warps_at_order_50() -> None:

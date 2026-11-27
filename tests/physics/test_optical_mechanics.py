@@ -400,7 +400,7 @@ def test_focused_beam_restores_displacements_and_equilibrium_is_downstream():
         forces.append(force)
     # Source quadrature has its own error control, separate from the exact
     # coefficient contraction. These grids resolve the smooth pupil integral.
-    assert_allclose(forces[0], forces[1], rtol=5e-4, atol=1e-13)
+    assert_allclose(forces[0], forces[1], rtol=3e-4, atol=1e-13)
 
 
 def test_reusable_force_preparation_handles_new_channels_and_origin_changes():

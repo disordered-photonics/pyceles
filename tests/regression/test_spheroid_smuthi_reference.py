@@ -134,8 +134,8 @@ def test_spheroid_cross_sections_match_smuthi_oracles() -> None:
             run_tm.cross_sections.extinction, case.cext_tm, rtol=2e-5, atol=0.0
         )
         np.testing.assert_allclose(
-            run_te.cross_sections.scattering, case.csca_te, rtol=1e-3, atol=0.0
+            run_te.cross_sections.scattering, case.csca_te, rtol=3e-4, atol=0.0
         )
         np.testing.assert_allclose(
-            run_tm.cross_sections.scattering, case.csca_tm, rtol=1e-3, atol=0.0
+            run_tm.cross_sections.scattering, case.csca_tm, rtol=3e-4, atol=0.0
         )

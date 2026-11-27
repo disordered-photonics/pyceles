@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from pyceles._optional import import_cupy
@@ -112,3 +113,21 @@ def _require_gpu_runtime_for_marked_tests(
 @pytest.fixture(scope="session")
 def cupy_runtime(_gpu_compilation_cache_env: None) -> tuple[Any, Any]:
     return _require_cupy_runtime()
+
+
+@pytest.fixture(scope="module")
+def sampled_mlfmm_positions() -> Callable[[int], np.ndarray]:
+    """Nonuniform clusters with comparable sampled leaf sizes for k near 1.3."""
+
+    def build(depth: int) -> np.ndarray:
+        # Depth 1 exercises exact fallback. Scaling the deeper domains keeps
+        # leaf boxes comparable; this is not a fixed-geometry convergence scan.
+        scale = {1: 1.0, 2: 1.0, 3: 2.0, 4: 4.0}[depth]
+        corners = np.array(
+            [[x, y, z] for x in (-4.0, 4.0) for y in (-4.0, 4.0) for z in (-4.0, 4.0)]
+        )
+        offsets = ([0, 0, 0], [0.2, 0.15, 0.1], [0.5, 0.3, 0.25], [0.6, 0.5, 0.4])
+        extra = [[1.1, 0.2, 0.1], [2.3, 0.45, 0.3], [0.6, 1.2, 0.3]]
+        return scale * np.vstack([corners + offset for offset in offsets] + [corners[0] + extra])
+
+    return build

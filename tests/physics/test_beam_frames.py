@@ -134,8 +134,9 @@ def test_collimated_beam_has_plane_wave_polarization_and_continuous_fields(
     for left, right in ((1, 2), (6, 7)):
         for before, after in zip(fields[left], fields[right], strict=True):
             np.testing.assert_allclose(before, after, rtol=5e-11, atol=5e-11)
+    rotation = _rotation(0, angles[4][1] - angles[3][1])
     for before, after in zip(fields[3], fields[4], strict=True):
-        assert np.linalg.norm(after - before) / np.linalg.norm(before) < 1e-3
+        np.testing.assert_allclose(after, before @ rotation.T, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.parametrize("source_type", [BesselBeam, CartesianPolarizedBesselBeam])

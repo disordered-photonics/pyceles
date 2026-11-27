@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
 from pyceles.core.angular import periodic_azimuthal_weights, trapezoidal_weights
 from pyceles.core.conversions import pwp_to_svwf_regular
@@ -9,8 +10,8 @@ from pyceles.postprocessing.nearfield import compute_initial_field
 
 
 @pytest.mark.reference
-def test_gaussian_initial_field_focus_amplitude_against_smuthi_style_case():
-    """SMUTHI-style Gaussian focus sanity check (homogeneous medium)."""
+def test_gaussian_initial_field_at_focus_matches_angular_integral():
+    """The vector angular spectrum has a nonparaxial focal amplitude."""
     wavelength = 532.0
     amplitude = 1.0
     focal = np.array([[-100.0, 100.0, 200.0]])
@@ -27,9 +28,8 @@ def test_gaussian_initial_field_focus_amplitude_against_smuthi_style_case():
     )
     k = 2 * np.pi / wavelength
 
-    # Increased angular discretization to keep the focus-amplitude error <= 1e-3.
-    polar = np.linspace(0.0, np.pi, 1400)
-    azimuthal = np.linspace(0.0, 2 * np.pi, 1400, endpoint=False)
+    polar = np.linspace(0.0, np.pi / 2, 8193)
+    azimuthal = np.linspace(0.0, 2 * np.pi, 64, endpoint=False)
 
     E, _ = compute_initial_field(
         focal,
@@ -41,8 +41,12 @@ def test_gaussian_initial_field_focus_amplitude_against_smuthi_style_case():
         batch_size=1,
         show_progress=False,
     )
-    normE = np.linalg.norm(E[0])
-    assert abs(normE - amplitude) < 1e-3
+    # Azimuthal integration gives pi*(1+cos(beta)); u=sin(beta)**2
+    # reduces the remaining focal integral to a scalar reference.
+    a = (k * beam.beam_width / 2) ** 2
+    expected = amplitude * a / 2 * quad(lambda u: (1 + np.sqrt(1 - u)) * np.exp(-a * u), 0, 1)[0]
+    direction = np.array([-np.sin(beam.azimuthal_angle), np.cos(beam.azimuthal_angle), 0])
+    np.testing.assert_allclose(E[0], expected * direction, rtol=1e-5, atol=1e-13)
 
 
 def test_gaussian_beam_tilted_incidence_runs():
@@ -89,7 +93,7 @@ def test_gaussian_beam_tilted_fast_vs_general_initial_field_agree():
         ],
         dtype=float,
     )
-    polar = np.linspace(0.0, np.pi, 481)
+    polar = np.linspace(0.0, np.pi / 2, 481)
     azimuthal = np.linspace(0.0, 2 * np.pi, 181, endpoint=False)
 
     E_fast, H_fast = compute_initial_field(
@@ -113,8 +117,8 @@ def test_gaussian_beam_tilted_fast_vs_general_initial_field_agree():
         show_progress=False,
     )
 
-    np.testing.assert_allclose(E_fast, E_gen, rtol=1e-3, atol=1e-3)
-    np.testing.assert_allclose(H_fast, H_gen, rtol=1e-3, atol=1e-3)
+    assert np.linalg.norm(E_fast - E_gen) / np.linalg.norm(E_gen) < 2e-4
+    assert np.linalg.norm(H_fast - H_gen) / np.linalg.norm(H_gen) < 2e-4
 
 
 def test_general_initial_field_uses_periodic_azimuth_weights():

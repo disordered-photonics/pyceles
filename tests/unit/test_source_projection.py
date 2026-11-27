@@ -800,10 +800,11 @@ def test_laguerre_gaussian_projection_matches_high_resolution_reference():
         azimuthal_phase=0.15,
     )
     lmax = 3
-    coarse_polar = np.linspace(0.0, np.pi, 401)
-    coarse_az = np.linspace(0.0, 2.0 * np.pi, 241, endpoint=False)
-    fine_polar = np.linspace(0.0, np.pi, 641)
-    fine_az = np.linspace(0.0, 2.0 * np.pi, 401, endpoint=False)
+    # This forward beam is negligible outside the upper hemisphere.
+    coarse_polar = np.linspace(0.0, np.pi / 2, 801)
+    coarse_az = np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)
+    fine_polar = np.linspace(0.0, np.pi / 2, 1601)
+    fine_az = np.linspace(0.0, 2.0 * np.pi, 256, endpoint=False)
 
     got = project_source_to_svwf(
         positions,
@@ -819,7 +820,7 @@ def test_laguerre_gaussian_projection_matches_high_resolution_reference():
         polar_angles=fine_polar,
         azimuthal_angles=fine_az,
     )
-    np.testing.assert_allclose(got, ref, rtol=1e-3, atol=1e-3)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < 2e-4
 
 
 @pytest.mark.reference
@@ -842,10 +843,12 @@ def test_focused_laguerre_projection_matches_high_resolution_reference():
         sine_condition_apodization=True,
     )
     lmax = 3
-    coarse_polar = np.linspace(0.0, np.pi, 321)
-    coarse_az = np.linspace(0.0, 2.0 * np.pi, 201, endpoint=False)
-    fine_polar = np.linspace(0.0, np.pi, 721)
-    fine_az = np.linspace(0.0, 2.0 * np.pi, 481, endpoint=False)
+    # Include the pupil edge exactly instead of discretizing an aperture step.
+    pupil_angle = np.arcsin(source.numerical_aperture / source.medium_n.real)
+    coarse_polar = np.linspace(0.0, pupil_angle, 257)
+    coarse_az = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+    fine_polar = np.linspace(0.0, pupil_angle, 513)
+    fine_az = np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)
 
     got = project_source_to_svwf(
         positions,
@@ -861,4 +864,4 @@ def test_focused_laguerre_projection_matches_high_resolution_reference():
         polar_angles=fine_polar,
         azimuthal_angles=fine_az,
     )
-    np.testing.assert_allclose(got, ref, rtol=1e-3, atol=1e-3)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < 2e-5

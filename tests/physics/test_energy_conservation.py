@@ -119,9 +119,8 @@ def test_lossless_cluster_plane_wave_has_negligible_absorption():
 
     assert c_ext > 0.0
     assert c_sca > 0.0
-    assert c_abs >= -1e-8
-    assert abs(c_abs) / c_ext < 1e-3
-    np.testing.assert_allclose(c_ext, c_sca, rtol=1e-3, atol=0.0)
+    np.testing.assert_allclose(c_abs, 0.0, rtol=0.0, atol=1e-12 * c_ext)
+    np.testing.assert_allclose(c_ext, c_sca, rtol=5e-5, atol=0.0)
 
 
 def test_pec_sphere_plane_wave_has_zero_local_absorption():

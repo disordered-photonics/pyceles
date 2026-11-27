@@ -55,24 +55,10 @@ def test_compact_regular_blocks_match_independent_dense_reference(orders, k, use
 
 
 @pytest.fixture(scope="module")
-def reception_hierarchy():
+def reception_hierarchy(sampled_mlfmm_positions):
     @cache
     def build(depth, k, dense=False, compute_dtype=np.complex128):
-        if depth == 4:
-            # Exercise a deep tree without subwavelength leaves amplifying
-            # roundoff in sampled box states before the receiver is tested.
-            corners = np.array(
-                [[x, y, z] for x in (-12.0, 12.0) for y in (-12.0, 12.0) for z in (-12.0, 12.0)]
-            )
-            offsets = ([0, 0, 0], [0.6, 0.45, 0.3], [1.5, 0.9, 0.75], [1.8, 1.5, 1.2])
-            extra = [[3.3, 0.6, 0.3], [6.9, 1.35, 0.9], [1.8, 3.6, 0.9]]
-        else:
-            corners = np.array(
-                [[x, y, z] for x in (-4.0, 4.0) for y in (-4.0, 4.0) for z in (-4.0, 4.0)]
-            )
-            offsets = ([0, 0, 0], [0.2, 0.15, 0.1], [0.5, 0.3, 0.25], [0.6, 0.5, 0.4])
-            extra = [[1.1, 0.2, 0.1], [2.3, 0.45, 0.3], [0.6, 1.2, 0.3]]
-        positions = np.vstack([corners + offset for offset in offsets] + [corners[0] + extra])
+        positions = sampled_mlfmm_positions(depth)
         lut = RadialLUT(
             1, k, np.linalg.norm(np.ptp(positions, axis=0)), 2 * np.pi / 8192, dtype=compute_dtype
         )
@@ -86,7 +72,7 @@ def reception_hierarchy():
                 max_leaf_particles=2,
                 max_depth=depth,
                 accuracy_level=3,
-                order_additive=2,
+                order_additive=4,
                 interpolation_half_width=3,
             ),
             build_leaf_maps=dense,
