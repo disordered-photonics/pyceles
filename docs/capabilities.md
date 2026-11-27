@@ -80,6 +80,17 @@ residual inconsistency between the local and far-field identities, including
 operator approximation, quadrature, or
 basis-truncation effects.
 
+## Optical force and torque
+
+Particle forces and torques are calculated after the solve, with NumPy/CuPy
+finite pairwise/MLFMM and periodic Ewald/Rayleigh reception; finite periodic
+image sums use NumPy. Lossless-host loads support all particle responses,
+including arbitrary dense T matrices. Absorbing-host targets require native
+sphere, layered-sphere or PEC boundaries. Enclosed emitters admit combined
+body/source loads; material-only separation requires lossless immediate emitter
+material. All loads use Minkowski stress. See [optical mechanics](optical-mechanics.md)
+for selection, units and independent receiving/reaction orders.
+
 ## Particles and geometry
 
 `Simulation(config, particles=[...])` accepts explicit particle descriptors and

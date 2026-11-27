@@ -72,3 +72,6 @@ multiple-scattering literature and ideas demonstrated in earlier implementations
 - Beutel et al., *treams - a T-matrix-based scattering code for nanophotonics*,
   Computer Physics Communications 297 (2024) 109076.
   https://doi.org/10.1016/j.cpc.2023.109076
+- Farsund and Felderhof, *Force, torque, and absorbed energy for a body of
+  arbitrary shape and constitution in an electromagnetic radiation field*,
+  Physica A 227 (1996) 108-130. https://doi.org/10.1016/0378-4371(96)00009-X

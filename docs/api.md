@@ -165,7 +165,26 @@ are not inferred, so `farfield.initial`, `farfield.total`, and flux diagnostics
 are unavailable. The scattered angular spectrum and finite total fields remain
 available.
 
+Dipole coefficients and homogeneous dipole E/H use native radial functions and
+the analytic Green tensor on NumPy/CuPy. Dipole sources have no radial-LUT
+resolution parameter; `SimulationConfig.radial_lut_dr` independently controls
+particle coupling and scattered-field tables.
+
 ## Postprocessing
+
+Optical force and torque:
+
+- `pyceles.compute_force_torque`
+- `pyceles.prepare_force_torque`
+- `pyceles.PreparedForceTorque`
+- `pyceles.OpticalForceTorque`
+
+Calculate loads after a finite or periodic solve, with particle selection,
+reusable preparation, torque origins and explicit SI conversion. The default
+reports material-only loads; `load_scope="particle_and_emitters"` includes
+enclosed sources. Absorbing-host targets require actual native spherical
+boundaries. See [optical force and torque](optical-mechanics.md) for source
+partitions, convergence controls and the fixed Minkowski stress definition.
 
 Near-field helpers:
 

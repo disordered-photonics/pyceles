@@ -146,6 +146,10 @@ For near-field slices, multi-source runs, imported T matrices, dipoles, and
 HDF5 output, see [`docs/quickstart.md`](docs/quickstart.md) and
 [`docs/workflows.md`](docs/workflows.md).
 
+Finite and periodic particle forces and torques, repeated calculations and
+explicit SI conversion are described in
+[`docs/optical-mechanics.md`](docs/optical-mechanics.md).
+
 ## Examples and benchmarks
 
 The `examples/` directory is curated around direct public-API workflows:
@@ -157,6 +161,8 @@ The `examples/` directory is curated around direct public-API workflows:
 - `examples/inspect_standard_tmatrix.py` inspects an imported standard-format
   T-matrix file.
 - `examples/sources_demo.py` renders the supported incident-source families.
+- `examples/forces_demo.py` scans forces on two separated spheres, with normal
+  and tilted illumination and an isolated-particle baseline.
 - `examples/particles_demo.py` compares near- and far-field responses for the
   same 500-particle geometry represented by layered spheres, rotated spheroids,
   and PEC spheres.

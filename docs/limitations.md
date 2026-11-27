@@ -71,6 +71,20 @@ This page records current limitations.
   Exact source-point total fields are masked as `NaN`. Local reaction order and
   global coupling order require independent convergence checks near interfaces.
 
+## Optical mechanics
+
+- Loads use Minkowski electromagnetic stress in a passive homogeneous,
+  isotropic, nonmagnetic host. Pressure and hydrodynamic forces require a
+  separate mechanical model.
+- In absorbing hosts, selected targets must have actual native spherical outer
+  boundaries. An imported T matrix or a spheroid's circumscribing sphere does
+  not supply the required material trace.
+- Separating material from an enclosed ideal emitter requires lossless immediate
+  emitter material. Other layers and the exterior may absorb. Combined
+  body/emitter loads remain available with absorbing local material.
+- Outgoing, receiving and local reaction orders need independent convergence
+  checks. See [optical force and torque](optical-mechanics.md).
+
 ## Periodic workflows
 
 Periodic boundary conditions remain experimental.

@@ -11,6 +11,7 @@ Start with [index.md](index.md). The current public pages are:
 - [capabilities](capabilities.md),
 - [API map](api.md),
 - [workflow notes](workflows.md),
+- [optical force and torque](optical-mechanics.md),
 - [particle storage](particle_storage.md),
 - [performance notes](performance.md),
 - [validation](validation.md),

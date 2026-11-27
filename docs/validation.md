@@ -62,6 +62,10 @@ The test suite covers, among other areas:
   invariants;
 - near-field, far-field, cross-section, power-balance, absorption, and dipole
   diagnostics;
+- optical force and torque against independent surface-stress integrals,
+  Mie pressure, absorbed spin, host-shell balance and spatial covariance;
+- coherent embedded-source load partitions and finite/periodic reception
+  with independent receiving orders on both backends;
 - HDF5 persistence and standard spectral `.tmat.h5` basis conversion;
 - periodic Ewald helpers, Rayleigh diagnostics, and selected periodic backend
   checks;
