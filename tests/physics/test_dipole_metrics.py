@@ -308,15 +308,22 @@ def test_dipole_source_work_inherits_resolved_postprocessing_backend(monkeypatch
     seen: dict[str, str] = {}
 
     def _fake_compute_scattered_field(*args, **kwargs):
-        seen["backend"] = kwargs["backend"]
+        seen["scattered_backend"] = kwargs["backend"]
         pts = np.asarray(args[0], dtype=float)
         zeros = np.zeros((pts.shape[0], 3), dtype=np.complex128)
         return zeros, zeros
 
+    def _fake_dipole_fields(*args, **kwargs):
+        seen["mutual_backend"] = kwargs["backend"]
+        points = np.asarray(args[0]).reshape(-1, 3)
+        zeros = np.zeros((points.shape[0], 3), dtype=np.complex128)
+        return zeros, zeros
+
     monkeypatch.setattr(dipole_metrics, "compute_scattered_field", _fake_compute_scattered_field)
+    monkeypatch.setattr(dipole_metrics, "dipole_fields", _fake_dipole_fields)
     out = pcl.compute_dipole_source_work(run)
 
-    assert seen["backend"] == "cupy"
+    assert seen == {"scattered_backend": "cupy", "mutual_backend": "cupy"}
     np.testing.assert_allclose(out.power_ratio, 1.0, rtol=1e-13, atol=0.0)
 
 

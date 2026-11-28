@@ -11,7 +11,7 @@ from pyceles.core.sources import PlaneWave
 from pyceles.postprocessing.nearfield import excitation
 
 
-@pytest.mark.parametrize("backend", ["numpy", "cupy"])
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 def test_selected_reception_rejects_nonrepresentable_outgoing_padding(backend):
     particles = ParticleCollection.from_particles(
         tuple(Sphere((x, 0, 0), 0.001, 1.5) for x in (0, 0.1, 100))
