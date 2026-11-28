@@ -42,7 +42,7 @@ from .mlfmm import (
     MLFMMTransferOperators,
     _regular_leaf_receive_map,
 )
-from .mlfmm_directional import _SAMPLED_DIRECTIONAL_CHANNELS
+from .mlfmm_directional import _SAMPLED_DIRECTIONAL_CHANNELS, MLFMMDirectionalInterpolation
 from .mlfmm_directional_cupy import (
     CuPyDirectionalInterpolationData,
     CuPyDirectionalTransformsData,
@@ -53,7 +53,7 @@ from .mlfmm_directional_cupy import (
     _copy_directional_host,
     _directional_to_box_regular_adjoint_cupy,
     _directional_to_box_regular_cupy,
-    _upload_directional_map,
+    _upload_directional_map_pair,
     _upload_directional_transforms,
 )
 from .mlfmm_partition import MLFMMPartition
@@ -197,7 +197,7 @@ class CuPyHostTransferData:
 
     child_level: int
     parent_level: int
-    interpolation: Any
+    interpolation: MLFMMDirectionalInterpolation
     batches_by_shift: dict[Offset3, tuple[np.ndarray, np.ndarray]]
     phase_up_by_shift: dict[Offset3, np.ndarray]
     phase_down_by_shift: dict[Offset3, np.ndarray]
@@ -351,6 +351,7 @@ class CuPyMLFMMLevelData:
     directional: CuPyDirectionalTransformsData
     far_offset_batches: dict[Offset3, CuPyOffsetBatchData]
     offset_diagonals: dict[Offset3, Any]
+    transfer_scratch_directions: int = 0
 
 
 @dataclass(frozen=True)
@@ -364,6 +365,14 @@ class CuPyMLFMMTransferData:
     batches_by_shift: dict[Offset3, CuPyOffsetBatchData]
     phase_up_by_shift: dict[Offset3, Any]
     phase_down_by_shift: dict[Offset3, Any]
+
+    @property
+    def map_bytes(self) -> int:
+        total = self.map_up.nbytes + self.map_down.nbytes
+        if self.map_up.storage == "factored":
+            # The two traversal maps share one immutable unit phase vector.
+            total -= int(self.map_up.matrix[2].nbytes)
+        return int(total)
 
 
 @dataclass(frozen=True)
@@ -1990,26 +1999,24 @@ def _upload_transfer(
         name=f"transfer[{transfer.child_level}->{transfer.parent_level}].parent_reflection_permutation",
     )
     child_inv = np.ascontiguousarray(np.argsort(child_perm), dtype=np.int32)
-    interp_csr = transfer.interpolation.matrix.tocsr().astype(np.complex128)
-    map_up_csr = interp_csr[parent_perm, :][:, child_inv].tocsr().astype(np.complex128)
+    factors = transfer.interpolation.factors
+    physical_factors: tuple[Any, ...]
+    if len(factors) == 1:
+        physical_factors = (factors[0][parent_perm, :][:, child_inv].tocsr(),)
+    else:
+        # Reindex only the physical endpoints; the intermediate is the
+        # canonical theta/phi angular grid, including polar continuation.
+        physical_factors = (
+            factors[0][:, child_inv].tocsr(),
+            factors[1][parent_perm, :].tocsr(),
+        )
     # Directional interpolation weights are real by construction and the
     # reflection permutations are mutual inverses. Keep the downward map as
     # the exact transpose partner of the upward map: the reverse traversal can
     # then reuse the opposite forward map as the Hermitian adjoint without
     # storing a second reverse-only representation.
-    map_down_csr = map_up_csr.T.tocsr()
-
-    map_up = _upload_directional_map(
-        map_up_csr,
-        source_order=int(interp_csr.shape[1]),
-        target_order=int(interp_csr.shape[0]),
-        cupy=cupy,
-        cupyx_sparse=cupyx_sparse,
-    )
-    map_down = _upload_directional_map(
-        map_down_csr,
-        source_order=int(map_down_csr.shape[1]),
-        target_order=int(map_down_csr.shape[0]),
+    map_up, map_down = _upload_directional_map_pair(
+        physical_factors,
         cupy=cupy,
         cupyx_sparse=cupyx_sparse,
     )
@@ -2072,28 +2079,36 @@ def _upload_multilevel(
         )
     cpu_level_by_index = {int(level.level): level for level in multilevel.levels}
     levels = tuple(_upload_level(level, cupy=cupy) for level in multilevel.levels)
+    transfers = tuple(
+        _upload_transfer(
+            transfer,
+            child_reflection_permutation=np.asarray(
+                cpu_level_by_index[
+                    int(transfer.child_level)
+                ].directional.grid.reflection_permutation,
+                dtype=np.int32,
+            ),
+            parent_reflection_permutation=np.asarray(
+                cpu_level_by_index[
+                    int(transfer.parent_level)
+                ].directional.grid.reflection_permutation,
+                dtype=np.int32,
+            ),
+            cupy=cupy,
+            cupyx_sparse=cupyx_sparse,
+        )
+        for transfer in multilevel.transfers
+    )
+    scratch_by_child = {
+        transfer.child_level: transfer.map_up.intermediate_size for transfer in transfers
+    }
+    levels = tuple(
+        replace(level, transfer_scratch_directions=scratch_by_child.get(level.level, 0))
+        for level in levels
+    )
     return CuPyMLFMMMultilevelData(
         levels=levels,
-        transfers=tuple(
-            _upload_transfer(
-                transfer,
-                child_reflection_permutation=np.asarray(
-                    cpu_level_by_index[
-                        int(transfer.child_level)
-                    ].directional.grid.reflection_permutation,
-                    dtype=np.int32,
-                ),
-                parent_reflection_permutation=np.asarray(
-                    cpu_level_by_index[
-                        int(transfer.parent_level)
-                    ].directional.grid.reflection_permutation,
-                    dtype=np.int32,
-                ),
-                cupy=cupy,
-                cupyx_sparse=cupyx_sparse,
-            )
-            for transfer in multilevel.transfers
-        ),
+        transfers=transfers,
         leaf_level=int(multilevel.leaf_level),
         hf_start_level=int(multilevel.hf_start_level),
         hf_end_level=int(multilevel.hf_end_level),
@@ -3387,6 +3402,97 @@ def _transfer_down_sparse_unique_complex128(
     )
 
 
+def _transfer_up_unique_complex128(
+    target: Any,
+    dst_indices: Any,
+    source_values: Any,
+    src_indices: Any,
+    map_data: CuPyDirectionalInterpolationData,
+    phase: Any,
+    *,
+    cupy: Any,
+) -> None:
+    """Apply an upward angular map and phase into unique target rows."""
+    if map_data.storage == "factored":
+        first, second, unit = map_data.matrix
+        count = int(src_indices.size)
+        if count == 0:
+            return
+        intermediate = cupy.zeros(
+            (
+                count,
+                _SAMPLED_DIRECTIONAL_CHANNELS,
+                first.target_order,
+                source_values.shape[-1],
+            ),
+            dtype=cupy.complex128,
+        )
+        local_indices = cupy.arange(count, dtype=cupy.int32)
+        _transfer_up_unique_complex128(
+            intermediate, local_indices, source_values, src_indices, first, unit, cupy=cupy
+        )
+        _transfer_up_unique_complex128(
+            target, dst_indices, intermediate, local_indices, second, phase, cupy=cupy
+        )
+    elif map_data.storage == "packed_stencil":
+        _transfer_up_packed_unique_complex128(
+            target, dst_indices, source_values, src_indices, map_data, phase, cupy=cupy
+        )
+    elif map_data.storage == "sparse":
+        _transfer_up_sparse_unique_complex128(
+            target, dst_indices, source_values, src_indices, map_data, phase, cupy=cupy
+        )
+    else:
+        mapped = _apply_directional_map(source_values[src_indices], map_data, cupy=cupy)
+        _weighted_add_at_complex128(target, dst_indices, mapped, phase, cupy=cupy)
+
+
+def _transfer_down_unique_complex128(
+    target: Any,
+    dst_indices: Any,
+    source_values: Any,
+    src_indices: Any,
+    map_data: CuPyDirectionalInterpolationData,
+    phase: Any,
+    *,
+    cupy: Any,
+) -> None:
+    """Apply the downward phase before its reversed angular factors."""
+    if map_data.storage == "factored":
+        first, second, unit = map_data.matrix
+        count = int(src_indices.size)
+        if count == 0:
+            return
+        intermediate = cupy.zeros(
+            (
+                count,
+                _SAMPLED_DIRECTIONAL_CHANNELS,
+                first.target_order,
+                source_values.shape[-1],
+            ),
+            dtype=cupy.complex128,
+        )
+        local_indices = cupy.arange(count, dtype=cupy.int32)
+        _transfer_down_unique_complex128(
+            intermediate, local_indices, source_values, src_indices, first, phase, cupy=cupy
+        )
+        _transfer_down_unique_complex128(
+            target, dst_indices, intermediate, local_indices, second, unit, cupy=cupy
+        )
+    elif map_data.storage == "packed_stencil":
+        _transfer_down_packed_unique_complex128(
+            target, dst_indices, source_values, src_indices, map_data, phase, cupy=cupy
+        )
+    elif map_data.storage == "sparse":
+        _transfer_down_sparse_unique_complex128(
+            target, dst_indices, source_values, src_indices, map_data, phase, cupy=cupy
+        )
+    else:
+        shifted = source_values[src_indices] * phase[None, None, :, None]
+        mapped = _apply_directional_map(shifted, map_data, cupy=cupy)
+        _add_at_complex128(target, dst_indices, mapped, cupy=cupy)
+
+
 def _transfer_down_adjoint_unique_complex128(
     target: Any,
     dst_indices: Any,
@@ -3405,34 +3511,10 @@ def _transfer_down_adjoint_unique_complex128(
     adjoint-only map.
     """
 
-    map_data = transfer.map_up
     phase_adj = cupy.conjugate(cupy.asarray(phase, dtype=cupy.complex128))
-    storage = str(map_data.storage)
-    if storage == "packed_stencil":
-        _transfer_up_packed_unique_complex128(
-            target,
-            dst_indices,
-            source_values,
-            src_indices,
-            map_data,
-            phase_adj,
-            cupy=cupy,
-        )
-        return
-    if storage == "sparse":
-        _transfer_up_sparse_unique_complex128(
-            target,
-            dst_indices,
-            source_values,
-            src_indices,
-            map_data,
-            phase_adj,
-            cupy=cupy,
-        )
-        return
-    mapped = _apply_directional_map(source_values[src_indices], map_data, cupy=cupy)
-    mapped *= phase_adj[None, None, :, None]
-    _add_at_complex128(target, dst_indices, mapped, cupy=cupy)
+    _transfer_up_unique_complex128(
+        target, dst_indices, source_values, src_indices, transfer.map_up, phase_adj, cupy=cupy
+    )
 
 
 def _transfer_up_adjoint_unique_complex128(
@@ -3447,34 +3529,10 @@ def _transfer_up_adjoint_unique_complex128(
 ) -> None:
     """Reverse one upward transfer using its paired downward map."""
 
-    map_data = transfer.map_down
     phase_adj = cupy.conjugate(cupy.asarray(phase, dtype=cupy.complex128))
-    storage = str(map_data.storage)
-    if storage == "packed_stencil":
-        _transfer_down_packed_unique_complex128(
-            target,
-            dst_indices,
-            source_values,
-            src_indices,
-            map_data,
-            phase_adj,
-            cupy=cupy,
-        )
-        return
-    if storage == "sparse":
-        _transfer_down_sparse_unique_complex128(
-            target,
-            dst_indices,
-            source_values,
-            src_indices,
-            map_data,
-            phase_adj,
-            cupy=cupy,
-        )
-        return
-    shifted = source_values[src_indices] * phase_adj[None, None, :, None]
-    mapped = _apply_directional_map(shifted, map_data, cupy=cupy)
-    _add_at_complex128(target, dst_indices, mapped, cupy=cupy)
+    _transfer_down_unique_complex128(
+        target, dst_indices, source_values, src_indices, transfer.map_down, phase_adj, cupy=cupy
+    )
 
 
 def _leaf_translation_blocks_from_pair_deltas(
@@ -5479,38 +5537,15 @@ def _build_multilevel_outgoing_level_rolling(
             zero=True,
         )
         for shift, batch in transfer.batches_by_shift.items():
-            if str(transfer.map_up.storage) == "packed_stencil":
-                _transfer_up_packed_unique_complex128(
-                    parent_values,
-                    batch.dst_indices,
-                    child_values,
-                    batch.src_indices,
-                    transfer.map_up,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
-            elif str(transfer.map_up.storage) == "sparse":
-                _transfer_up_sparse_unique_complex128(
-                    parent_values,
-                    batch.dst_indices,
-                    child_values,
-                    batch.src_indices,
-                    transfer.map_up,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
-            else:
-                # Internal fallback for unsupported map storage variants.
-                mapped = _apply_directional_map(
-                    child_values[batch.src_indices], transfer.map_up, cupy=cupy
-                )
-                _weighted_add_at_complex128(
-                    parent_values,
-                    batch.dst_indices,
-                    mapped,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
+            _transfer_up_unique_complex128(
+                parent_values,
+                batch.dst_indices,
+                child_values,
+                batch.src_indices,
+                transfer.map_up,
+                transfer.phase_up_by_shift[shift],
+                cupy=cupy,
+            )
         # Keep the values just computed. Without reusable workspace, asking
         # for another rolling view allocates an unrelated empty array.
         child_values = parent_values
@@ -5537,12 +5572,23 @@ def _resolve_stream_bytes_budget(
 def _level_chunk_bytes_per_box(*, level: CuPyMLFMMLevelData, nrhs: int) -> int:
     """Return live directional bytes per source box for one streamed chunk."""
 
-    return (
-        3
-        * _SAMPLED_DIRECTIONAL_CHANNELS
-        * int(level.directional.grid.n_directions)
-        * int(nrhs)
-        * np.dtype(np.complex128).itemsize
+    directional = _level_group_bytes_per_box(level=level, nrhs=nrhs)
+    transfer = int(level.transfer_scratch_directions) * _SAMPLED_DIRECTIONAL_CHANNELS * int(
+        nrhs
+    ) * np.dtype(np.complex128).itemsize + (
+        np.dtype(np.int32).itemsize if level.transfer_scratch_directions else 0
+    )
+    # M2L gather temporaries and transfer intermediates peak in separate phases.
+    return max(3 * directional, directional + transfer)
+
+
+def _level_single_allocation_bytes_per_box(*, level: CuPyMLFMMLevelData, nrhs: int) -> int:
+    """Largest directional or factorization-intermediate array for one box."""
+    directions = max(
+        int(level.directional.grid.n_directions), int(level.transfer_scratch_directions)
+    )
+    return int(
+        directions * _SAMPLED_DIRECTIONAL_CHANNELS * int(nrhs) * np.dtype(np.complex128).itemsize
     )
 
 
@@ -6166,38 +6212,15 @@ def _build_child_incoming_chunk_streamed(
         dtype=cupy.complex128,
     )
     for shift, child_local, parent_rows in chunk_matches:
-        if str(transfer_down.map_down.storage) == "packed_stencil":
-            _transfer_down_packed_unique_complex128(
-                child_incoming,
-                child_local,
-                current_incoming,
-                parent_rows,
-                transfer_down.map_down,
-                transfer_down.phase_down_by_shift[shift],
-                cupy=cupy,
-            )
-        elif str(transfer_down.map_down.storage) == "sparse":
-            _transfer_down_sparse_unique_complex128(
-                child_incoming,
-                child_local,
-                current_incoming,
-                parent_rows,
-                transfer_down.map_down,
-                transfer_down.phase_down_by_shift[shift],
-                cupy=cupy,
-            )
-        else:
-            shifted = (
-                current_incoming[parent_rows]
-                * transfer_down.phase_down_by_shift[shift][None, None, :, None]
-            )
-            mapped = _apply_directional_map(shifted, transfer_down.map_down, cupy=cupy)
-            _add_at_complex128(
-                child_incoming,
-                child_local,
-                mapped,
-                cupy=cupy,
-            )
+        _transfer_down_unique_complex128(
+            child_incoming,
+            child_local,
+            current_incoming,
+            parent_rows,
+            transfer_down.map_down,
+            transfer_down.phase_down_by_shift[shift],
+            cupy=cupy,
+        )
     return child_incoming
 
 
@@ -6388,39 +6411,15 @@ def _build_outgoing_subset_streamed(
                 continue
             child_query_rows, child_local = matched
             parent_rows = parent_local_all[child_query_rows]
-            if str(transfer.map_up.storage) == "packed_stencil":
-                _transfer_up_packed_unique_complex128(
-                    outgoing,
-                    parent_rows,
-                    full_child_outgoing,
-                    child_local,
-                    transfer.map_up,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
-            elif str(transfer.map_up.storage) == "sparse":
-                _transfer_up_sparse_unique_complex128(
-                    outgoing,
-                    parent_rows,
-                    full_child_outgoing,
-                    child_local,
-                    transfer.map_up,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
-            else:
-                mapped = _apply_directional_map(
-                    full_child_outgoing[child_local],
-                    transfer.map_up,
-                    cupy=cupy,
-                )
-                _weighted_add_at_complex128(
-                    outgoing,
-                    parent_rows,
-                    mapped,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
+            _transfer_up_unique_complex128(
+                outgoing,
+                parent_rows,
+                full_child_outgoing,
+                child_local,
+                transfer.map_up,
+                transfer.phase_up_by_shift[shift],
+                cupy=cupy,
+            )
         _accumulate_stream_seconds(
             stream_stats,
             level_idx=int(level_idx),
@@ -6476,39 +6475,15 @@ def _build_outgoing_subset_streamed(
                 continue
             child_query_rows, child_local = matched
             parent_rows = parent_local_all[child_query_rows]
-            if str(transfer.map_up.storage) == "packed_stencil":
-                _transfer_up_packed_unique_complex128(
-                    outgoing,
-                    parent_rows,
-                    child_outgoing,
-                    child_local,
-                    transfer.map_up,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
-            elif str(transfer.map_up.storage) == "sparse":
-                _transfer_up_sparse_unique_complex128(
-                    outgoing,
-                    parent_rows,
-                    child_outgoing,
-                    child_local,
-                    transfer.map_up,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
-            else:
-                mapped = _apply_directional_map(
-                    child_outgoing[child_local],
-                    transfer.map_up,
-                    cupy=cupy,
-                )
-                _weighted_add_at_complex128(
-                    outgoing,
-                    parent_rows,
-                    mapped,
-                    transfer.phase_up_by_shift[shift],
-                    cupy=cupy,
-                )
+            _transfer_up_unique_complex128(
+                outgoing,
+                parent_rows,
+                child_outgoing,
+                child_local,
+                transfer.map_up,
+                transfer.phase_up_by_shift[shift],
+                cupy=cupy,
+            )
         child_outgoing = None
     _accumulate_stream_seconds(
         stream_stats,
@@ -7517,39 +7492,15 @@ def _apply_multilevel_far(
             cupy=cupy,
         )
         for shift, batch in transfer_down.batches_by_shift.items():
-            if str(transfer_down.map_down.storage) == "packed_stencil":
-                _transfer_down_packed_unique_complex128(
-                    child_values,
-                    batch.src_indices,
-                    current_incoming,
-                    batch.dst_indices,
-                    transfer_down.map_down,
-                    transfer_down.phase_down_by_shift[shift],
-                    cupy=cupy,
-                )
-            elif str(transfer_down.map_down.storage) == "sparse":
-                _transfer_down_sparse_unique_complex128(
-                    child_values,
-                    batch.src_indices,
-                    current_incoming,
-                    batch.dst_indices,
-                    transfer_down.map_down,
-                    transfer_down.phase_down_by_shift[shift],
-                    cupy=cupy,
-                )
-            else:
-                # Internal fallback for unsupported map storage variants.
-                shifted = (
-                    current_incoming[batch.dst_indices]
-                    * transfer_down.phase_down_by_shift[shift][None, None, :, None]
-                )
-                mapped = _apply_directional_map(shifted, transfer_down.map_down, cupy=cupy)
-                _add_at_complex128(
-                    child_values,
-                    batch.src_indices,
-                    mapped,
-                    cupy=cupy,
-                )
+            _transfer_down_unique_complex128(
+                child_values,
+                batch.src_indices,
+                current_incoming,
+                batch.dst_indices,
+                transfer_down.map_down,
+                transfer_down.phase_down_by_shift[shift],
+                cupy=cupy,
+            )
         current_level = child_level
         current_incoming = child_values
 
@@ -7718,12 +7669,7 @@ def _largest_streamed_directional_allocation_bytes(
     nrhs: int,
     source_outgoing_bytes_budget: int,
 ) -> int:
-    """Return the largest single directional array requested by streaming.
-
-    The source budget models three live directional arrays per box. Individual
-    outgoing and child-incoming allocations contain one such array, so their
-    actual allocation size is one third of the corresponding chunk model.
-    """
+    """Return the largest individual directional or transfer allocation."""
 
     largest = 0
     for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1):
@@ -7738,7 +7684,7 @@ def _largest_streamed_directional_allocation_bytes(
         )
         largest = max(
             int(largest),
-            int(box_cap) * _level_group_bytes_per_box(level=level, nrhs=int(nrhs)),
+            int(box_cap) * _level_single_allocation_bytes_per_box(level=level, nrhs=int(nrhs)),
         )
     return int(largest)
 
@@ -7762,9 +7708,8 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
     fragmentation_clipped = False
     if largest > fresh_bytes:
         minimum_fresh_bytes = max(
-            _level_group_bytes_per_box(
-                level=multilevel.levels[level_idx],
-                nrhs=int(nrhs),
+            _level_single_allocation_bytes_per_box(
+                level=multilevel.levels[level_idx], nrhs=int(nrhs)
             )
             for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1)
         )
@@ -7774,10 +7719,15 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
                 "guarded device-memory limit. Free other device allocations or set a "
                 "smaller problem/box order."
             )
-        # `_level_chunk_bytes_per_box()` models three live directional arrays,
-        # while the allocator request contains one. Limiting the modeled source
-        # budget to three fresh blocks therefore bounds each individual request.
-        source_budget = min(int(source_budget), 3 * int(fresh_bytes))
+        safe_budgets = []
+        for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1):
+            level = multilevel.levels[level_idx]
+            allocation_bytes = _level_single_allocation_bytes_per_box(level=level, nrhs=int(nrhs))
+            allocation_box_cap = max(1, int(fresh_bytes) // max(1, int(allocation_bytes)))
+            safe_budgets.append(
+                allocation_box_cap * _level_chunk_bytes_per_box(level=level, nrhs=int(nrhs))
+            )
+        source_budget = min(int(source_budget), min(safe_budgets))
         fragmentation_clipped = source_budget < int(plan.source_outgoing_bytes_budget)
         largest = _largest_streamed_directional_allocation_bytes(
             multilevel,
@@ -8024,14 +7974,7 @@ def _multilevel_stream_full_level_live_bytes_theoretical(
     peak = 0
     for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1):
         level = multilevel.levels[level_idx]
-        live_bytes = (
-            3
-            * int(level.n_boxes)
-            * _SAMPLED_DIRECTIONAL_CHANNELS
-            * int(level.directional.grid.n_directions)
-            * int(nrhs)
-            * np.dtype(np.complex128).itemsize
-        )
+        live_bytes = int(level.n_boxes) * _level_chunk_bytes_per_box(level=level, nrhs=int(nrhs))
         peak = max(int(peak), int(live_bytes))
     return int(peak)
 
@@ -8180,6 +8123,9 @@ class CuPyMLFMMCouplingOperator:
                 {
                     "child_level": int(transfer.child_level),
                     "parent_level": int(transfer.parent_level),
+                    "map_storage": transfer.map_up.storage,
+                    "map_bytes": transfer.map_bytes,
+                    "intermediate_directions": transfer.map_up.intermediate_size,
                 }
                 for transfer in multilevel.transfers
             ],
@@ -8200,6 +8146,7 @@ class CuPyMLFMMCouplingOperator:
                         "n_directions": int(level.directional.grid.n_directions),
                         "far_offset_count": len(level.far_offset_batches),
                         "parity_from_hf_start": int((int(level.level) - hf_start_level) % 2),
+                        "transfer_scratch_directions": int(level.transfer_scratch_directions),
                     }
                     for level_index, level in enumerate(multilevel.levels)
                 ],

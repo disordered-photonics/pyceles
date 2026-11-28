@@ -6,6 +6,7 @@ import math
 import operator
 from dataclasses import dataclass
 from functools import cache, cached_property
+from typing import cast
 
 import numpy as np
 import scipy.sparse
@@ -23,6 +24,7 @@ Array = np.ndarray
 # c+ = H+*(a+b), c- = H-*(a-b); reception is its Hermitian adjoint.
 _SAMPLED_DIRECTIONAL_CHANNELS = 2
 _INV_SQRT_TWO = math.sqrt(0.5)
+_DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH = 4
 
 
 @dataclass(frozen=True)
@@ -89,11 +91,16 @@ MLFMMDirectionalTransformData = MLFMMDirectionalTransforms | MLFMMDirectionalStr
 
 @dataclass(frozen=True)
 class MLFMMDirectionalInterpolation:
-    """Interpolation matrix between two sampled directional grids."""
+    """Successive real angular maps between sampled directional grids."""
 
     source_order: int
     target_order: int
-    matrix: scipy.sparse.csr_matrix
+    factors: tuple[scipy.sparse.csr_matrix, ...]
+
+    @property
+    def matrix(self) -> scipy.sparse.csr_matrix:
+        """Assemble the sparse product only for reference and diagnostics."""
+        return _interpolation_product(self.factors)
 
 
 def _cache_key_factor(value: float) -> int:
@@ -576,15 +583,15 @@ def directional_to_box_regular_adjoint(
     return box_outgoing_to_directional(transforms, coeffs)
 
 
-def _build_sparse_directional_interpolation(
+def _build_directional_interpolation_factors(
     *,
     source_alpha: Array,
     source_beta: Array,
     target_alpha: Array,
     target_beta: Array,
-    stencil_half_width: int = 2,
-) -> scipy.sparse.csr_matrix:
-    """Build the validated sparse theta/phi interpolation used in multilevel HF transfers."""
+    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
+) -> tuple[scipy.sparse.csr_matrix, ...]:
+    """Build separable theta and phi interpolation maps."""
 
     alpha_src = np.asarray(source_alpha, dtype=float).reshape(-1)
     beta_src = np.asarray(source_beta, dtype=float).reshape(-1)
@@ -604,13 +611,15 @@ def _build_sparse_directional_interpolation(
     if (
         n_alpha_src == n_alpha_dst
         and n_beta_src == n_beta_dst
-        and np.allclose(alpha_src, alpha_dst)
-        and np.allclose(beta_src, beta_dst)
+        and np.array_equal(alpha_src, alpha_dst)
+        and np.array_equal(beta_src, beta_dst)
     ):
         rows = np.arange(target_size, dtype=np.int64)
-        return scipy.sparse.csr_matrix(
-            (np.ones((target_size,), dtype=np.float64), (rows, rows)),
-            shape=(target_size, source_size),
+        return (
+            scipy.sparse.csr_matrix(
+                (np.ones((target_size,), dtype=np.float64), (rows, rows)),
+                shape=(target_size, source_size),
+            ),
         )
 
     if p > n_beta_src or 2 * p > n_alpha_src:
@@ -620,7 +629,7 @@ def _build_sparse_directional_interpolation(
         )
     half_turn = n_alpha_src // 2
     if 2 * half_turn != n_alpha_src:
-        raise ValueError("Directional alpha grid size must be even for FaSTMM2-style shifts.")
+        raise ValueError("Directional alpha grid size must be even for half-turn index shifts.")
 
     theta_ext = np.concatenate((beta_src + np.pi, beta_src, beta_src - np.pi), dtype=float)
     phi_ext = np.concatenate(
@@ -679,6 +688,7 @@ def _build_sparse_directional_interpolation(
         shape=(n_alpha_src * n_beta_dst, n_alpha_src * n_beta_src),
     ).tocsr()
     theta_matrix.sum_duplicates()
+    theta_matrix.eliminate_zeros()
 
     phi_rows: list[int] = []
     phi_cols: list[int] = []
@@ -724,10 +734,39 @@ def _build_sparse_directional_interpolation(
         shape=(n_alpha_dst * n_beta_dst, n_alpha_src * n_beta_dst),
     ).tocsr()
     phi_matrix.sum_duplicates()
+    phi_matrix.eliminate_zeros()
 
-    matrix = (phi_matrix @ theta_matrix).tocsr()
+    return theta_matrix, phi_matrix
+
+
+def _interpolation_product(
+    factors: tuple[scipy.sparse.csr_matrix, ...],
+) -> scipy.sparse.csr_matrix:
+    if len(factors) == 1:
+        return factors[0]
+    matrix = (factors[1] @ factors[0]).tocsr()
     matrix.sum_duplicates()
-    return matrix
+    return cast(scipy.sparse.csr_matrix, matrix)
+
+
+def _build_sparse_directional_interpolation(
+    *,
+    source_alpha: Array,
+    source_beta: Array,
+    target_alpha: Array,
+    target_beta: Array,
+    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
+) -> scipy.sparse.csr_matrix:
+    """Assemble the full sparse map for reference comparisons."""
+    return _interpolation_product(
+        _build_directional_interpolation_factors(
+            source_alpha=source_alpha,
+            source_beta=source_beta,
+            target_alpha=target_alpha,
+            target_beta=target_beta,
+            stencil_half_width=stencil_half_width,
+        )
+    )
 
 
 @cache
@@ -748,7 +787,7 @@ def _cached_directional_interpolation(
         alpha_factor=_from_cache_key_factor(alpha_factor_key),
         beta_factor=_from_cache_key_factor(beta_factor_key),
     )
-    matrix = _build_sparse_directional_interpolation(
+    factors = _build_directional_interpolation_factors(
         source_alpha=source_grid.alpha,
         source_beta=source_grid.beta,
         target_alpha=target_grid.alpha,
@@ -758,7 +797,7 @@ def _cached_directional_interpolation(
     return MLFMMDirectionalInterpolation(
         source_order=int(source_order),
         target_order=int(target_order),
-        matrix=matrix.astype(np.complex128),
+        factors=factors,
     )
 
 
@@ -768,13 +807,13 @@ def directional_interpolation(
     *,
     alpha_factor: float = 1.0,
     beta_factor: float = 1.0,
-    stencil_half_width: int = 2,
+    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
 ) -> MLFMMDirectionalInterpolation:
     """Return a cached interpolation operator between two directional grids.
 
     Each angular coordinate uses ``2 * stencil_half_width`` local nodes.
     This controls resampling independently of the expansion/translator order.
-    The default preserves the existing four-node interpolation.
+    The default uses eight nodes per angular coordinate.
     """
 
     return _cached_directional_interpolation(
@@ -792,7 +831,7 @@ def directional_anterpolation(
     *,
     alpha_factor: float = 1.0,
     beta_factor: float = 1.0,
-    stencil_half_width: int = 2,
+    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
 ) -> MLFMMDirectionalInterpolation:
     """Return the transpose back-projection paired with `directional_interpolation`."""
 
@@ -806,7 +845,7 @@ def directional_anterpolation(
     return MLFMMDirectionalInterpolation(
         source_order=int(target_order),
         target_order=int(source_order),
-        matrix=interpolation.matrix.T.tocsr().astype(np.complex128),
+        factors=tuple(factor.T.tocsr() for factor in reversed(interpolation.factors)),
     )
 
 

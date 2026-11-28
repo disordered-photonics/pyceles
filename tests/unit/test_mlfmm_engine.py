@@ -881,7 +881,7 @@ def test_mlfmm_populate_warms_exact_leaf_near_cache_directly() -> None:
     "accuracy, minimum",
     list(enumerate((3, 8, 13, 19, 24, 30, 35, 41), start=1)),
 )
-def test_mlfmm_order_estimate_extrapolates_small_box_floor(
+def test_mlfmm_order_estimate_uses_linear_small_box_floor(
     accuracy: int,
     minimum: int,
 ) -> None:

@@ -17,7 +17,7 @@ from pyceles.core.operators.mlfmm_directional import (
 
 def test_interpolation_width_is_part_of_cache_identity() -> None:
     old = directional_interpolation(22, 39)
-    assert old is directional_interpolation(22, 39, stencil_half_width=2)
+    assert old is directional_interpolation(22, 39, stencil_half_width=4)
     refined = directional_interpolation(22, 39, stencil_half_width=6)
     assert refined is directional_interpolation(22, 39, stencil_half_width=6)
     assert refined is not old

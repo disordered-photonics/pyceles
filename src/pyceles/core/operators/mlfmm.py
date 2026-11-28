@@ -28,6 +28,7 @@ from pyceles.core.translation import (
 from .base import CouplingOperator
 from .coupling_pairwise import PairwiseCouplingOperator
 from .mlfmm_directional import (
+    _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
     _SAMPLED_DIRECTIONAL_CHANNELS,
     MLFMMDirectionalInterpolation,
     MLFMMDirectionalStructuredTransforms,
@@ -53,7 +54,10 @@ from .mode_metadata import mode_reverse_m_indices, rectangular_translation_data
 MLFMMStage = Literal["direct", "single_level", "multilevel"]
 MLFMMLeafApplyMode = Literal["dense", "on_the_fly"]
 COMPLEX128_DTYPE = np.dtype(np.complex128)
-# Least-squares linear fit to the historical FastMM small-ka floors for a=1..6.
+_DEFAULT_MLFMM_ACCURACY_LEVEL = 3
+_DEFAULT_MLFMM_ORDER_ADDITIVE = 2
+_DEFAULT_MLFMM_ANGULAR_GRID_FACTOR = 1.0
+# Linear heuristic mapping accuracy level to the small-ka order floor.
 _ROKHLIN_MINIMUM_ORDER_FLOOR = 3
 _ROKHLIN_MINIMUM_ORDER_SLOPE = 5.5
 _ROKHLIN_MINIMUM_ORDER_INTERCEPT = -3.9
@@ -65,23 +69,23 @@ class MLFMMOptions:
 
     Occupancy and depth determine the hierarchy. The leaf-size factor bounds
     the particle-to-box geometry. ``accuracy_level`` selects the size-dependent
-    box-order estimate and its empirical floor; ``order_additive`` applies a
-    fixed integer offset to that same estimated order. They are not independent
-    error estimates. Interpolation width controls angular resampling between
-    levels, and the angular grid factor refines quadrature; those two settings
-    do not change the modal truncation order.
-    Sampled transport includes every far-ownership
-    level from 2 through the leaves.
+    box-order estimate and its linear small-box floor; ``order_additive``
+    applies a fixed integer offset to that same estimated order. They are not
+    independent error estimates. ``interpolation_half_width`` sets half the
+    local nodes per angular coordinate (the default therefore uses eight
+    nodes); the angular grid factor refines quadrature. Neither setting changes
+    modal truncation.
+    Sampled transport includes every far-ownership level from 2 through leaves.
     """
 
     max_leaf_particles: int = 8
     max_depth: int = 12
     leaf_size_radius_factor: float = 4.0
-    accuracy_level: int = 3
-    order_additive: int = 2
+    accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL
+    order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE
     collect_stream_stats: bool = False
-    interpolation_half_width: int = 2
-    angular_grid_factor: float = 1.0
+    interpolation_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH
+    angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR
 
 
 @dataclass(frozen=True)
@@ -614,13 +618,12 @@ def resolve_mlfmm_plan(
 def estimate_rokhlin_order(ka: float, *, accuracy: int = 3) -> int:
     """Estimate the HF box order from size parameter `ka`.
 
-    The estimate uses a Rokhlin-style asymptotic growth law together with the
-    empirical floor ``max(3, ceil(5.5 * accuracy - 3.9))``. This linear fit
-    extrapolates the historical floor values for levels one through six. The
-    `accuracy` argument is any positive ordinal quality level, not a guaranteed
-    number of correct decimal digits. The optional additive offset is applied
-    by :func:`box_order_rokhlin_like` to this same order estimate; it is not a
-    separate error estimate.
+    The size-dependent order growth is bounded below by the linear heuristic
+    ``max(3, ceil(5.5 * accuracy - 3.9))``. This maps the positive ordinal
+    `accuracy` setting to a small-box minimum order; it does not specify a
+    guaranteed number of correct decimal digits. The optional additive offset
+    is applied by :func:`box_order_rokhlin_like` to this same order estimate;
+    it is not a separate error estimate.
     """
 
     acc = int(accuracy)
@@ -932,8 +935,8 @@ def _transfer_schedule_nbytes(transfers: tuple[MLFMMTransferOperators, ...]) -> 
     phase_bytes = 0
     batch_index_bytes = 0
     for transfer in transfers:
-        map_bytes += _sparse_matrix_nbytes(transfer.interpolation.matrix)
-        map_bytes += _sparse_matrix_nbytes(transfer.anterpolation.matrix)
+        map_bytes += sum(_sparse_matrix_nbytes(factor) for factor in transfer.interpolation.factors)
+        map_bytes += sum(_sparse_matrix_nbytes(factor) for factor in transfer.anterpolation.factors)
         for child_idx, parent_idx in transfer.batches_by_shift.values():
             batch_index_bytes += int(np.asarray(child_idx, dtype=np.int64).nbytes)
             batch_index_bytes += int(np.asarray(parent_idx, dtype=np.int64).nbytes)
@@ -1719,9 +1722,9 @@ def build_single_level_mlfmm_operators(
     box_order: int | None = None,
     minimum_box_order: int | None = None,
     translator_order: int | None = None,
-    accuracy_level: int = 3,
-    order_additive: int = 2,
-    angular_grid_factor: float = 1.0,
+    accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL,
+    order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE,
+    angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR,
     dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
     leaf_map_backend: Literal["numpy", "cupy"] = "numpy",
     build_leaf_maps: bool = True,
@@ -1968,10 +1971,10 @@ def build_multilevel_mlfmm_operators(
     radial_lut: RadialLUT | None = None,
     box_order: int | None = None,
     minimum_box_order: int | None = None,
-    accuracy_level: int = 3,
-    order_additive: int = 2,
-    interpolation_half_width: int = 2,
-    angular_grid_factor: float = 1.0,
+    accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL,
+    order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE,
+    interpolation_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
+    angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR,
     dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
     leaf_map_backend: Literal["numpy", "cupy"] = "numpy",
     build_leaf_maps: bool = True,
@@ -2260,17 +2263,12 @@ def _apply_linear_map_to_channel_batches(
     channel_batches: np.ndarray,
     interpolation: MLFMMDirectionalInterpolation,
 ) -> np.ndarray:
-    """Apply one sparse directional interpolation operator to batched channel samples."""
-
-    source_size = int(interpolation.source_order)
-    target_size = int(interpolation.target_order)
-    del source_size, target_size
+    """Apply successive sparse angular factors to batched channel samples."""
     arr = np.asarray(channel_batches)
     flat = arr.reshape(-1, arr.shape[-1])
-    mapped = flat @ interpolation.matrix.T
-    return np.asarray(mapped, dtype=arr.dtype).reshape(
-        *arr.shape[:-1], interpolation.matrix.shape[0]
-    )
+    for factor in interpolation.factors:
+        flat = (factor @ flat.T).T
+    return np.asarray(flat, dtype=arr.dtype).reshape(*arr.shape[:-1], flat.shape[-1])
 
 
 def _apply_linear_map_adjoint_to_channel_batches(
@@ -2281,13 +2279,9 @@ def _apply_linear_map_adjoint_to_channel_batches(
 
     arr = np.asarray(channel_batches)
     flat = arr.reshape(-1, arr.shape[-1])
-    # Keep the reference path sparse as well. Materialising a dense
-    # conjugate-transpose is needlessly quadratic in the directional order.
-    mapped = (interpolation.matrix.T @ np.conjugate(flat).T).T
-    np.conjugate(mapped, out=mapped)
-    return np.asarray(mapped, dtype=arr.dtype).reshape(
-        *arr.shape[:-1], interpolation.matrix.shape[1]
-    )
+    for factor in reversed(interpolation.factors):
+        flat = (factor.T @ flat.T).T
+    return np.asarray(flat, dtype=arr.dtype).reshape(*arr.shape[:-1], flat.shape[-1])
 
 
 def _apply_single_level_mlfmm_adjoint(

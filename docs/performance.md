@@ -179,25 +179,26 @@ available when the default is not appropriate. Pairwise coupling becomes
 memory-bound well before the largest MLFMM cases.
 
 `MLFMMOptions.accuracy_level` is a positive ordinal setting, not a requested
-number of correct digits. It sets the size-dependent box-order estimate and
-its empirical small-box minimum, extrapolated as
-`max(3, ceil(5.5 * accuracy_level - 3.9))` from the historical levels one
-through six. `order_additive` adds a fixed integer offset to that same estimated
-order. The two settings shape one truncation rather than provide independent
-error controls, and different pairs can resolve to the same per-level orders.
-Both affect work and storage; neither guarantees a particular operator error
-or removes high-order representability and GPU resource limits. Check action
-convergence against the resolved orders separately from iterative-solver
-tolerance: a smaller residual cannot remove the sampled operator's error.
+number of correct digits. A linear heuristic maps it to a small-box minimum
+order, `max(3, ceil(5.5 * accuracy_level - 3.9))`, while the size-dependent
+order growth handles larger boxes. `order_additive` adds a fixed integer offset
+to that same estimated order. The two settings shape one truncation rather than
+provide independent error controls, and different pairs can resolve to the
+same per-level orders. Both affect work and storage; neither guarantees a
+particular operator error or removes high-order representability and GPU
+resource limits. Check action convergence against the resolved orders
+separately from iterative-solver tolerance: a smaller residual cannot remove
+the sampled operator's error.
 
 `interpolation_half_width` controls the local interpolation between directional
-grids (default 2, or four nodes in each angular coordinate).
+grids (default 4, or eight nodes in each angular coordinate). The theta and phi
+maps are applied successively, avoiding storage of their larger sparse product.
 `angular_grid_factor` refines the angular quadrature independently of box and
-Hankel orders (default 1). Wider interpolation increases the stored transfer
-stencil and its repeated application cost; finer grids increase directional
-storage and work throughout the hierarchy. These are explicit refinement
-controls, not preparation-only accuracy improvements. Compare full actions
-and observables with a reference when choosing them.
+Hankel orders (default 1). Wider interpolation increases transfer work; finer
+grids increase directional storage and work throughout the hierarchy. The
+CuPy streaming memory planner includes the factorization intermediate. These
+are explicit refinement controls, not preparation-only accuracy improvements.
+Compare full actions and observables with a reference when choosing them.
 
 ### Periodic reference phases
 

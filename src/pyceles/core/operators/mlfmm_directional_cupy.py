@@ -107,9 +107,9 @@ class CuPyDirectionalTransformsData:
 class CuPyDirectionalInterpolationData:
     """Device copy of one directional transfer map.
 
-    The map is stored either as a CuPy dense matrix (`storage="dense"`),
-    a CuPy CSR sparse matrix (`storage="sparse"`), or a low-width packed
-    row stencil (`storage="packed_stencil"`).
+    The map is stored as a CuPy dense matrix, CSR sparse matrix, packed row
+    stencil, or two successive angular factors. Factored maps also carry a
+    shared unit phase used to keep the indexed transfer kernels fused.
     """
 
     source_order: int
@@ -117,6 +117,21 @@ class CuPyDirectionalInterpolationData:
     matrix: Any
     nnz: int
     storage: str
+
+    @property
+    def intermediate_size(self) -> int:
+        return int(self.matrix[0].target_order) if self.storage == "factored" else 0
+
+    @property
+    def nbytes(self) -> int:
+        """Bytes held by this representation, including index arrays."""
+        if self.storage == "factored":
+            return int(sum(item.nbytes for item in self.matrix))
+        if self.storage == "packed_stencil":
+            return int(sum(item.nbytes for item in self.matrix[:2]))
+        if self.storage == "dense":
+            return int(self.matrix.nbytes)
+        return int(sum(getattr(self.matrix, name).nbytes for name in ("data", "indices", "indptr")))
 
 
 def _directional_structured_host_view(
@@ -329,6 +344,7 @@ def _upload_directional_map(
     target_order: int,
     cupy: Any,
     cupyx_sparse: Any,
+    allow_dense: bool = True,
 ) -> CuPyDirectionalInterpolationData:
     """Upload one directional transfer map with adaptive dense/sparse storage.
 
@@ -342,7 +358,9 @@ def _upload_directional_map(
     total = rows * cols
     density = (float(nnz) / float(total)) if total > 0 else 0.0
     dense_bytes = total * np.dtype(np.complex128).itemsize
-    use_dense = bool(total > 0 and dense_bytes <= (128 * 1024 * 1024) and density >= 2.5e-1)
+    use_dense = bool(
+        allow_dense and total > 0 and dense_bytes <= (128 * 1024 * 1024) and density >= 2.5e-1
+    )
     if use_dense:
         dense = np.ascontiguousarray(csr.toarray(), dtype=np.complex128)
         return CuPyDirectionalInterpolationData(
@@ -389,6 +407,48 @@ def _upload_directional_map(
         nnz=nnz,
         storage="sparse",
     )
+
+
+def _upload_directional_map_pair(
+    factors: tuple[Any, ...],
+    *,
+    cupy: Any,
+    cupyx_sparse: Any,
+) -> tuple[CuPyDirectionalInterpolationData, CuPyDirectionalInterpolationData]:
+    """Upload separable angular maps and their exact transpose pair."""
+
+    def upload(matrix: Any) -> CuPyDirectionalInterpolationData:
+        # The indexed transfer kernels avoid the dense endpoint gathers.
+        return _upload_directional_map(
+            matrix,
+            source_order=int(matrix.shape[1]),
+            target_order=int(matrix.shape[0]),
+            cupy=cupy,
+            cupyx_sparse=cupyx_sparse,
+            allow_dense=False,
+        )
+
+    up_factors = tuple(upload(factor) for factor in factors)
+    down_factors = tuple(upload(factor.T.tocsr()) for factor in reversed(factors))
+    if len(up_factors) == 1:
+        return up_factors[0], down_factors[0]
+    if len(up_factors) != 2:
+        raise ValueError("Directional transfers require one identity or two angular factors.")
+
+    unit = cupy.ones(up_factors[0].target_order, dtype=cupy.complex128)
+
+    def compose(
+        pair: tuple[CuPyDirectionalInterpolationData, ...],
+    ) -> CuPyDirectionalInterpolationData:
+        return CuPyDirectionalInterpolationData(
+            source_order=pair[0].source_order,
+            target_order=pair[1].target_order,
+            matrix=(*pair, unit),
+            nnz=sum(factor.nnz for factor in pair),
+            storage="factored",
+        )
+
+    return compose(up_factors), compose(down_factors)
 
 
 def _copy_directional_host(
@@ -476,6 +536,10 @@ def _apply_directional_map(
     n_chan = int(arr.shape[1])
     n_rhs = int(arr.shape[3])
     source_order = int(arr.shape[2])
+    if map_data.storage == "factored":
+        first, second, _ = map_data.matrix
+        intermediate = _apply_directional_map(arr, first, cupy=cupy)
+        return _apply_directional_map(intermediate, second, cupy=cupy)
     if str(map_data.storage) == "packed_stencil":
         packed_cols, packed_vals, width_i32 = map_data.matrix
         width = int(width_i32)

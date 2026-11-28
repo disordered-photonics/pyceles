@@ -1,7 +1,7 @@
 """Physics-side invariants for layered far-field/power behavior.
 
 These tests complement external-oracle regression by checking exact internal
-consistency identities that should hold independently of MSTM references.
+consistency identities independently of any external reference values.
 """
 
 from __future__ import annotations

@@ -86,9 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CPU and GPU rectangular translations share canonical angular coefficients
   and bounded receiving workspaces, including independently selected output
   orders for multilevel and exact-near reception.
-- MLFMM small-box minimum orders now follow a linear extrapolation of the
-  historical levels 1 to 6, so higher accuracy levels extend both the asymptotic
-  estimate and its empirical floor. The additive order margin is retained.
+- MLFMM small-box minimum orders use a linear heuristic in the positive
+  accuracy setting. The additive order shift remains independent.
+- MLFMM angular transfers use eight interpolation nodes per angular coordinate
+  by default to reduce resampling error. The width remains independently
+  tunable through `MLFMMOptions.interpolation_half_width`.
+- MLFMM stores and applies successive theta/phi interpolation factors on both
+  backends. CuPy streaming accounts for their intermediate in its live-memory
+  and individual-allocation bounds.
 - Periodic outgoing amplitudes, exterior E/H and finite-plane flux batch angular
   conversions in bounded workspaces while streaming particle and query-point
   contractions.
