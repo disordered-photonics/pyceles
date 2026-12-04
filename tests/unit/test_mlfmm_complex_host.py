@@ -93,7 +93,7 @@ def absorbing_hierarchy(request, sampled_mlfmm_positions):
                 child = coupling.multilevel.levels[transfer.child_level]
                 for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
                     delta = parent.centers[parent_ids[0]] - child.centers[child_ids[0]]
-                    phase = host * (parent.directional.grid.directions @ delta)
+                    phase = host * (parent.grid.directions @ delta)
                     np.testing.assert_allclose(
                         transfer.phase_up_by_shift[shift], np.exp(1j * phase), rtol=1e-14
                     )

@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MLFMM stores and applies successive theta/phi interpolation factors on both
   backends. CuPy streaming accounts for their intermediate in its live-memory
   and individual-allocation bounds.
+- Multilevel MLFMM prepares SVWF transforms only at the leaves, reducing host
+  and device storage for coarse levels.
 - Periodic outgoing amplitudes, exterior E/H and finite-plane flux batch angular
   conversions in bounded workspaces while streaming particle and query-point
   contractions.

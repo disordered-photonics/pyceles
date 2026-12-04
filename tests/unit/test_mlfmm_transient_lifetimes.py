@@ -86,7 +86,7 @@ def test_streamed_frontier_releases_projection_before_next_chunk(
     monkeypatch.setattr(runtime, "_level_group_bytes_per_box", per_box)
     monkeypatch.setattr(runtime, "_directional_to_box_regular_cupy", project)
     monkeypatch.setattr(runtime, "_receive_selected_leaf_boxes_to_particles", receive)
-    level: Any = SimpleNamespace(directional=object())
+    level: Any = SimpleNamespace(leaf_directional=object())
     runtime._apply_multilevel_frontier_streamed(
         levels=(level,),
         transfer_by_parent={},

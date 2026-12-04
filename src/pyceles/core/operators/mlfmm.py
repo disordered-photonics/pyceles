@@ -30,12 +30,14 @@ from .coupling_pairwise import PairwiseCouplingOperator
 from .mlfmm_directional import (
     _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
     _SAMPLED_DIRECTIONAL_CHANNELS,
+    MLFMMDirectionalGrid,
     MLFMMDirectionalInterpolation,
     MLFMMDirectionalStructuredTransforms,
     MLFMMDirectionalTransformData,
     box_outgoing_to_directional,
     box_outgoing_to_directional_adjoint,
     directional_anterpolation,
+    directional_grid,
     directional_interpolation,
     directional_to_box_regular,
     directional_to_box_regular_adjoint,
@@ -169,7 +171,7 @@ class MLFMMLevelOperators:
     box_order: int
     translator_order: int
     grid_order: int
-    directional: MLFMMDirectionalTransformData
+    grid: MLFMMDirectionalGrid
     far_offset_batches: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]
     offset_diagonals: dict[tuple[int, int, int], np.ndarray]
 
@@ -193,6 +195,7 @@ class MLFMMMultilevelOperators:
 
     partition: MLFMMPartition
     levels: tuple[MLFMMLevelOperators, ...]
+    leaf_directional: MLFMMDirectionalStructuredTransforms
     transfers: tuple[MLFMMTransferOperators, ...]
     leaf_level: int
     hf_start_level: int
@@ -406,7 +409,7 @@ class MLFMMCouplingOperator:
                     "translator_orders": [int(level.translator_order) for level in levels],
                     "grid_orders": [int(level.grid_order) for level in levels],
                     "direction_counts": sorted(
-                        {int(level.directional.grid.directions.shape[0]) for level in levels}
+                        {int(level.grid.directions.shape[0]) for level in levels}
                     ),
                     "levels": [
                         {
@@ -415,7 +418,7 @@ class MLFMMCouplingOperator:
                             "box_order": int(level.box_order),
                             "translator_order": int(level.translator_order),
                             "grid_order": int(level.grid_order),
-                            "n_directions": int(level.directional.grid.directions.shape[0]),
+                            "n_directions": int(level.grid.directions.shape[0]),
                             "parity_from_hf_start": int((int(level.level) - hf_start_level) % 2),
                         }
                         for level in levels
@@ -952,11 +955,8 @@ def _transfer_schedule_nbytes(transfers: tuple[MLFMMTransferOperators, ...]) -> 
     }
 
 
-def _directional_transform_nbytes(transforms: MLFMMDirectionalTransformData) -> int:
-    """Return persistent host bytes for one dense or structured directional payload."""
-
-    grid = transforms.grid
-    total = int(
+def _directional_grid_nbytes(grid: MLFMMDirectionalGrid) -> int:
+    return int(
         np.asarray(grid.alpha, dtype=np.float64).nbytes
         + np.asarray(grid.beta, dtype=np.float64).nbytes
         + np.asarray(grid.beta_weights, dtype=np.float64).nbytes
@@ -964,6 +964,12 @@ def _directional_transform_nbytes(transforms: MLFMMDirectionalTransformData) -> 
         + np.asarray(grid.weights, dtype=np.float64).nbytes
         + np.asarray(grid.reflection_permutation, dtype=np.int64).nbytes
     )
+
+
+def _directional_transform_nbytes(transforms: MLFMMDirectionalTransformData) -> int:
+    """Return persistent host bytes for one dense or structured directional payload."""
+
+    total = _directional_grid_nbytes(transforms.grid)
     if isinstance(transforms, MLFMMDirectionalStructuredTransforms):
         return int(
             total
@@ -1056,7 +1062,7 @@ def _multilevel_memory_diagnostics(
         sum(
             level.coords.shape[0]
             * _SAMPLED_DIRECTIONAL_CHANNELS
-            * level.directional.grid.directions.shape[0]
+            * level.grid.directions.shape[0]
             * far_itemsize
             for level in operators.levels
         )
@@ -1065,13 +1071,15 @@ def _multilevel_memory_diagnostics(
         sum(
             level.coords.shape[0]
             * _SAMPLED_DIRECTIONAL_CHANNELS
-            * level.directional.grid.directions.shape[0]
+            * level.grid.directions.shape[0]
             * far_itemsize
             for level in operators.levels
         )
     )
-    level_transform_bytes = int(
-        sum(_directional_transform_nbytes(level.directional) for level in operators.levels)
+    level_transform_bytes = _directional_transform_nbytes(operators.leaf_directional) + sum(
+        _directional_grid_nbytes(level.grid)
+        for level in operators.levels
+        if level.level != operators.leaf_level
     )
     level_offset_index_bytes = int(
         sum(
@@ -2014,7 +2022,6 @@ def build_multilevel_mlfmm_operators(
         near_neighbors_by_level.append(_coords_near_neighbors(coords_by_level[level]))
 
     levels: list[MLFMMLevelOperators] = []
-    dummy_directional = structured_directional_transforms(1, grid_order=1)
     level_progress = (
         tqdm(range(leaf_level + 1), desc="[MLFMM] build levels", unit="level")
         if show_progress
@@ -2080,17 +2087,8 @@ def build_multilevel_mlfmm_operators(
         if minimum_box_order is not None:
             level_box_order = max(level_box_order, int(minimum_box_order))
         level_grid_order = _angular_grid_order(level_box_order, angular_grid_factor)
-        if level < hf_start_level or level > hf_end_level:
-            directional = dummy_directional
-        else:
-            if level_progress is not None:
-                level_progress.set_postfix_str(
-                    f"L{level}: directional basis order={level_box_order}",
-                    refresh=True,
-                )
-            directional = structured_directional_transforms(
-                int(level_box_order), grid_order=level_grid_order
-            )
+        # Only the leaf boundary converts between SVWFs and directional samples.
+        grid = directional_grid(level_grid_order if hf_start_level <= level <= hf_end_level else 1)
         if level == 0:
             far_offset_batches = {}
         else:
@@ -2115,8 +2113,8 @@ def build_multilevel_mlfmm_operators(
                     _offset_delta_from_half_size(half_size, offset),
                     k=complex(k),
                     truncation_order=int(level_box_order),
-                    directions=directional.grid.directions,
-                    weights=directional.grid.weights,
+                    directions=grid.directions,
+                    weights=grid.weights,
                     dtype=out_dtype,
                 )
                 for offset in far_offset_batches
@@ -2138,7 +2136,7 @@ def build_multilevel_mlfmm_operators(
                 box_order=int(level_box_order),
                 translator_order=int(level_box_order),
                 grid_order=level_grid_order,
-                directional=directional,
+                grid=grid,
                 far_offset_batches=far_offset_batches
                 if hf_start_level <= level <= hf_end_level
                 else {},
@@ -2184,11 +2182,11 @@ def build_multilevel_mlfmm_operators(
                 dtype=float,
             )
             phase_up[shift] = np.asarray(
-                np.exp(1j * complex(k) * (parent.directional.grid.directions @ up_delta)),
+                np.exp(1j * complex(k) * (parent.grid.directions @ up_delta)),
                 dtype=out_dtype,
             )
             phase_down[shift] = np.asarray(
-                np.exp(1j * complex(k) * (parent.directional.grid.directions @ (-up_delta))),
+                np.exp(1j * complex(k) * (parent.grid.directions @ (-up_delta))),
                 dtype=out_dtype,
             )
         transfers.append(
@@ -2248,6 +2246,9 @@ def build_multilevel_mlfmm_operators(
     return MLFMMMultilevelOperators(
         partition=partition,
         levels=tuple(levels),
+        leaf_directional=structured_directional_transforms(
+            levels[leaf_level].box_order, grid_order=levels[leaf_level].grid_order
+        ),
         transfers=tuple(transfers),
         leaf_level=leaf_level,
         hf_start_level=hf_start_level,
@@ -2432,16 +2433,14 @@ def _apply_multilevel_mlfmm_adjoint(
             (
                 level.coords.shape[0],
                 _SAMPLED_DIRECTIONAL_CHANNELS,
-                level.directional.grid.directions.shape[0],
+                level.grid.directions.shape[0],
             ),
             dtype=far_dtype,
         )
         for level in operators.levels
     ]
     for leaf_id, state in enumerate(leaf_box):
-        channels = directional_to_box_regular_adjoint(
-            operators.levels[leaf_level].directional, state
-        )
+        channels = directional_to_box_regular_adjoint(operators.leaf_directional, state)
         for channel_idx, channel in enumerate(channels):
             incoming_adj[leaf_level][leaf_id, channel_idx] = np.asarray(channel, dtype=far_dtype)
 
@@ -2454,13 +2453,13 @@ def _apply_multilevel_mlfmm_adjoint(
         for shift, (child_idx, parent_idx) in transfer.batches_by_shift.items():
             child_values = child_adj[child_idx]
             reflected_child = _apply_reflection_to_channel_batches(
-                child_values, child_level.directional.grid.reflection_permutation
+                child_values, child_level.grid.reflection_permutation
             )
             mapped = _apply_linear_map_adjoint_to_channel_batches(
                 reflected_child, transfer.anterpolation
             )
             reflected_parent = _apply_reflection_to_channel_batches(
-                mapped, parent_level.directional.grid.reflection_permutation
+                mapped, parent_level.grid.reflection_permutation
             )
             reflected_parent *= np.conjugate(
                 np.asarray(transfer.phase_down_by_shift[shift], dtype=far_dtype)
@@ -2493,13 +2492,13 @@ def _apply_multilevel_mlfmm_adjoint(
                 ]
             )
             reflected_parent = _apply_reflection_to_channel_batches(
-                shifted, parent_level.directional.grid.reflection_permutation
+                shifted, parent_level.grid.reflection_permutation
             )
             mapped = _apply_linear_map_adjoint_to_channel_batches(
                 reflected_parent, transfer.interpolation
             )
             reflected_child = _apply_reflection_to_channel_batches(
-                mapped, child_level.directional.grid.reflection_permutation
+                mapped, child_level.grid.reflection_permutation
             )
             np.add.at(child_adj, child_idx, reflected_child)
 
@@ -2507,7 +2506,7 @@ def _apply_multilevel_mlfmm_adjoint(
     outgoing_box = np.zeros((len(operators.partition.leaves), box_nm), dtype=far_dtype)
     for leaf_id in range(len(operators.partition.leaves)):
         outgoing_box[leaf_id] = box_outgoing_to_directional_adjoint(
-            operators.levels[leaf_level].directional,
+            operators.leaf_directional,
             outgoing_adj[leaf_level][leaf_id, 0],
             outgoing_adj[leaf_level][leaf_id, 1],
         )
@@ -2548,7 +2547,7 @@ def _multilevel_incoming_box(
             (
                 level.coords.shape[0],
                 _SAMPLED_DIRECTIONAL_CHANNELS,
-                level.directional.grid.directions.shape[0],
+                level.grid.directions.shape[0],
             ),
             dtype=far_out_dtype,
         )
@@ -2578,7 +2577,7 @@ def _multilevel_incoming_box(
             dtype=far_out_dtype,
         )
     for leaf_id, box_state in enumerate(leaf_states):
-        channels = box_outgoing_to_directional(operators.levels[leaf_level].directional, box_state)
+        channels = box_outgoing_to_directional(operators.leaf_directional, box_state)
         for chan_idx, channel in enumerate(channels):
             outgoing[leaf_level][leaf_id, chan_idx] = np.asarray(channel, dtype=far_out_dtype)
 
@@ -2598,7 +2597,7 @@ def _multilevel_incoming_box(
         for shift, (child_idx, parent_idx) in transfer.batches_by_shift.items():
             child_reindexed = _apply_reflection_to_channel_batches(
                 child_values[child_idx],
-                child_level.directional.grid.reflection_permutation,
+                child_level.grid.reflection_permutation,
             )
             mapped_reindexed = _apply_linear_map_to_channel_batches(
                 child_reindexed,
@@ -2606,7 +2605,7 @@ def _multilevel_incoming_box(
             )
             mapped = _apply_reflection_to_channel_batches(
                 mapped_reindexed,
-                parent_level.directional.grid.reflection_permutation,
+                parent_level.grid.reflection_permutation,
             )
             mapped *= np.asarray(transfer.phase_up_by_shift[shift], dtype=far_out_dtype)[
                 None, None, :
@@ -2641,7 +2640,7 @@ def _multilevel_incoming_box(
             )
             shifted_reindexed = _apply_reflection_to_channel_batches(
                 shifted,
-                parent_level.directional.grid.reflection_permutation,
+                parent_level.grid.reflection_permutation,
             )
             mapped_reindexed = _apply_linear_map_to_channel_batches(
                 shifted_reindexed,
@@ -2649,7 +2648,7 @@ def _multilevel_incoming_box(
             )
             mapped = _apply_reflection_to_channel_batches(
                 mapped_reindexed,
-                child_level.directional.grid.reflection_permutation,
+                child_level.grid.reflection_permutation,
             )
             np.add.at(child_values, child_idx, mapped)
 
@@ -2657,7 +2656,7 @@ def _multilevel_incoming_box(
     incoming_box = np.zeros((len(operators.partition.leaves), box_nm), dtype=far_out_dtype)
     for leaf_id in range(len(operators.partition.leaves)):
         incoming_box[leaf_id] = directional_to_box_regular(
-            operators.levels[leaf_level].directional,
+            operators.leaf_directional,
             incoming[leaf_level][leaf_id, 0],
             incoming[leaf_level][leaf_id, 1],
         )

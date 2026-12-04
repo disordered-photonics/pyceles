@@ -39,6 +39,7 @@ from pyceles.core.operators.mlfmm_directional import (
     directional_interpolation,
     directional_to_box_regular,
     directional_transforms,
+    structured_directional_transforms,
 )
 from pyceles.core.operators.mlfmm_partition import MLFMMBox, build_uniform_mlfmm_partition
 from pyceles.core.translation import (
@@ -250,7 +251,16 @@ def test_mlfmm_staging_uses_structured_directional_transforms(
     multilevel_partition = build_uniform_mlfmm_partition(
         positions,
         particle_circumscribing_radii=radii,
-        depth=2,
+        depth=3,
+    )
+    prepared_orders = []
+
+    def build_basis(order, *, grid_order):
+        prepared_orders.append(order)
+        return structured_directional_transforms(order, grid_order=grid_order)
+
+    monkeypatch.setattr(
+        "pyceles.core.operators.mlfmm.structured_directional_transforms", build_basis
     )
     multilevel = build_multilevel_mlfmm_operators(
         lmax=lmax,
@@ -261,10 +271,9 @@ def test_mlfmm_staging_uses_structured_directional_transforms(
         leaf_map_backend="cupy",
         build_leaf_maps=False,
     )
-    assert all(
-        isinstance(level.directional, MLFMMDirectionalStructuredTransforms)
-        for level in multilevel.levels
-    )
+    assert isinstance(multilevel.leaf_directional, MLFMMDirectionalStructuredTransforms)
+    assert multilevel.leaf_directional.grid is multilevel.levels[multilevel.leaf_level].grid
+    assert prepared_orders == [64]
 
     numpy = build_single_level_mlfmm_operators(
         lmax=lmax,
@@ -997,7 +1006,7 @@ def test_mlfmm_coupling_hierarchy_diagnostics_align_with_cupy_vocabulary() -> No
     ]
     assert levels_diag["grid_orders"] == [int(level.grid_order) for level in multilevel.levels]
     assert levels_diag["direction_counts"] == sorted(
-        {int(level.directional.grid.directions.shape[0]) for level in multilevel.levels}
+        {int(level.grid.directions.shape[0]) for level in multilevel.levels}
     )
 
     level_rows = levels_diag["levels"]
@@ -1103,6 +1112,12 @@ def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_opera
     parent_idx = int(parent_idx_batch[0])
     child_level = operators.levels[transfer.child_level]
     parent_level = operators.levels[transfer.parent_level]
+    child_basis = structured_directional_transforms(
+        child_level.box_order, grid_order=child_level.grid_order
+    )
+    parent_basis = structured_directional_transforms(
+        parent_level.box_order, grid_order=parent_level.grid_order
+    )
 
     rng = np.random.default_rng(123)
     # Leave room for the angular content introduced by recentering the source.
@@ -1115,12 +1130,10 @@ def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_opera
         displacement=np.zeros(3),
         family="interior",
     )
-    child_channels = np.vstack(
-        box_outgoing_to_directional(child_level.directional, child_box_state)
-    )
-    child_reindexed = child_channels[:, child_level.directional.grid.reflection_permutation]
+    child_channels = np.vstack(box_outgoing_to_directional(child_basis, child_box_state))
+    child_reindexed = child_channels[:, child_level.grid.reflection_permutation]
     parent_reindexed = child_reindexed @ transfer.interpolation.matrix.T
-    parent_channels = parent_reindexed[:, parent_level.directional.grid.reflection_permutation]
+    parent_channels = parent_reindexed[:, parent_level.grid.reflection_permutation]
     sampled_parent_channels = (
         parent_channels
         * np.asarray(transfer.phase_up_by_shift[shift], dtype=np.complex128)[None, :]
@@ -1137,9 +1150,7 @@ def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_opera
         displacement=delta,
         family="interior",
     )
-    exact_parent_channels = np.vstack(
-        box_outgoing_to_directional(parent_level.directional, exact_parent_state)
-    )
+    exact_parent_channels = np.vstack(box_outgoing_to_directional(parent_basis, exact_parent_state))
     rel = np.linalg.norm(sampled_parent_channels - exact_parent_channels) / np.linalg.norm(
         exact_parent_channels
     )
@@ -1156,6 +1167,12 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_ope
     parent_idx = int(parent_idx_batch[0])
     child_level = operators.levels[transfer.child_level]
     parent_level = operators.levels[transfer.parent_level]
+    child_basis = structured_directional_transforms(
+        child_level.box_order, grid_order=child_level.grid_order
+    )
+    parent_basis = structured_directional_transforms(
+        parent_level.box_order, grid_order=parent_level.grid_order
+    )
 
     rng = np.random.default_rng(321)
     source_state = rng.standard_normal(n_modes(lmax)) + 1j * rng.standard_normal(n_modes(lmax))
@@ -1169,11 +1186,11 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_ope
     )
     # A bandlimited regular field has quadrature-weighted incoming channels.
     parent_channels = (
-        np.vstack(box_outgoing_to_directional(parent_level.directional, parent_state))
-        * parent_level.directional.grid.weights
+        np.vstack(box_outgoing_to_directional(parent_basis, parent_state))
+        * parent_level.grid.weights
     )
     np.testing.assert_allclose(
-        directional_to_box_regular(parent_level.directional, *parent_channels),
+        directional_to_box_regular(parent_basis, *parent_channels),
         parent_state,
         rtol=2e-12,
         atol=2e-14,
@@ -1182,11 +1199,11 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_ope
         parent_channels
         * np.asarray(transfer.phase_down_by_shift[shift], dtype=np.complex128)[None, :]
     )
-    shifted_reindexed = shifted[:, parent_level.directional.grid.reflection_permutation]
+    shifted_reindexed = shifted[:, parent_level.grid.reflection_permutation]
     child_reindexed = shifted_reindexed @ transfer.anterpolation.matrix.T
-    child_channels = child_reindexed[:, child_level.directional.grid.reflection_permutation]
+    child_channels = child_reindexed[:, child_level.grid.reflection_permutation]
     sampled_child_state = directional_to_box_regular(
-        child_level.directional,
+        child_basis,
         child_channels[0],
         child_channels[1],
     )

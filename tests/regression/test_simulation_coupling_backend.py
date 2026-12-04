@@ -193,9 +193,9 @@ def test_prepare_matvec_mlfmm_internal_arrays_stay_complex128(
         assert coupling.multilevel.leaf_groups[0].aggregation.dtype == np.dtype(np.complex128)
         leaf_level = coupling.multilevel.leaf_level
         leaf_data = coupling.multilevel.levels[leaf_level]
-        assert isinstance(leaf_data.directional, MLFMMDirectionalStructuredTransforms)
-        assert leaf_data.directional.fth_beta.dtype == np.dtype(np.complex128)
-        assert leaf_data.directional.fph_beta.dtype == np.dtype(np.complex128)
+        leaf_directional = coupling.multilevel.leaf_directional
+        assert leaf_directional.fth_beta.dtype == np.dtype(np.complex128)
+        assert leaf_directional.fph_beta.dtype == np.dtype(np.complex128)
         assert next(iter(leaf_data.offset_diagonals.values())).dtype == np.dtype(np.complex128)
 
 

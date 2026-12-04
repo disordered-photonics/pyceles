@@ -44,13 +44,17 @@ from .mlfmm import (
 )
 from .mlfmm_directional import _SAMPLED_DIRECTIONAL_CHANNELS, MLFMMDirectionalInterpolation
 from .mlfmm_directional_cupy import (
+    CuPyDirectionalGridData,
     CuPyDirectionalInterpolationData,
     CuPyDirectionalTransformsData,
+    CuPyHostDirectionalGridData,
     CuPyHostDirectionalTransformsData,
     _apply_directional_map,
     _box_outgoing_to_directional_adjoint_cupy,
     _box_outgoing_to_directional_cupy,
+    _copy_directional_grid_host,
     _copy_directional_host,
+    _directional_grid_device_metadata,
     _directional_to_box_regular_adjoint_cupy,
     _directional_to_box_regular_cupy,
     _upload_directional_map_pair,
@@ -186,7 +190,7 @@ class CuPyHostLevelData:
     box_order: int
     translator_order: int
     grid_order: int
-    directional: CuPyHostDirectionalTransformsData
+    grid: CuPyHostDirectionalGridData
     far_offset_batches: dict[Offset3, tuple[np.ndarray, np.ndarray]]
     offset_diagonals: dict[Offset3, np.ndarray]
 
@@ -232,6 +236,7 @@ class CuPyHostMultilevelData:
     """
 
     levels: tuple[CuPyHostLevelData, ...]
+    leaf_directional: CuPyHostDirectionalTransformsData
     transfers: tuple[CuPyHostTransferData, ...]
     leaf_level: int
     hf_start_level: int
@@ -348,10 +353,17 @@ class CuPyMLFMMLevelData:
     box_order: int
     translator_order: int
     grid_order: int
-    directional: CuPyDirectionalTransformsData
+    grid: CuPyDirectionalGridData
     far_offset_batches: dict[Offset3, CuPyOffsetBatchData]
     offset_diagonals: dict[Offset3, Any]
     transfer_scratch_directions: int = 0
+    leaf_transforms: CuPyDirectionalTransformsData | None = None
+
+    @property
+    def leaf_directional(self) -> CuPyDirectionalTransformsData:
+        if self.leaf_transforms is None:
+            raise RuntimeError("Only the leaf level has directional transforms.")
+        return self.leaf_transforms
 
 
 @dataclass(frozen=True)
@@ -1354,6 +1366,7 @@ def _build_host_multilevel(
     uploads; the default path stores the compact on-the-fly leaf payload.
     """
 
+    leaf_directional = _copy_directional_host(multilevel.leaf_directional)
     levels = tuple(
         CuPyHostLevelData(
             level=int(level.level),
@@ -1361,7 +1374,11 @@ def _build_host_multilevel(
             box_order=int(level.box_order),
             translator_order=int(level.translator_order),
             grid_order=int(level.grid_order),
-            directional=_copy_directional_host(level.directional),
+            grid=(
+                leaf_directional.grid
+                if level.level == multilevel.leaf_level
+                else _copy_directional_grid_host(level.grid)
+            ),
             far_offset_batches=_copy_batches_host(level.far_offset_batches),
             offset_diagonals={
                 key: np.ascontiguousarray(np.asarray(values, dtype=np.complex128).reshape(-1))
@@ -1404,6 +1421,7 @@ def _build_host_multilevel(
         aggregation_payload = _dense_leaf_aggregation_payload(multilevel)
     return CuPyHostMultilevelData(
         levels=levels,
+        leaf_directional=leaf_directional,
         transfers=transfers,
         leaf_level=int(multilevel.leaf_level),
         hf_start_level=int(multilevel.hf_start_level),
@@ -1927,10 +1945,21 @@ def _upload_single_level(
 
 
 def _upload_level(
-    level: MLFMMLevelOperators | CuPyHostLevelData, *, cupy: Any
+    level: MLFMMLevelOperators | CuPyHostLevelData,
+    *,
+    leaf_transforms: CuPyDirectionalTransformsData | None,
+    cupy: Any,
 ) -> CuPyMLFMMLevelData:
-    directional = _upload_directional_transforms(level.directional, cupy=cupy)
-    ndir = int(directional.grid.n_directions)
+    if leaf_transforms is not None:
+        grid = leaf_transforms.grid
+    else:
+        host_grid = (
+            level.grid
+            if isinstance(level, CuPyHostLevelData)
+            else _copy_directional_grid_host(level.grid)
+        )
+        grid = _directional_grid_device_metadata(host_grid)
+    ndir = grid.n_directions
     offset_diagonals: dict[Offset3, Any] = {}
     for offset, diag in level.offset_diagonals.items():
         diag_arr = _as_numpy_1d(
@@ -1953,7 +1982,8 @@ def _upload_level(
         box_order=int(level.box_order),
         translator_order=int(level.translator_order),
         grid_order=int(level.grid_order),
-        directional=directional,
+        grid=grid,
+        leaf_transforms=leaf_transforms,
         far_offset_batches=_upload_offset_batches(
             level.far_offset_batches,
             cupy=cupy,
@@ -2078,20 +2108,24 @@ def _upload_multilevel(
             name="multilevel",
         )
     cpu_level_by_index = {int(level.level): level for level in multilevel.levels}
-    levels = tuple(_upload_level(level, cupy=cupy) for level in multilevel.levels)
+    leaf_transforms = _upload_directional_transforms(multilevel.leaf_directional, cupy=cupy)
+    levels = tuple(
+        _upload_level(
+            level,
+            leaf_transforms=leaf_transforms if level.level == multilevel.leaf_level else None,
+            cupy=cupy,
+        )
+        for level in multilevel.levels
+    )
     transfers = tuple(
         _upload_transfer(
             transfer,
             child_reflection_permutation=np.asarray(
-                cpu_level_by_index[
-                    int(transfer.child_level)
-                ].directional.grid.reflection_permutation,
+                cpu_level_by_index[int(transfer.child_level)].grid.reflection_permutation,
                 dtype=np.int32,
             ),
             parent_reflection_permutation=np.asarray(
-                cpu_level_by_index[
-                    int(transfer.parent_level)
-                ].directional.grid.reflection_permutation,
+                cpu_level_by_index[int(transfer.parent_level)].grid.reflection_permutation,
                 dtype=np.int32,
             ),
             cupy=cupy,
@@ -4930,7 +4964,7 @@ def _ensure_multilevel_workspace(
             level_elements = (
                 int(level.n_boxes)
                 * _SAMPLED_DIRECTIONAL_CHANNELS
-                * int(level.directional.grid.n_directions)
+                * int(level.grid.n_directions)
                 * int(key.nrhs)
             )
             max_elements_by_parity[parity] = max(
@@ -5308,7 +5342,7 @@ def _apply_multilevel_far_adjoint(
             (
                 int(level.n_boxes),
                 _SAMPLED_DIRECTIONAL_CHANNELS,
-                int(level.directional.grid.n_directions),
+                int(level.grid.n_directions),
                 nrhs,
             ),
             dtype=cupy.complex128,
@@ -5316,7 +5350,7 @@ def _apply_multilevel_far_adjoint(
         for level in levels
     ]
     incoming[leaf_level] = _directional_to_box_regular_adjoint_cupy(
-        levels[leaf_level].directional, leaf_box_states, cupy=cupy
+        levels[leaf_level].leaf_directional, leaf_box_states, cupy=cupy
     )
     # Reverse the forward downward transfer, propagating leaf adjoints toward
     # the coarser sampled levels.
@@ -5365,7 +5399,7 @@ def _apply_multilevel_far_adjoint(
             )
 
     outgoing_box = _box_outgoing_to_directional_adjoint_cupy(
-        levels[leaf_level].directional,
+        levels[leaf_level].leaf_directional,
         outgoing[leaf_level],
         cupy=cupy,
     )
@@ -5397,7 +5431,7 @@ def _multilevel_incoming_roll_view(
     """Return one reusable rolling incoming buffer view for one hierarchy level."""
 
     n_boxes = int(level.n_boxes)
-    n_dirs = int(level.directional.grid.n_directions)
+    n_dirs = int(level.grid.n_directions)
     n_rhs = int(nrhs)
     required = int(n_boxes * _SAMPLED_DIRECTIONAL_CHANNELS * n_dirs * n_rhs)
     if workspace is None:
@@ -5445,7 +5479,7 @@ def _multilevel_outgoing_roll_view(
     shape = (
         int(level.n_boxes),
         _SAMPLED_DIRECTIONAL_CHANNELS,
-        int(level.directional.grid.n_directions),
+        int(level.grid.n_directions),
         int(nrhs),
     )
     if workspace is None:
@@ -5511,7 +5545,7 @@ def _build_multilevel_outgoing_level_rolling(
         zero=False,  # The boundary transform clears its own output below.
     )
     _box_outgoing_to_directional_cupy(
-        levels[leaf_level].directional,
+        levels[leaf_level].leaf_directional,
         leaf_box_states,
         out=leaf_values,
         cupy=cupy,
@@ -5584,9 +5618,7 @@ def _level_chunk_bytes_per_box(*, level: CuPyMLFMMLevelData, nrhs: int) -> int:
 
 def _level_single_allocation_bytes_per_box(*, level: CuPyMLFMMLevelData, nrhs: int) -> int:
     """Largest directional or factorization-intermediate array for one box."""
-    directions = max(
-        int(level.directional.grid.n_directions), int(level.transfer_scratch_directions)
-    )
+    directions = max(int(level.grid.n_directions), int(level.transfer_scratch_directions))
     return int(
         directions * _SAMPLED_DIRECTIONAL_CHANNELS * int(nrhs) * np.dtype(np.complex128).itemsize
     )
@@ -5597,7 +5629,7 @@ def _level_group_bytes_per_box(*, level: CuPyMLFMMLevelData, nrhs: int) -> int:
 
     return (
         _SAMPLED_DIRECTIONAL_CHANNELS
-        * int(level.directional.grid.n_directions)
+        * int(level.grid.n_directions)
         * int(nrhs)
         * np.dtype(np.complex128).itemsize
     )
@@ -5901,7 +5933,7 @@ def _iter_zero_directional_chunks_for_level(
     """Yield zero-initialized directional chunks for one sampled level lazily."""
 
     level_box_ids = cupy.arange(int(level.n_boxes), dtype=cupy.int32)
-    ndirs = int(level.directional.grid.n_directions)
+    ndirs = int(level.grid.n_directions)
     for box_ids in _iter_id_chunks(level_box_ids, chunk_size=int(chunk_box_cap)):
         values = cupy.zeros(
             (
@@ -6206,7 +6238,7 @@ def _build_child_incoming_chunk_streamed(
         (
             int(child_chunk_ids.shape[0]),
             _SAMPLED_DIRECTIONAL_CHANNELS,
-            int(levels[int(child_level)].directional.grid.n_directions),
+            int(levels[int(child_level)].grid.n_directions),
             int(nrhs),
         ),
         dtype=cupy.complex128,
@@ -6270,7 +6302,7 @@ def _build_outgoing_subset_streamed(
         (
             n_boxes_sel,
             _SAMPLED_DIRECTIONAL_CHANNELS,
-            int(level.directional.grid.n_directions),
+            int(level.grid.n_directions),
             int(nrhs),
         ),
         dtype=cupy.complex128,
@@ -6309,7 +6341,7 @@ def _build_outgoing_subset_streamed(
             cupy=cupy,
         )
         outgoing_leaf = _box_outgoing_to_directional_cupy(
-            levels[int(leaf_level)].directional,
+            levels[int(leaf_level)].leaf_directional,
             leaf_box_states,
             out=outgoing,
             cupy=cupy,
@@ -6529,7 +6561,7 @@ def _build_incoming_adjoint_subset_streamed(
             (
                 0,
                 _SAMPLED_DIRECTIONAL_CHANNELS,
-                int(level.directional.grid.n_directions),
+                int(level.grid.n_directions),
                 int(nrhs),
             ),
             dtype=cupy.complex128,
@@ -6549,7 +6581,7 @@ def _build_incoming_adjoint_subset_streamed(
             conjugate_radial=conjugate_radial,
         )
         incoming_adjoint = _directional_to_box_regular_adjoint_cupy(
-            level.directional,
+            level.leaf_directional,
             leaf_box_states,
             cupy=cupy,
         )
@@ -6567,7 +6599,7 @@ def _build_incoming_adjoint_subset_streamed(
         (
             n_boxes_sel,
             _SAMPLED_DIRECTIONAL_CHANNELS,
-            int(level.directional.grid.n_directions),
+            int(level.grid.n_directions),
             int(nrhs),
         ),
         dtype=cupy.complex128,
@@ -6691,7 +6723,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
     current_bytes_in_flight = int(outgoing_bytes_in_flight) + _device_array_nbytes(values)
     if int(level_idx) == int(leaf_level):
         leaf_box = _box_outgoing_to_directional_adjoint_cupy(
-            levels[int(leaf_level)].directional,
+            levels[int(leaf_level)].leaf_directional,
             values,
             cupy=cupy,
         )
@@ -6733,7 +6765,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
         caps = cast(dict[str, int], stream_stats.setdefault("adjoint_level_chunk_box_cap", {}))
         caps[str(child_level)] = int(child_box_cap)
 
-    child_ndirs = int(levels[child_level].directional.grid.n_directions)
+    child_ndirs = int(levels[child_level].grid.n_directions)
     for next_child_level, child_chunk_ids, chunk_matches in _iter_child_chunk_specs_streamed(
         levels=levels,
         transfer_down=transfer,
@@ -7115,7 +7147,7 @@ def _apply_multilevel_frontier_streamed(
         for box_ids, incoming_chunk in frontier_chunks:
             receive_project_started = time.perf_counter() if stream_stats is not None else 0.0
             incoming_box = _directional_to_box_regular_cupy(
-                levels[int(leaf_level)].directional,
+                levels[int(leaf_level)].leaf_directional,
                 cupy.asarray(incoming_chunk, dtype=cupy.complex128),
                 cupy=cupy,
             )
@@ -7511,7 +7543,7 @@ def _apply_multilevel_far(
         )
 
     incoming_box = _directional_to_box_regular_cupy(
-        levels[leaf_level].directional,
+        levels[leaf_level].leaf_directional,
         current_incoming,
         out=(ws.incoming_box if ws is not None else None),
         cupy=cupy,
@@ -7848,7 +7880,7 @@ def _resolve_multilevel_stream_runtime_plan(
     hf_start_incoming_bytes = (
         int(hf_start_level.n_boxes)
         * _SAMPLED_DIRECTIONAL_CHANNELS
-        * int(hf_start_level.directional.grid.n_directions)
+        * int(hf_start_level.grid.n_directions)
         * n_rhs
         * np.dtype(np.complex128).itemsize
     )
@@ -7893,7 +7925,7 @@ def _multilevel_full_incoming_bytes(
         total += (
             int(level.n_boxes)
             * _SAMPLED_DIRECTIONAL_CHANNELS
-            * int(level.directional.grid.n_directions)
+            * int(level.grid.n_directions)
             * int(nrhs)
             * np.dtype(np.complex128).itemsize
         )
@@ -7916,7 +7948,7 @@ def _multilevel_rolling_incoming_bytes_theoretical(
         elements = (
             int(level.n_boxes)
             * _SAMPLED_DIRECTIONAL_CHANNELS
-            * int(level.directional.grid.n_directions)
+            * int(level.grid.n_directions)
             * int(nrhs)
         )
         max_elements_by_parity[parity] = max(max_elements_by_parity[parity], int(elements))
@@ -7936,7 +7968,7 @@ def _multilevel_outgoing_hierarchy_bytes(
         total += (
             int(level.n_boxes)
             * _SAMPLED_DIRECTIONAL_CHANNELS
-            * int(level.directional.grid.n_directions)
+            * int(level.grid.n_directions)
             * int(nrhs)
             * np.dtype(np.complex128).itemsize
         )
@@ -7956,7 +7988,7 @@ def _multilevel_stream_full_level_incoming_bytes_theoretical(
         incoming_bytes = (
             int(level.n_boxes)
             * _SAMPLED_DIRECTIONAL_CHANNELS
-            * int(level.directional.grid.n_directions)
+            * int(level.grid.n_directions)
             * int(nrhs)
             * np.dtype(np.complex128).itemsize
         )
@@ -7995,7 +8027,7 @@ def _multilevel_rolling_outgoing_bytes_theoretical(
         elements = (
             int(level.n_boxes)
             * _SAMPLED_DIRECTIONAL_CHANNELS
-            * int(level.directional.grid.n_directions)
+            * int(level.grid.n_directions)
             * int(nrhs)
         )
         max_elements_by_parity[parity] = max(max_elements_by_parity[parity], int(elements))
@@ -8134,7 +8166,7 @@ class CuPyMLFMMCouplingOperator:
                 "translator_orders": [int(level.translator_order) for level in multilevel.levels],
                 "grid_orders": [int(level.grid_order) for level in multilevel.levels],
                 "direction_counts": sorted(
-                    {int(level.directional.grid.n_directions) for level in multilevel.levels}
+                    {int(level.grid.n_directions) for level in multilevel.levels}
                 ),
                 "levels": [
                     {
@@ -8143,7 +8175,7 @@ class CuPyMLFMMCouplingOperator:
                         "box_order": int(level.box_order),
                         "translator_order": int(level.translator_order),
                         "grid_order": int(level.grid_order),
-                        "n_directions": int(level.directional.grid.n_directions),
+                        "n_directions": int(level.grid.n_directions),
                         "far_offset_count": len(level.far_offset_batches),
                         "parity_from_hf_start": int((int(level.level) - hf_start_level) % 2),
                         "transfer_scratch_directions": int(level.transfer_scratch_directions),

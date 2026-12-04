@@ -604,6 +604,11 @@ def test_cupy_prepare_coupling_detaches_host_cache_by_default(
     assert isinstance(level_rows, list)
     assert level_rows
     assert all("box_order" in row and "n_directions" in row for row in level_rows)
+    if runtime.prepared_data.multilevel is not None:
+        multilevel = runtime.prepared_data.multilevel
+        assert [
+            level.level for level in multilevel.levels if level.leaf_transforms is not None
+        ] == [multilevel.leaf_level]
 
 
 def test_cupy_prepare_coupling_can_retain_host_cache_when_requested(

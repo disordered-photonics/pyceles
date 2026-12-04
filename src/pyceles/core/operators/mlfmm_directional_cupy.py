@@ -23,6 +23,7 @@ from pyceles._optional import import_cupy
 
 from .mlfmm_directional import (
     _SAMPLED_DIRECTIONAL_CHANNELS,
+    MLFMMDirectionalGrid,
     MLFMMDirectionalStructuredTransforms,
     MLFMMDirectionalTransformData,
     _circular_beta_factors,
@@ -134,6 +135,31 @@ class CuPyDirectionalInterpolationData:
         return int(sum(getattr(self.matrix, name).nbytes for name in ("data", "indices", "indptr")))
 
 
+def _copy_directional_grid_host(grid: MLFMMDirectionalGrid) -> CuPyHostDirectionalGridData:
+    n_alpha = int(grid.alpha.size)
+    n_beta = int(grid.beta.size)
+    return CuPyHostDirectionalGridData(
+        order=int(grid.order),
+        n_alpha=n_alpha,
+        n_beta=n_beta,
+        n_directions=n_alpha * n_beta,
+        alpha=np.ascontiguousarray(np.asarray(grid.alpha, dtype=np.float64).reshape(-1)),
+        reflection_permutation=np.ascontiguousarray(
+            np.asarray(grid.reflection_permutation, dtype=np.int32).reshape(-1)
+        ),
+    )
+
+
+def _directional_grid_device_metadata(grid: CuPyHostDirectionalGridData) -> CuPyDirectionalGridData:
+    n_alpha, n_beta, n_dir = int(grid.n_alpha), int(grid.n_beta), int(grid.n_directions)
+    if n_alpha <= 0 or n_beta <= 0 or n_dir != n_alpha * n_beta:
+        raise ValueError(
+            "Directional grid dimensions are inconsistent: "
+            f"n_alpha={n_alpha}, n_beta={n_beta}, n_directions={n_dir}."
+        )
+    return CuPyDirectionalGridData(int(grid.order), n_alpha, n_beta, n_dir)
+
+
 def _directional_structured_host_view(
     transforms: MLFMMDirectionalTransformData | CuPyHostDirectionalTransformsData,
 ) -> tuple[CuPyHostDirectionalGridData, np.ndarray, np.ndarray, np.ndarray]:
@@ -165,19 +191,7 @@ def _directional_structured_host_view(
             fph_beta=fph_beta,
             m_of_scalar=m_of_scalar,
         )
-    grid_raw = structured.grid
-    n_alpha = int(grid_raw.alpha.size)
-    n_beta = int(grid_raw.beta.size)
-    grid = CuPyHostDirectionalGridData(
-        order=int(grid_raw.order),
-        n_alpha=n_alpha,
-        n_beta=n_beta,
-        n_directions=n_alpha * n_beta,
-        alpha=np.ascontiguousarray(np.asarray(grid_raw.alpha, dtype=np.float64).reshape(-1)),
-        reflection_permutation=np.ascontiguousarray(
-            np.asarray(grid_raw.reflection_permutation, dtype=np.int32).reshape(-1)
-        ),
-    )
+    grid = _copy_directional_grid_host(structured.grid)
     return (
         grid,
         np.ascontiguousarray(np.asarray(structured.fth_beta, dtype=np.complex128)),
@@ -211,12 +225,8 @@ def _upload_directional_transforms(
     transforms: MLFMMDirectionalTransformData | CuPyHostDirectionalTransformsData, *, cupy: Any
 ) -> CuPyDirectionalTransformsData:
     grid, fth_beta, fph_beta, m_of_scalar = _directional_structured_host_view(transforms)
-    n_alpha, n_beta, n_dir = int(grid.n_alpha), int(grid.n_beta), int(grid.n_directions)
-    if n_alpha <= 0 or n_beta <= 0 or n_dir != n_alpha * n_beta:
-        raise ValueError(
-            "Directional grid dimensions are inconsistent: "
-            f"n_alpha={n_alpha}, n_beta={n_beta}, n_directions={n_dir}."
-        )
+    device_grid = _directional_grid_device_metadata(grid)
+    n_alpha, n_beta, n_dir = device_grid.n_alpha, device_grid.n_beta, device_grid.n_directions
     reflection = np.ascontiguousarray(
         np.asarray(grid.reflection_permutation, dtype=np.int32).reshape(-1)
     )
@@ -290,12 +300,7 @@ def _upload_directional_transforms(
     return CuPyDirectionalTransformsData(
         box_order=box_order,
         grid_order=int(grid.order),
-        grid=CuPyDirectionalGridData(
-            order=int(grid.order),
-            n_alpha=n_alpha,
-            n_beta=n_beta,
-            n_directions=int(n_dir),
-        ),
+        grid=device_grid,
         nscl=nscl,
         phase_by_m=cupy.asarray(np.ascontiguousarray(phase_by_m, dtype=np.complex128)),
         mode_groups=tuple(groups),
