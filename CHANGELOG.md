@@ -119,6 +119,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and near-field showcase plotting. Particle-centre fields use analytic limits.
 
 ### Fixed
+- CuPy MLFMM accepts noncontiguous input vectors and multiple right-hand sides
+  for forward and adjoint actions.
 - GPU pairwise and MLFMM coupling pack radial LUT rows at the kernel order,
   including when a higher-order table is reused. Workspace-free resident
   MLFMM traversal retains each computed outgoing level.

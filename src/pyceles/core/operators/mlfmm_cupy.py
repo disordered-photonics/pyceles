@@ -2353,14 +2353,15 @@ def _reshape_unknowns_to_particle_modes(
             raise ValueError(
                 f"MLFMM CuPy apply expected vector size {n_particles * nm}, got {int(arr.size)}."
             )
-        return cupy.asarray(arr, dtype=cupy_dtype).reshape(n_particles, nm, 1), True
+        # Leaf and near kernels use packed particle/mode/RHS indexing.
+        return cupy.ascontiguousarray(arr, dtype=cupy_dtype).reshape(n_particles, nm, 1), True
     if arr.ndim == 2:
         if int(arr.shape[0]) != int(n_particles * nm):
             raise ValueError(
                 "MLFMM CuPy apply expected 2D unknowns with first dimension "
                 f"{n_particles * nm}, got {tuple(int(v) for v in arr.shape)}."
             )
-        return cupy.asarray(arr, dtype=cupy_dtype).reshape(
+        return cupy.ascontiguousarray(arr, dtype=cupy_dtype).reshape(
             n_particles, nm, int(arr.shape[1])
         ), False
     raise ValueError(f"MLFMM CuPy apply expects 1D or 2D unknowns, got ndim={arr.ndim}.")

@@ -1049,6 +1049,24 @@ def test_cupy_mlfmm_workspace_cache_keeps_only_active_rhs_shape(
         assert entries["multilevel"] == 1
 
 
+def test_cupy_mlfmm_accepts_strided_vectors_and_rhs(
+    _transition_multilevel_coupling: MLFMMCouplingOperator,
+) -> None:
+    """Sliced input views have the same forward and adjoint actions as copies."""
+    cupy, _ = import_cupy()
+    runtime = prepare_mlfmm_cupy_coupling(_transition_multilevel_coupling)
+    count = int(_transition_multilevel_coupling.positions.shape[0]) * n_modes(1)
+    rng = np.random.default_rng(625)
+    storage = cupy.asarray(rng.standard_normal((count, 6)) + 1j * rng.standard_normal((count, 6)))
+    original = storage.copy()
+    for values in (storage[:, 0], storage[:, ::2]):
+        for apply in (runtime.apply, runtime.apply_adjoint):
+            actual = apply(values).copy()
+            expected = apply(cupy.ascontiguousarray(values))
+            assert float(cupy.linalg.norm(actual - expected) / cupy.linalg.norm(expected)) < 2e-11
+    cupy.testing.assert_array_equal(storage, original)
+
+
 def test_cupy_mlfmm_dense_receive_cache_uses_stable_group_identity() -> None:
     """Dense/debug receive caching is stable across repeated adjoint actions."""
 
