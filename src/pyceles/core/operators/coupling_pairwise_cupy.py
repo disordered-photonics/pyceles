@@ -32,6 +32,7 @@ from pyceles.core.translation import (
 )
 
 from .mode_metadata import mode_metadata_tables, mode_pair_p_range_tables
+from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
 
 COMPLEX128_DTYPE = np.dtype(np.complex128)
 
@@ -336,7 +337,7 @@ extern "C" __global__ void {name}(
 
 @dataclass
 class CuPyPairwiseCouplingOperator:
-    """Direct GPU pairwise coupling with exact forward and adjoint actions."""
+    """Direct GPU pairwise coupling with linear radial lookup and exact adjoints."""
 
     lmax: int
     k: complex
@@ -356,6 +357,8 @@ class CuPyPairwiseCouplingOperator:
     _pair_pcount_gpu: Any | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.radial_lut is not None:
+            require_linear_radial_lut(self.radial_lut)
         self.dtype = np.dtype(self.dtype)
         if self.dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
             raise TypeError(
@@ -390,18 +393,9 @@ class CuPyPairwiseCouplingOperator:
             coeff = _translation_plm_coeff_table(self.lmax, dtype=real_dtype).reshape(-1)
             self._plm_coeff_gpu = cupy.asarray(coeff, dtype=real_dtype)
         if self._lut_re_gpu is None or self._lut_im_gpu is None:
-            n_orders = 2 * self.lmax + 1
-            if radial_lut.h.shape[0] < n_orders:
-                raise ValueError("CuPy pairwise radial table must cover the coupling order")
-            # The compiled kernel advances by n_orders at each radial sample,
-            # even when the supplied LUT also covers higher particle orders.
-            lut = np.asarray(radial_lut.h[:n_orders], dtype=self.dtype).T.copy()
-            self._lut_re_gpu = cupy.asarray(
-                np.ascontiguousarray(lut.real.reshape(-1)), dtype=real_dtype
-            )
-            self._lut_im_gpu = cupy.asarray(
-                np.ascontiguousarray(lut.imag.reshape(-1)), dtype=real_dtype
-            )
+            re_h, im_h = pack_linear_radial_lut(radial_lut, lmax=self.lmax, real_dtype=real_dtype)
+            self._lut_re_gpu = cupy.asarray(re_h, dtype=real_dtype)
+            self._lut_im_gpu = cupy.asarray(im_h, dtype=real_dtype)
         if self._mode_m_gpu is None:
             _, _, mode_m = mode_metadata_tables(self.lmax)
             self._mode_m_gpu = cupy.asarray(mode_m)

@@ -9,7 +9,6 @@ from pyceles.core.operators import (
     MLFMMOptions,
     prepare_matvec,
 )
-from pyceles.core.operators.mlfmm_directional import MLFMMDirectionalStructuredTransforms
 from pyceles.core.particles import ParticleCollection, spheres_from_arrays
 from pyceles.simulation import Simulation, SimulationConfig
 from pyceles.simulation.solve import solve_sources_core
@@ -173,30 +172,17 @@ def test_prepare_matvec_mlfmm_internal_arrays_stay_complex128(
     assert coupling.radial_lut.dtype == np.dtype(np.complex128)
 
     if coupling.single_level is not None:
-        assert coupling.single_level.leaf_apply_mode == "dense"
-        assert len(coupling.single_level.aggregation) == 0
-        assert len(coupling.single_level.receive) == 0
-        assert coupling.single_level.leaf_groups[0].aggregation is not None
-        assert coupling.single_level.leaf_groups[0].aggregation.dtype == np.dtype(np.complex128)
-        assert isinstance(coupling.single_level.directional, MLFMMDirectionalStructuredTransforms)
-        assert coupling.single_level.directional.fth_beta.dtype == np.dtype(np.complex128)
-        assert coupling.single_level.directional.fph_beta.dtype == np.dtype(np.complex128)
-        assert next(iter(coupling.single_level.offset_diagonals.values())).dtype == np.dtype(
-            np.complex128
-        )
+        data = coupling.single_level
+        assert data.particle_basis.dtype == np.dtype(np.complex128)
+        assert data.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)
+        assert next(iter(data.offset_diagonals.values())).dtype == np.dtype(np.complex128)
 
     if coupling.multilevel is not None:
-        assert coupling.multilevel.leaf_apply_mode == "dense"
-        assert len(coupling.multilevel.aggregation) == 0
-        assert len(coupling.multilevel.receive) == 0
-        assert coupling.multilevel.leaf_groups[0].aggregation is not None
-        assert coupling.multilevel.leaf_groups[0].aggregation.dtype == np.dtype(np.complex128)
-        leaf_level = coupling.multilevel.leaf_level
-        leaf_data = coupling.multilevel.levels[leaf_level]
-        leaf_directional = coupling.multilevel.leaf_directional
-        assert leaf_directional.fth_beta.dtype == np.dtype(np.complex128)
-        assert leaf_directional.fph_beta.dtype == np.dtype(np.complex128)
-        assert next(iter(leaf_data.offset_diagonals.values())).dtype == np.dtype(np.complex128)
+        multi = coupling.multilevel
+        assert multi.particle_basis.dtype == np.dtype(np.complex128)
+        assert multi.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)
+        leaf = multi.levels[multi.leaf_level]
+        assert next(iter(leaf.offset_diagonals.values())).dtype == np.dtype(np.complex128)
 
 
 def test_prepare_matvec_mlfmm_complex64_keeps_far_internal_complex128() -> None:
@@ -226,8 +212,5 @@ def test_prepare_matvec_mlfmm_complex64_keeps_far_internal_complex128() -> None:
     assert coupling.radial_lut.dtype == np.dtype(np.complex128)
 
     assert coupling.multilevel is not None
-    assert coupling.multilevel.leaf_apply_mode == "dense"
-    assert len(coupling.multilevel.aggregation) == 0
-    assert len(coupling.multilevel.receive) == 0
-    assert coupling.multilevel.leaf_groups[0].aggregation is not None
-    assert coupling.multilevel.leaf_groups[0].aggregation.dtype == np.dtype(np.complex128)
+    assert coupling.multilevel.particle_basis.dtype == np.dtype(np.complex128)
+    assert coupling.multilevel.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)

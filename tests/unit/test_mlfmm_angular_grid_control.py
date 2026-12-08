@@ -45,11 +45,10 @@ def test_builders_preserve_translator_order_when_refining_grid(depth: int) -> No
             k=1.0,
             positions=points,
             partition=partition,
-            box_order=3,
+            translator_order=3,
             angular_grid_factor=2.0,
-            build_leaf_maps=False,
         )
-        assert single.box_order == single.translator_order == 3
+        assert single.translator_order == 3
         assert single.grid_order == 6
     else:
         multi = build_multilevel_mlfmm_operators(
@@ -57,15 +56,16 @@ def test_builders_preserve_translator_order_when_refining_grid(depth: int) -> No
             k=1.0,
             positions=points,
             partition=partition,
-            box_order=3,
+            translator_order=3,
             angular_grid_factor=2.0,
-            build_leaf_maps=False,
         )
         for level in multi.levels[2:]:
-            assert level.box_order == level.translator_order == 3
+            assert level.translator_order == 3
             assert level.grid_order == 6
         transfer = multi.transfers[0]
-        assert (transfer.anterpolation.matrix - transfer.interpolation.matrix.T).nnz == 0
+        np.testing.assert_array_equal(
+            transfer.anterpolation.to_dense(), transfer.interpolation.to_dense().T
+        )
 
 
 def test_refined_grid_resolves_fixed_truncated_modal_action() -> None:
@@ -96,7 +96,7 @@ def test_refined_grid_resolves_fixed_truncated_modal_action() -> None:
 
 
 @pytest.mark.gpu
-def test_refined_grid_and_stencil_preserve_complex_host_gpu_actions_and_adjoint(
+def test_refined_grid_preserves_complex_host_gpu_actions_and_adjoint(
     cupy_runtime: tuple[Any, Any],
 ) -> None:
     cupy, _ = cupy_runtime
@@ -114,7 +114,6 @@ def test_refined_grid_and_stencil_preserve_complex_host_gpu_actions_and_adjoint(
             max_depth=3,
             accuracy_level=1,
             order_additive=0,
-            interpolation_half_width=4,
             angular_grid_factor=2.0,
         ),
     )

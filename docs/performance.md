@@ -68,21 +68,21 @@ only for low-level profiling and must not be interpreted as a converged solve.
 
 ## Finite-cluster MLFMM
 
-MLFMM is intended for high-frequency finite sphere clusters. Its exact-near
+MLFMM is intended for high-frequency finite particle clusters. Its exact-near
 partition handles close pairs, while the sampled far field uses directional
 translation operators. The current hierarchy is uniform-depth rather than
 adaptive. NumPy and CuPy share the validated hierarchy construction; repeated
 CuPy applies run on device.
 
 Passive complex hosts use physical regular reception at the leaves. If `G(k)`
-aggregates particle coefficients into a box, reception is
-`R(k) = J_particle G(k).T J_box = G(conj(k)).H`, where each `J` reverses `m`
-within an SVWF `(tau, l)` block. Only for real `k` does reception equal `G(k).H`.
+maps particle coefficients to leaf angular samples, physical reception is
+`R(k) = G(conj(k)).H`. Only for real `k` does reception equal `G(k).H`.
 The algebraic adjoint of the prepared far action `R L G` is `G.H L.H R.H`;
 it uses the conjugates of the actual transfer phases, rather than substituting
-physical reverse propagation. CuPy reuses leaf contractions and regular radial
-tables for both actions. Exact-near and sampled-far precision policies are
-unchanged in absorbing hosts.
+physical reverse propagation. Both actions use the same direct particle
+patterns. Radial lookup tables belong to exact-near translations, not the
+sampled-far boundary. Exact-near and sampled-far precision policies are unchanged
+in absorbing hosts.
 
 Occupancy, maximum depth, and the particle-radius leaf-size factor determine
 the partition. All levels that own far interactions participate in sampled
@@ -190,15 +190,57 @@ resource limits. Check action convergence against the resolved orders
 separately from iterative-solver tolerance: a smaller residual cannot remove
 the sampled operator's error.
 
-`interpolation_half_width` controls the local interpolation between directional
-grids (default 4, or eight nodes in each angular coordinate). The theta and phi
-maps are applied successively, avoiding storage of their larger sparse product.
-`angular_grid_factor` refines the angular quadrature independently of box and
-Hankel orders (default 1). Wider interpolation increases transfer work; finer
-grids increase directional storage and work throughout the hierarchy. The
-CuPy streaming memory planner includes the factorization intermediate. These
-are explicit refinement controls, not preparation-only accuracy improvements.
-Compare full actions and observables with a reference when choosing them.
+MLFMM emits particle radiation patterns directly on each leaf's angular grid
+and receives the incoming spectrum at the particles. Within sampled-far
+transport, only these leaf boundaries visit particle coefficients. Higher levels
+carry angular spectra centred on their boxes; phases shift their reference
+centres during upward and downward passes. There is no intervening box-centred
+SVWF coefficient expansion. The
+physical particle degree is independent of the translation cutoff and of any
+higher degree requested by postprocessing.
+
+The translation cutoff is estimated from the box face diagonal. This is an
+accuracy/work heuristic, not a bound on every displacement within a cube.
+Physical box sizes and exact-near distance bounds retain the full cube geometry.
+Radial lookup tables cover the resolved near interactions; the angular far
+translation does not need a radial table spanning the whole cluster. Receiving
+orders above the source degree extend the near tables only when needed.
+
+Transfers between levels resample angular grids using global Fourier/polar
+interpolation with the proper vector-field pole parity.
+The downward map is the transpose of its upward partner; both share the same
+real factors. The upward interpolation uses the full source grid but cannot
+recover unresolved angular content; centre-shift phases can add such content.
+Depth two needs no interlevel transfer. `angular_grid_factor` refines angular
+sampling independently of the Hankel cutoff (default 1), increasing directional
+storage and work throughout the hierarchy. CuPy streams directional states
+within its memory budget and accounts for the intermediate arrays. Compare full
+actions and observables against a reference when selecting accuracy settings.
+
+### Radial lookup accuracy
+
+Angular resampling and radial lookup are separate approximations. Finite
+particle coupling uses outgoing spherical Hankel samples for its radial
+translations. `SimulationConfig.radial_lut_dr` controls their uniform physical
+spacing; zero selects `1e-2 / abs(k)`. The ordinary NumPy and CuPy workflows
+both use linear radial lookup. Low-level NumPy `RadialLUT` also supports
+nearest-neighbour lookup, but CuPy preparation rejects that policy because its
+near kernels implement linear lookup. Tables extended to a higher receiving
+degree retain the supplied interpolation policy.
+
+MLFMM's default table covers the near interactions, while pairwise coupling
+needs the full particle-set extent. Reducing the support reduces the sample
+count at fixed spacing. That saving can fund a smaller spacing, but it does not
+automatically change the selected resolution. Refine `radial_lut_dr` separately
+from the sampled-far cutoff and angular grid when diagnosing coupling error.
+Short separations and high radial degrees may need a finer table even when
+the wavelength is well sampled.
+
+The outgoing table and its representable-radius guard are prepared together.
+Regular spherical Bessel samples are generated only when a regular translation
+requests them. This avoids storing a second radial family for ordinary outgoing
+coupling. These regular samples include the analytic origin; the outgoing
+table's finite singular prefix is padding, not a physical field at the origin.
 
 ### Periodic reference phases
 

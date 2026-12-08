@@ -1,5 +1,6 @@
-"""Rectangular leaf translations and selected higher-order hierarchy reception."""
+"""Selected higher-order reception from native sampled MLFMM hierarchies."""
 
+from dataclasses import replace
 from functools import cache
 
 import numpy as np
@@ -11,53 +12,109 @@ from pyceles.core.indexing import iter_modes
 from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMOptions,
-    _leaf_translation_blocks_from_pair_deltas,
     prepare_mlfmm_coupling,
 )
 from pyceles.core.operators.mlfmm_cupy import CuPyMLFMMHostCachePolicy
+from pyceles.core.operators.mlfmm_partition import leaf_near_distance_bound
 from pyceles.core.operators.mlfmm_reception import MLFMMRegularReception
 from pyceles.core.operators.mlfmm_reception_cupy import CuPyMLFMMRegularReception
 from pyceles.core.operators.reception import PairwiseRegularReception
-from pyceles.core.translation import RadialLUT, translation_block_rect
+from pyceles.core.translation import RadialLUT
 
 
-@pytest.mark.parametrize("orders", [(1, 3), (3, 1), (2, 4), (4, 2)])
-@pytest.mark.parametrize("k", [1.33, 1.33 + 0.08j])
-@pytest.mark.parametrize("use_lut", [False, True], ids=["native", "lut"])
-def test_compact_regular_blocks_match_independent_dense_reference(orders, k, use_lut):
-    receiver_order, source_order = orders
-    deltas = np.array(
-        [
-            [0, 0, 0],
-            [0.3, -0.2, 0.4],
-            [0, 0, -0.3],
-            [1e-12, -2e-12, 0.3],
-        ]
+@pytest.mark.parametrize("scale", [1.0, 1e-6])
+def test_near_radial_bound_covers_opposite_cube_corners_without_far_extent(scale):
+    from pyceles.core.operators.mlfmm_partition import (
+        MLFMMBox,
+        MLFMMPartition,
     )
-    lut = RadialLUT(max(orders), k, 1.0, 1 / 4096) if use_lut else None
-    actual = _leaf_translation_blocks_from_pair_deltas(
-        lmax_out=receiver_order,
-        lmax_in=source_order,
-        k=k,
-        pair_deltas=deltas,
-        radial_lut=lut,
-        dtype=np.dtype(np.complex128),
+
+    # Two diagonally neighbouring cubes attain the full radius bound. A third,
+    # separated cube must not enlarge the leaf-near radial table to the domain.
+    coords = [(0, 0, 0), (1, 1, 1), (50, 0, 0)]
+    leaves = tuple(
+        MLFMMBox(
+            id=i,
+            level=8,
+            grid_index=coord,
+            center=2 * scale * np.asarray(coord),
+            half_size=scale,
+            particle_indices=np.array([i]),
+            max_radius=0.0,
+        )
+        for i, coord in enumerate(coords)
     )
-    expected = np.stack(
-        [
-            translation_block_rect(
-                receiver_order, source_order, k, delta, radial_lut=lut, family="interior"
-            )
-            for delta in deltas
-        ]
+    partition = MLFMMPartition(
+        root_center=np.full(3, 255 * scale),
+        root_half_size=256 * scale,
+        depth=8,
+        occupied_levels=((),) * 8 + (leaves,),
+        leaves=leaves,
+        leaf_near_pairs=((0, 0), (0, 1), (1, 1), (2, 2)),
+        leaf_far_pairs=(),
     )
-    assert_allclose(actual, expected, rtol=2e-13, atol=2e-14)
+    bound = leaf_near_distance_bound(partition)
+    opposite_corners = np.linalg.norm(np.full(3, 4 * scale))
+    assert_allclose(bound, opposite_corners, rtol=4 * np.finfo(float).eps, atol=0)
+    assert bound < np.linalg.norm(leaves[2].center - leaves[0].center)
+
+
+@pytest.mark.parametrize("compute_dtype", [np.complex64, np.complex128])
+def test_public_reception_prepares_radials_only_for_resolved_near_extent(
+    sampled_mlfmm_positions, monkeypatch, compute_dtype
+):
+    import pyceles.core.operators.mlfmm as mlfmm_module
+    import pyceles.core.operators.mlfmm_reception as reception_module
+    import pyceles.core.operators.prepare as prepare_module
+
+    positions = sampled_mlfmm_positions(3)
+    constructions = []
+
+    def record_radial_lut(*args, **kwargs):
+        table = RadialLUT(*args, **kwargs)
+        constructions.append(table)
+        return table
+
+    # Observe staging as well as retained tables: an eager full-domain LUT
+    # can otherwise be discarded before the prepared receiver is inspected.
+    for module in (mlfmm_module, reception_module, prepare_module):
+        monkeypatch.setattr(module, "RadialLUT", record_radial_lut)
+    receiver = prepare_module.prepare_mlfmm_reception(
+        lmax_in=1,
+        lmax_out=2,
+        k=1.33 + 0.08j,
+        positions=positions,
+        circumscribing_radii=np.full(len(positions), 0.04),
+        lut_dr=2 * np.pi / 8192,
+        compute_dtype=compute_dtype,
+        accum_dtype=np.complex128,
+        backend="numpy",
+        options=MLFMMOptions(
+            max_leaf_particles=2,
+            max_depth=3,
+            accuracy_level=3,
+            order_additive=4,
+        ),
+    )
+    assert isinstance(receiver, MLFMMRegularReception)
+    assert receiver.coupling.resolved_plan.selected_depth == 3
+    assert receiver.coupling.radial_lut.lmax == 1
+    assert receiver._near_lut.lmax == 2
+    bound = leaf_near_distance_bound(receiver.coupling.resolved_plan.partition)
+    assert bound < np.linalg.norm(np.ptp(positions, axis=0))
+    assert constructions
+    for table in constructions:
+        # RadialLUT retains at most two guard intervals beyond its requested
+        # range. Sampled MLFMM keeps double-precision radial preparation even
+        # when exact-near arithmetic uses complex64.
+        assert table.r_grid[-1] <= bound + 2 * table.dr
+        assert table.dtype == np.dtype(np.complex128)
 
 
 @pytest.fixture(scope="module")
 def reception_hierarchy(sampled_mlfmm_positions):
     @cache
-    def build(depth, k, dense=False, compute_dtype=np.complex128):
+    def build(depth, k, compute_dtype=np.complex128):
         positions = sampled_mlfmm_positions(depth)
         lut = RadialLUT(
             1, k, np.linalg.norm(np.ptp(positions, axis=0)), 2 * np.pi / 8192, dtype=compute_dtype
@@ -73,10 +130,8 @@ def reception_hierarchy(sampled_mlfmm_positions):
                 max_depth=depth,
                 accuracy_level=3,
                 order_additive=4,
-                interpolation_half_width=3,
             ),
-            build_leaf_maps=dense,
-            minimum_box_order=2,
+            minimum_grid_order=2,
             dtype=compute_dtype,
         )
         assert isinstance(coupling, MLFMMCouplingOperator)
@@ -85,9 +140,12 @@ def reception_hierarchy(sampled_mlfmm_positions):
             coupling.single_level if coupling.single_level is not None else coupling.multilevel
         )
         assert operators is not None
-        assert not operators.aggregation
         assert operators.leaf_groups
-        assert all((group.aggregation is not None) == dense for group in operators.leaf_groups)
+        assert operators.source_order == 1
+        assert all(
+            group.pair_deltas.shape == (*group.particle_indices.shape, 3)
+            for group in operators.leaf_groups
+        )
         particle_leaf = np.empty(len(positions), dtype=np.intp)
         for leaf in operators.partition.leaves:
             particle_leaf[leaf.particle_indices] = leaf.id
@@ -115,22 +173,50 @@ def reception_hierarchy(sampled_mlfmm_positions):
     return build
 
 
+@pytest.mark.gpu
+def test_reception_reuses_larger_radial_table_with_rectangular_kernel_stride(
+    reception_hierarchy, cupy_runtime
+):
+    cupy, _ = cupy_runtime
+    original, _, _ = reception_hierarchy(2, 1.33)
+    lut = RadialLUT(
+        3,
+        original.k,
+        leaf_near_distance_bound(original.resolved_plan.partition),
+        original.radial_lut.dr,
+    )
+    coupling = replace(original, radial_lut=lut)
+    receiver = CuPyMLFMMRegularReception(coupling, lmax_out=2, accum_dtype=np.complex128)
+    assert receiver._near_lut is lut
+    assert receiver._near_tables.re_radial.size == len(lut.r_grid) * 5
+    rng = np.random.default_rng(319)
+    values = rng.normal(size=(len(coupling.positions), 6)) + 1j * rng.normal(
+        size=(len(coupling.positions), 6)
+    )
+    targets = np.array([0, 8, 17, 0])
+    reference = MLFMMRegularReception(coupling, lmax_out=2, accum_dtype=np.complex128).apply(
+        values, targets
+    )
+    actual = asnumpy(receiver.apply(cupy.asarray(values), targets))
+    assert_allclose(actual, reference, rtol=1e-9, atol=2e-11)
+
+
 @pytest.mark.parametrize(
-    "depth,backend,leaf_mode,k",
+    "depth,backend,k",
     [
-        (2, "numpy", "on_the_fly", 1.33),
-        (3, "numpy", "on_the_fly", 1.33 + 0.08j),
-        (4, "numpy", "on_the_fly", 1.33),
-        pytest.param(2, "cupy", "on_the_fly", 1.33, marks=pytest.mark.gpu),
-        pytest.param(3, "cupy", "dense", 1.33, marks=pytest.mark.gpu),
-        pytest.param(3, "cupy", "on_the_fly", 1.33 + 0.08j, marks=pytest.mark.gpu),
-        pytest.param(4, "cupy", "on_the_fly", 1.33, marks=pytest.mark.gpu),
+        (2, "numpy", 1.33),
+        (3, "numpy", 1.33 + 0.08j),
+        (4, "numpy", 1.33),
+        pytest.param(2, "cupy", 1.33, marks=pytest.mark.gpu),
+        pytest.param(3, "cupy", 1.33, marks=pytest.mark.gpu),
+        pytest.param(3, "cupy", 1.33 + 0.08j, marks=pytest.mark.gpu),
+        pytest.param(4, "cupy", 1.33, marks=pytest.mark.gpu),
     ],
 )
 def test_higher_reception_matches_original_action_and_pairwise_far_shell(
-    reception_hierarchy, depth, backend, leaf_mode, k, request
+    reception_hierarchy, depth, backend, k, request
 ):
-    coupling, pairwise, far_targets = reception_hierarchy(depth, k, leaf_mode == "dense")
+    coupling, pairwise, far_targets = reception_hierarchy(depth, k)
     rng = np.random.default_rng(48)
     values = rng.normal(size=(len(coupling.positions), 6)) + 1j * rng.normal(
         size=(len(coupling.positions), 6)
@@ -144,9 +230,8 @@ def test_higher_reception_matches_original_action_and_pairwise_far_shell(
             lmax_out=2,
             accum_dtype=np.complex128,
             host_cache_policy=CuPyMLFMMHostCachePolicy(
-                leaf_apply_mode=leaf_mode,
                 host_cache_retention="none",
-                leaf_otf_chunk_leaves=2,
+                leaf_chunk_leaves=2,
             ),
         )
         values = cupy.asarray(values)
@@ -215,6 +300,9 @@ def test_single_precision_near_reception_matches_numpy_with_requested_accumulati
         values, targets
     )
     receiver = CuPyMLFMMRegularReception(coupling, lmax_out=2, accum_dtype=accum_dtype)
+    # GPU storage needs its own representable-radius guard; simply narrowing
+    # the shared complex128 LUT during upload can overflow its leading rows.
+    assert receiver._near_lut.dtype == np.dtype(np.complex64)
     actual = receiver.apply(cupy.asarray(values), targets)
     assert actual.dtype == np.dtype(accum_dtype)
     assert np.linalg.norm(asnumpy(actual) - reference) / np.linalg.norm(reference) < 2e-6

@@ -1,4 +1,4 @@
-"""Normalized angular recurrences used by rectangular and fused leaf kernels."""
+"""Normalized angular recurrences used by rectangular exact-near translation kernels."""
 
 from __future__ import annotations
 
@@ -15,23 +15,23 @@ from pyceles.core.spherical import legendre_normalized_trigon_scalar
 @pytest.mark.gpu
 @pytest.mark.parametrize("degree", [6, 25, 42, 78, 102])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_leaf_legendre_recurrence_on_device(
+def test_translation_legendre_recurrence_on_device(
     cupy_runtime: tuple[Any, Any], degree: int, dtype: Any
 ) -> None:
     cupy, _ = cupy_runtime
     real = "float" if dtype == np.float32 else "double"
     source = (
-        kernels._LEAF_LEGENDRE_COLUMN_SOURCE
+        kernels._TRANSLATION_LEGENDRE_COLUMN_SOURCE
         + f"""
     extern "C" __global__ void probe(const int degree, const {real} ct,
         const {real} st, const {real}* coefficients, {real}* values) {{
         const int m = blockIdx.x * blockDim.x + threadIdx.x;
-        if (m <= degree) leaf_legendre_column<{real}>(m, degree, ct, st, coefficients, values);
+        if (m <= degree) translation_legendre_column<{real}>(m, degree, ct, st, coefficients, values);
     }}
     """
     )
     kernel = cupy.RawKernel(source, "probe")
-    coefficients = cupy.asarray(kernels._leaf_legendre_coefficients(degree, dtype))
+    coefficients = cupy.asarray(kernels._translation_legendre_coefficients(degree, dtype))
     l, m = np.tril_indices(degree + 1)
     for cosine in [-1.0, -0.999, -0.95, -0.3, 0.0, 0.3, 0.95, 0.999, 1.0]:
         ct = dtype(cosine)

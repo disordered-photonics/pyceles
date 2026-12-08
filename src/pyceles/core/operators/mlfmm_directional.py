@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import math
-import operator
 from dataclasses import dataclass
 from functools import cache, cached_property
-from typing import cast
 
 import numpy as np
-import scipy.sparse
 
 from pyceles.core.indexing import n_scalar, scalar_index
-from pyceles.core.spherical import legendre_normalized_trigon, legendre_normalized_trigon_scalar
+from pyceles.core.spherical import legendre_normalized_trigon
+
+from .mlfmm_transfer import (
+    DirectionalTransfer,
+    build_directional_transfer,
+)
 
 Array = np.ndarray
 
@@ -24,7 +26,27 @@ Array = np.ndarray
 # c+ = H+*(a+b), c- = H-*(a-b); reception is its Hermitian adjoint.
 _SAMPLED_DIRECTIONAL_CHANNELS = 2
 _INV_SQRT_TWO = math.sqrt(0.5)
-_DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH = 4
+
+
+@dataclass(frozen=True)
+class DirectionalGridShape:
+    """Angular-grid dimensions without retaining its host sample arrays."""
+
+    order: int
+    n_alpha: int
+    n_beta: int
+
+    def __post_init__(self) -> None:
+        if self.n_alpha <= 0 or self.n_beta <= 0:
+            raise ValueError("Directional grid dimensions must be positive.")
+
+    @property
+    def n_directions(self) -> int:
+        return self.n_alpha * self.n_beta
+
+    @classmethod
+    def from_grid(cls, grid: MLFMMDirectionalGrid) -> DirectionalGridShape:
+        return cls(int(grid.order), int(grid.alpha.size), int(grid.beta.size))
 
 
 @dataclass(frozen=True)
@@ -86,21 +108,7 @@ class MLFMMDirectionalStructuredTransforms:
 
 
 MLFMMDirectionalTransformData = MLFMMDirectionalTransforms | MLFMMDirectionalStructuredTransforms
-"""Directional transform payload accepted by the MLFMM host hierarchy."""
-
-
-@dataclass(frozen=True)
-class MLFMMDirectionalInterpolation:
-    """Successive real angular maps between sampled directional grids."""
-
-    source_order: int
-    target_order: int
-    factors: tuple[scipy.sparse.csr_matrix, ...]
-
-    @property
-    def matrix(self) -> scipy.sparse.csr_matrix:
-        """Assemble the sparse product only for reference and diagnostics."""
-        return _interpolation_product(self.factors)
+"""Canonical dense or separable SVWF transform on a sampled angular grid."""
 
 
 def _cache_key_factor(value: float) -> int:
@@ -109,28 +117,6 @@ def _cache_key_factor(value: float) -> int:
 
 def _from_cache_key_factor(value: int) -> float:
     return float(value) / 1_000_000.0
-
-
-def _legendre2(n: int, x: float) -> Array:
-    """Return stable 4pi-normalized associated Legendre values for one degree.
-
-    The directional transform builder only needs the Legendre values after the
-    spherical-harmonic normalization is applied. Reusing the canonical
-    normalized CELES recurrence keeps the shallow/high-order path finite
-    without introducing a second angular-recurrence implementation here.
-    """
-
-    n_i = int(n)
-    if n_i < 0:
-        raise ValueError(f"n must be >= 0. Got {n}.")
-    x_f = float(np.clip(x, -1.0, 1.0))
-    st_f = math.sqrt(max(0.0, 1.0 - x_f * x_f))
-    plm = legendre_normalized_trigon_scalar(x_f, st_f, n_i)
-    phase = np.where(np.arange(n_i + 1, dtype=np.int32) & 1, -1.0, 1.0)
-    return np.asarray(
-        phase * plm[n_i, : n_i + 1] / math.sqrt(2.0 * np.pi),
-        dtype=np.float64,
-    )
 
 
 def _directional_legendre_beta_table(beta: Array, max_degree: int) -> Array:
@@ -474,6 +460,90 @@ def box_outgoing_to_directional_structured(
     return reflected[0], reflected[1]
 
 
+@cache
+def sampled_particle_basis(
+    particle_order: int, grid_order: int
+) -> tuple[MLFMMDirectionalGrid, Array]:
+    """Return shared canonical particle radiation patterns on an angular grid."""
+    if grid_order < particle_order:
+        raise ValueError("The angular grid must support the requested particle order.")
+    transforms = structured_directional_transforms(particle_order, grid_order=grid_order)
+    grid = transforms.grid
+    nscl = transforms.fth_beta.shape[1]
+    n_alpha, n_beta = grid.alpha.size, grid.beta.size
+    basis = np.empty((2, len(grid.directions), 2 * nscl), dtype=np.complex128)
+    samples = basis.reshape(2, n_alpha, n_beta, 2 * nscl)
+    phase = _phase_by_m(grid.alpha, transforms.m_of_scalar)[:, None, :]
+    hplus, hminus = _circular_beta_factors(transforms.fth_beta, transforms.fph_beta)
+    # Reflection changes only beta; apply it to the compact factors before
+    # filling the final radiation patterns. The two coefficient families emit
+    # the same c+ pattern and opposite c- patterns.
+    beta_permutation = grid.reflection_permutation.reshape(n_alpha, n_beta)[0]
+    np.multiply(phase, hplus[beta_permutation][None, :, :], out=samples[0, :, :, :nscl])
+    samples[0, :, :, nscl:] = samples[0, :, :, :nscl]
+    np.multiply(phase, hminus[beta_permutation][None, :, :], out=samples[1, :, :, :nscl])
+    np.negative(samples[1, :, :, :nscl], out=samples[1, :, :, nscl:])
+    basis.flags.writeable = False
+    return grid, basis
+
+
+_PARTICLE_DIRECTION_WORK_BYTES = 16 * 1024 * 1024
+
+
+def emit_particle_directions(
+    coefficients: Array, deltas: Array, basis: Array, directions: Array, *, k: complex
+) -> Array:
+    """Aggregate particle radiation patterns about a common leaf centre.
+
+    Displacements are leaf centre minus particle position. The final axis of
+    ``coefficients`` indexes independent right-hand sides. Phase staging is
+    tiled, so a large leaf does not require a particle-by-direction cache.
+    """
+    states = np.asarray(coefficients, dtype=np.complex128)
+    offsets = np.asarray(deltas, dtype=np.float64)
+    directions = np.asarray(directions, dtype=np.float64)
+    basis = np.asarray(basis, dtype=np.complex128)
+    ndir, nrhs = directions.shape[0], states.shape[-1]
+    result = np.zeros((2, ndir, nrhs), dtype=np.complex128)
+    chunk = max(1, _PARTICLE_DIRECTION_WORK_BYTES // max(1, 16 * ndir * (1 + 2 * nrhs)))
+    for start in range(0, len(states), chunk):
+        stop = min(start + chunk, len(states))
+        phase = np.exp(1j * k * (offsets[start:stop] @ directions.T))
+        patterns = np.einsum("cdm,pmr->pcdr", basis, states[start:stop], optimize=True)
+        result += np.einsum("pd,pcdr->cdr", phase, patterns)
+    return result
+
+
+def receive_particle_directions(
+    incoming: Array, deltas: Array, rows: Array, basis: Array, directions: Array, *, k: complex
+) -> Array:
+    """Apply the emission adjoint; use conjugated k for physical reception.
+
+    Each query row owns its result, including repeated incoming leaf rows.
+    Phase and gathered-channel temporaries are bounded independently of the
+    total number of queried particles.
+    """
+    values = np.asarray(incoming, dtype=np.complex128)
+    offsets = np.asarray(deltas, dtype=np.float64)
+    rows = np.asarray(rows, dtype=np.int64)
+    directions = np.asarray(directions, dtype=np.float64)
+    basis = np.asarray(basis, dtype=np.complex128)
+    ndir, nrhs = directions.shape[0], values.shape[-1]
+    result = np.empty((len(rows), basis.shape[-1], nrhs), dtype=np.complex128)
+    chunk = max(1, _PARTICLE_DIRECTION_WORK_BYTES // max(1, 16 * ndir * (1 + 2 * nrhs)))
+    for start in range(0, len(rows), chunk):
+        stop = min(start + chunk, len(rows))
+        phase = np.exp(-1j * np.conj(k) * (offsets[start:stop] @ directions.T))
+        weighted = values[rows[start:stop]]
+        weighted *= phase[:, None, :, None]
+        # E.H z = conjugate(E.T conjugate(z)). Conjugate only this owned
+        # query tile, instead of copying the shared radiation basis per leaf.
+        np.conjugate(weighted, out=weighted)
+        np.einsum("cdm,qcdr->qmr", basis, weighted, out=result[start:stop], optimize=True)
+        np.conjugate(result[start:stop], out=result[start:stop])
+    return result
+
+
 def box_outgoing_to_directional(
     transforms: MLFMMDirectionalTransformData,
     box_state: Array,
@@ -583,275 +653,58 @@ def directional_to_box_regular_adjoint(
     return box_outgoing_to_directional(transforms, coeffs)
 
 
-def _build_directional_interpolation_factors(
-    *,
-    source_alpha: Array,
-    source_beta: Array,
-    target_alpha: Array,
-    target_beta: Array,
-    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
-) -> tuple[scipy.sparse.csr_matrix, ...]:
-    """Build separable theta and phi interpolation maps."""
-
-    alpha_src = np.asarray(source_alpha, dtype=float).reshape(-1)
-    beta_src = np.asarray(source_beta, dtype=float).reshape(-1)
-    alpha_dst = np.asarray(target_alpha, dtype=float).reshape(-1)
-    beta_dst = np.asarray(target_beta, dtype=float).reshape(-1)
-    n_alpha_src = int(alpha_src.size)
-    n_beta_src = int(beta_src.size)
-    n_alpha_dst = int(alpha_dst.size)
-    n_beta_dst = int(beta_dst.size)
-    source_size = n_alpha_src * n_beta_src
-    target_size = n_alpha_dst * n_beta_dst
-
-    p = operator.index(stencil_half_width)
-    if p < 1:
-        raise ValueError("stencil_half_width must be positive.")
-
-    if (
-        n_alpha_src == n_alpha_dst
-        and n_beta_src == n_beta_dst
-        and np.array_equal(alpha_src, alpha_dst)
-        and np.array_equal(beta_src, beta_dst)
-    ):
-        rows = np.arange(target_size, dtype=np.int64)
-        return (
-            scipy.sparse.csr_matrix(
-                (np.ones((target_size,), dtype=np.float64), (rows, rows)),
-                shape=(target_size, source_size),
-            ),
-        )
-
-    if p > n_beta_src or 2 * p > n_alpha_src:
-        raise ValueError(
-            "stencil_half_width must fit the source angular grid "
-            f"(got {p}, n_beta={n_beta_src}, n_alpha={n_alpha_src})."
-        )
-    half_turn = n_alpha_src // 2
-    if 2 * half_turn != n_alpha_src:
-        raise ValueError("Directional alpha grid size must be even for half-turn index shifts.")
-
-    theta_ext = np.concatenate((beta_src + np.pi, beta_src, beta_src - np.pi), dtype=float)
-    phi_ext = np.concatenate(
-        (alpha_src - 2.0 * np.pi, alpha_src, alpha_src + 2.0 * np.pi), dtype=float
-    )
-
-    theta_rows: list[int] = []
-    theta_cols: list[int] = []
-    theta_data: list[float] = []
-    for ia_src in range(n_alpha_src):
-        phi_1b = ia_src + 1
-        for ib_tgt in range(n_beta_dst):
-            theta_target = float(beta_dst[ib_tgt])
-            tt = n_beta_src + 1
-            for t in range(1, n_beta_src + 1):
-                if theta_target > float(beta_src[t - 1]):
-                    tt = t
-                    break
-            t = tt - 1
-            row = ia_src * n_beta_dst + ib_tgt
-            i_min = t - p + 1
-            i_max = t + p
-            for i1 in range(i_min, i_max + 1):
-                weight = 1.0
-                x_i1 = float(theta_ext[(i1 + n_beta_src) - 1])
-                for i2 in range(i_min, i_max + 1):
-                    if i2 == i1:
-                        continue
-                    x_i2 = float(theta_ext[(i2 + n_beta_src) - 1])
-                    weight *= (theta_target - x_i2) / (x_i1 - x_i2)
-                theta_index = i1
-                phi_index = phi_1b
-                sign = 1.0
-                if theta_index > n_beta_src:
-                    theta_index = 2 * n_beta_src - theta_index + 1
-                    phi_index += half_turn
-                    if phi_index > n_alpha_src:
-                        phi_index -= n_alpha_src
-                    sign = -1.0
-                if theta_index < 1:
-                    theta_index = 1 - theta_index
-                    phi_index += half_turn
-                    if phi_index > n_alpha_src:
-                        phi_index -= n_alpha_src
-                    sign = -1.0
-                col = (phi_index - 1) * n_beta_src + (theta_index - 1)
-                theta_rows.append(int(row))
-                theta_cols.append(int(col))
-                theta_data.append(float(sign * weight))
-
-    theta_matrix = scipy.sparse.coo_matrix(
-        (
-            np.asarray(theta_data, dtype=np.float64),
-            (np.asarray(theta_rows, dtype=np.int64), np.asarray(theta_cols, dtype=np.int64)),
-        ),
-        shape=(n_alpha_src * n_beta_dst, n_alpha_src * n_beta_src),
-    ).tocsr()
-    theta_matrix.sum_duplicates()
-    theta_matrix.eliminate_zeros()
-
-    phi_rows: list[int] = []
-    phi_cols: list[int] = []
-    phi_data: list[float] = []
-    for ia_tgt in range(n_alpha_dst):
-        phi_target = float(alpha_dst[ia_tgt])
-        ss = n_alpha_src + 1
-        for s in range(1, n_alpha_src + 1):
-            if phi_target < float(alpha_src[s - 1]):
-                ss = s
-                break
-        s = ss - 1
-        i_min = s - p + 1
-        i_max = s + p
-        weights: list[tuple[int, float]] = []
-        for i1 in range(i_min, i_max + 1):
-            weight = 1.0
-            x_i1 = float(phi_ext[(i1 + n_alpha_src) - 1])
-            for i2 in range(i_min, i_max + 1):
-                if i2 == i1:
-                    continue
-                x_i2 = float(phi_ext[(i2 + n_alpha_src) - 1])
-                weight *= (phi_target - x_i2) / (x_i1 - x_i2)
-            phi_index = i1
-            if phi_index > n_alpha_src:
-                phi_index -= n_alpha_src
-            if phi_index < 1:
-                phi_index += n_alpha_src
-            weights.append((int(phi_index - 1), float(weight)))
-        for ib_tgt in range(n_beta_dst):
-            row = ia_tgt * n_beta_dst + ib_tgt
-            for ia_src, weight in weights:
-                col = ia_src * n_beta_dst + ib_tgt
-                phi_rows.append(int(row))
-                phi_cols.append(int(col))
-                phi_data.append(float(weight))
-
-    phi_matrix = scipy.sparse.coo_matrix(
-        (
-            np.asarray(phi_data, dtype=np.float64),
-            (np.asarray(phi_rows, dtype=np.int64), np.asarray(phi_cols, dtype=np.int64)),
-        ),
-        shape=(n_alpha_dst * n_beta_dst, n_alpha_src * n_beta_dst),
-    ).tocsr()
-    phi_matrix.sum_duplicates()
-    phi_matrix.eliminate_zeros()
-
-    return theta_matrix, phi_matrix
-
-
-def _interpolation_product(
-    factors: tuple[scipy.sparse.csr_matrix, ...],
-) -> scipy.sparse.csr_matrix:
-    if len(factors) == 1:
-        return factors[0]
-    matrix = (factors[1] @ factors[0]).tocsr()
-    matrix.sum_duplicates()
-    return cast(scipy.sparse.csr_matrix, matrix)
-
-
-def _build_sparse_directional_interpolation(
-    *,
-    source_alpha: Array,
-    source_beta: Array,
-    target_alpha: Array,
-    target_beta: Array,
-    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
-) -> scipy.sparse.csr_matrix:
-    """Assemble the full sparse map for reference comparisons."""
-    return _interpolation_product(
-        _build_directional_interpolation_factors(
-            source_alpha=source_alpha,
-            source_beta=source_beta,
-            target_alpha=target_alpha,
-            target_beta=target_beta,
-            stencil_half_width=stencil_half_width,
-        )
-    )
-
-
 @cache
-def _cached_directional_interpolation(
+def _cached_directional_transfer(
     source_order: int,
     target_order: int,
     alpha_factor_key: int,
     beta_factor_key: int,
-    stencil_half_width: int,
-) -> MLFMMDirectionalInterpolation:
-    source_grid = directional_grid(
-        int(source_order),
+) -> DirectionalTransfer:
+    source = directional_grid(
+        source_order,
         alpha_factor=_from_cache_key_factor(alpha_factor_key),
         beta_factor=_from_cache_key_factor(beta_factor_key),
     )
-    target_grid = directional_grid(
-        int(target_order),
+    target = directional_grid(
+        target_order,
         alpha_factor=_from_cache_key_factor(alpha_factor_key),
         beta_factor=_from_cache_key_factor(beta_factor_key),
     )
-    factors = _build_directional_interpolation_factors(
-        source_alpha=source_grid.alpha,
-        source_beta=source_grid.beta,
-        target_alpha=target_grid.alpha,
-        target_beta=target_grid.beta,
-        stencil_half_width=stencil_half_width,
-    )
-    return MLFMMDirectionalInterpolation(
-        source_order=int(source_order),
-        target_order=int(target_order),
-        factors=factors,
-    )
+    return build_directional_transfer(source, target)
 
 
-def directional_interpolation(
+def directional_transfer(
     source_order: int,
     target_order: int,
     *,
     alpha_factor: float = 1.0,
     beta_factor: float = 1.0,
-    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
-) -> MLFMMDirectionalInterpolation:
-    """Return a cached interpolation operator between two directional grids.
+) -> DirectionalTransfer:
+    """Resample physical directional channels with Fourier/polar parity maps.
 
-    Each angular coordinate uses ``2 * stencil_half_width`` local nodes.
-    This controls resampling independently of the expansion/translator order.
-    The default uses eight nodes per angular coordinate.
+    Angular-grid refinement controls the resolved spectrum. Physical beta
+    reflections are absorbed into the polar factors.
     """
-
-    return _cached_directional_interpolation(
+    return _cached_directional_transfer(
         int(source_order),
         int(target_order),
         _cache_key_factor(alpha_factor),
         _cache_key_factor(beta_factor),
-        operator.index(stencil_half_width),
     )
 
 
-def directional_anterpolation(
-    source_order: int,
-    target_order: int,
-    *,
-    alpha_factor: float = 1.0,
-    beta_factor: float = 1.0,
-    stencil_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
-) -> MLFMMDirectionalInterpolation:
-    """Return the transpose back-projection paired with `directional_interpolation`."""
-
-    interpolation = directional_interpolation(
-        source_order,
-        target_order,
-        alpha_factor=alpha_factor,
-        beta_factor=beta_factor,
-        stencil_half_width=stencil_half_width,
-    )
-    return MLFMMDirectionalInterpolation(
-        source_order=int(target_order),
-        target_order=int(source_order),
-        factors=tuple(factor.T.tocsr() for factor in reversed(interpolation.factors)),
-    )
+def clear_caches() -> None:
+    """Release cached canonical grids, spectral factors and particle bases."""
+    sampled_particle_basis.cache_clear()
+    _cached_directional_transfer.cache_clear()
+    _cached_directional_transforms.cache_clear()
+    _cached_structured_directional_transforms.cache_clear()
+    _cached_directional_grid.cache_clear()
 
 
 __all__ = [
+    "DirectionalGridShape",
     "MLFMMDirectionalGrid",
-    "MLFMMDirectionalInterpolation",
     "MLFMMDirectionalStructuredTransforms",
     "MLFMMDirectionalTransformData",
     "MLFMMDirectionalTransforms",
@@ -859,12 +712,15 @@ __all__ = [
     "box_outgoing_to_directional",
     "box_outgoing_to_directional_adjoint",
     "box_outgoing_to_directional_structured",
-    "directional_anterpolation",
+    "clear_caches",
     "directional_grid",
-    "directional_interpolation",
     "directional_to_box_regular",
     "directional_to_box_regular_adjoint",
     "directional_to_box_regular_structured",
+    "directional_transfer",
     "directional_transforms",
+    "emit_particle_directions",
+    "receive_particle_directions",
+    "sampled_particle_basis",
     "structured_directional_transforms",
 ]

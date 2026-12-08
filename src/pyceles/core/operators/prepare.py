@@ -95,9 +95,9 @@ def prepare_mlfmm_reception(
     """Prepare receiving maps over a source-order hierarchy, without particle T.
 
     Observables need no surviving Simulation cache. Reconstruct the
-    same geometry/numerical plan with compact source maps, then retain it for
-    repeated channels. Source aggregation and sampled propagation stay at the
-    solved order; only local receiving and exact-near maps change order.
+    geometry and angular plan with shared particle patterns, then retain it for
+    repeated channels. A higher requested receiving order can also raise the
+    hierarchy orders needed to represent the received field.
     """
     from .mlfmm_reception import MLFMMRegularReception
     from .reception import PairwiseRegularReception
@@ -113,24 +113,15 @@ def prepare_mlfmm_reception(
     resolved = (
         _CUPY_MLFMM_DEFAULT_OPTIONS if original_backend == "cupy" and options is None else options
     )
-    lut = RadialLUT(
-        max(lmax_in, lmax_out),
-        k,
-        conservative_set_diameter(positions),
-        1e-2 / abs(k) if lut_dr == 0 else lut_dr,
-        dtype=compute,
-    )
     coupling = prepare_mlfmm_coupling(
         lmax=lmax_in,
         k=k,
         positions=positions,
         particle_circumscribing_radii=circumscribing_radii,
-        radial_lut=lut,
+        radial_lut_dr=lut_dr,
         options=resolved,
         dtype=compute,
-        build_leaf_maps=False,
-        leaf_map_backend="cupy" if backend == "cupy" else "numpy",
-        minimum_box_order=lmax_out,
+        minimum_grid_order=lmax_out,
     )
     if isinstance(coupling, PairwiseCouplingOperator):
         # The geometry itself resolved to direct work, exactly as in the solve.
@@ -263,11 +254,6 @@ def _prepare_particle_t_operator(
     )
 
 
-def _infer_rmax(positions: Array) -> float:
-    """Conservative upper bound on center-to-center separation for LUT sizing."""
-    return conservative_set_diameter(np.asarray(positions, dtype=float))
-
-
 def prepare_matvec(
     *,
     lmax: int,
@@ -334,15 +320,15 @@ def prepare_matvec(
     if not np.isfinite(dr_user) or dr_user < 0.0:
         raise ValueError(f"radial_lut_dr must be >= 0, got {dr_user}.")
 
-    def make_radial_lut(lut_dtype: np.dtype | None = None) -> RadialLUT:
+    def make_radial_lut() -> RadialLUT:
         dr = (1.0e-2 / k_abs) if dr_user == 0.0 else dr_user
-        r_max = _infer_rmax(positions)
+        r_max = conservative_set_diameter(positions)
         lut = RadialLUT(
             lmax=int(lmax),
             k=k_value,
             r_max=r_max,
             dr=dr,
-            dtype=op_dtype if lut_dtype is None else np.dtype(lut_dtype),
+            dtype=op_dtype,
         )
         if coupling_name == "pairwise" and periodic_spec is None and len(positions) > 1:
             # Resolve the closest physical query at setup without an N-by-N
@@ -394,19 +380,16 @@ def prepare_matvec(
                 cache_translation_blocks=bool(cache_translation_blocks),
             )
         elif coupling_name == "mlfmm":
-            lut = make_radial_lut()
             coupling = prepare_mlfmm_coupling(
                 lmax=int(lmax),
                 k=k_value,
                 positions=positions,
                 particle_circumscribing_radii=circumscribing_radii,
-                radial_lut=lut,
-                ab5=None,
+                radial_lut_dr=dr_user,
                 options=mlfmm_options,
                 dtype=op_dtype,
                 cache_translation_blocks=bool(cache_translation_blocks),
                 show_progress=bool(show_progress),
-                leaf_map_backend="numpy",
             )
     elif backend_name == "cupy":
         cupy, _ = import_cupy()
@@ -476,34 +459,26 @@ def prepare_matvec(
             resolved_mlfmm_options = (
                 _CUPY_MLFMM_DEFAULT_OPTIONS if mlfmm_options is None else mlfmm_options
             )
-            lut = make_radial_lut()
             cpu_mlfmm = prepare_mlfmm_coupling(
                 lmax=int(lmax),
                 k=k_value,
                 positions=positions,
                 particle_circumscribing_radii=circumscribing_radii,
-                radial_lut=lut,
-                ab5=None,
+                radial_lut_dr=dr_user,
                 options=resolved_mlfmm_options,
                 dtype=op_dtype,
                 cache_translation_blocks=False,
                 show_progress=bool(show_progress),
-                leaf_map_backend="cupy",
-                # CuPy repeated-apply defaults to on-the-fly leaf translation blocks.
-                # Skip dense CPU leaf-map materialization during the staging build to
-                # avoid pathological host-RAM blow-ups at shallow/high-order trees.
-                build_leaf_maps=False,
             )
             if isinstance(cpu_mlfmm, PairwiseCouplingOperator):
-                ab5 = translation_ab5_table(int(lmax), dtype=op_dtype)
                 coupling = cast(
                     CouplingOperator,
                     CuPyPairwiseCouplingOperator(
                         lmax=int(lmax),
                         k=k_value,
                         positions=positions,
-                        ab5=ab5,
-                        radial_lut=lut,
+                        ab5=cpu_mlfmm.ab5,
+                        radial_lut=cpu_mlfmm.radial_lut,
                         dtype=op_dtype,
                     ),
                 )

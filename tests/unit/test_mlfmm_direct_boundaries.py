@@ -1,0 +1,436 @@
+"""Native direct angular boundaries, independent physical oracles and layouts."""
+
+from dataclasses import replace
+from typing import Any
+
+import numpy as np
+import pytest
+
+from pyceles.core.indexing import iter_modes, n_modes
+from pyceles.core.operators.mlfmm_directional import (
+    box_outgoing_to_directional,
+    emit_particle_directions,
+    receive_particle_directions,
+    sampled_particle_basis,
+    structured_directional_transforms,
+)
+from pyceles.core.translation import translate_coefficients
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("k", [1.3, 1.3 + 0.08j])
+def test_direct_emission_matches_independent_regular_recenter(k):
+    degree, reference_degree, grid_order = 3, 18, 24
+    grid, basis = sampled_particle_basis(degree, grid_order)
+    reference_basis = structured_directional_transforms(reference_degree, grid_order=grid_order)
+    rng = np.random.default_rng(614)
+    coeffs = rng.normal(size=(3, n_modes(degree), 2)) + 1j * rng.normal(
+        size=(3, n_modes(degree), 2)
+    )
+    deltas = np.array([[0, 0, 0], [0.2, -0.3, 0.1], [-0.3, 0.3, -0.3]])
+    translated = np.zeros((n_modes(reference_degree), 2), np.complex128)
+    for particle in range(len(deltas)):
+        for rhs in range(2):
+            translated[:, rhs] += translate_coefficients(
+                coeffs[particle, :, rhs],
+                lmax_in=degree,
+                lmax_out=reference_degree,
+                k=k,
+                displacement=deltas[particle],
+                family="interior",
+            )
+    expected = np.stack(
+        [
+            np.stack(box_outgoing_to_directional(reference_basis, translated[:, rhs]))
+            for rhs in range(2)
+        ],
+        axis=-1,
+    )
+    actual = emit_particle_directions(coeffs, deltas, basis, grid.directions, k=k)
+    # At |k delta| < 0.7, reference degree 18 leaves a negligible Bessel tail.
+    # This tolerance covers double-precision angular/translation contractions.
+    assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 4096 * np.finfo(float).eps
+
+
+@pytest.mark.parametrize("orders", [(1, 3), (3, 1), (3, 3), (9, 9)])
+@pytest.mark.parametrize("k", [1.3, 1.3 + 0.08j])
+def test_physical_direct_reception_matches_rectangular_regular_translation(orders, k):
+    source_degree, target_degree = orders
+    grid, source_basis = sampled_particle_basis(source_degree, 20)
+    _, target_basis = sampled_particle_basis(target_degree, 20)
+    rng = np.random.default_rng(315)
+    coeffs = rng.normal(size=(n_modes(source_degree), 2)) + 1j * rng.normal(
+        size=(n_modes(source_degree), 2)
+    )
+    # The incoming representation of a regular field contains quadrature
+    # weights; the receiver itself must not insert them for a second time.
+    incoming = (np.einsum("cdm,mr->cdr", source_basis, coeffs) * grid.weights[None, :, None])[None]
+    deltas = np.array([[0, 0, 0], [0.3, -0.2, 0.4], [0.3, -0.2, 0.4]])
+    actual = receive_particle_directions(
+        incoming,
+        deltas,
+        np.zeros(3, dtype=int),
+        target_basis,
+        grid.directions,
+        k=np.conj(k),
+    )
+    expected = np.empty_like(actual)
+    for query, delta in enumerate(deltas):
+        for rhs in range(2):
+            expected[query, :, rhs] = translate_coefficients(
+                coeffs[:, rhs],
+                lmax_in=source_degree,
+                lmax_out=target_degree,
+                k=k,
+                displacement=-delta,
+                family="interior",
+            )
+    np.testing.assert_allclose(
+        actual, expected, rtol=4096 * np.finfo(float).eps, atol=4096 * np.finfo(float).eps
+    )
+
+
+def test_boundary_algebraic_adjoint_is_distinct_from_physical_reception():
+    grid, basis = sampled_particle_basis(2, 9)
+    rng = np.random.default_rng(823)
+    deltas = np.array([[0.3, -0.2, 0.1], [-0.1, 0.4, -0.2]])
+    source = rng.normal(size=(2, n_modes(2), 3)) + 1j * rng.normal(size=(2, n_modes(2), 3))
+    incoming = rng.normal(size=(1, 2, len(grid.directions), 3)) + 1j * rng.normal(
+        size=(1, 2, len(grid.directions), 3)
+    )
+    k = 1.3 + 0.08j
+    emitted = emit_particle_directions(source, deltas, basis, grid.directions, k=k)
+    adjoint = receive_particle_directions(
+        incoming, deltas, np.zeros(2, int), basis, grid.directions, k=k
+    )
+    physical = receive_particle_directions(
+        incoming, deltas, np.zeros(2, int), basis, grid.directions, k=k.conjugate()
+    )
+    np.testing.assert_allclose(
+        np.vdot(emitted, incoming[0]), np.vdot(source, adjoint), rtol=2e-13, atol=2e-13
+    )
+    assert np.linalg.norm(adjoint - physical) > 1e-4 * np.linalg.norm(adjoint)
+
+
+@pytest.fixture
+def direct_hierarchy(sampled_mlfmm_positions):
+    from pyceles.core.operators.mlfmm import (
+        MLFMMCouplingOperator,
+        MLFMMOptions,
+        prepare_mlfmm_coupling,
+    )
+    from pyceles.core.translation import RadialLUT
+
+    def build(depth, k, *, source_degree=1, target_degree=2):
+        positions = sampled_mlfmm_positions(depth)
+        lut = RadialLUT(
+            source_degree, k, np.linalg.norm(np.ptp(positions, axis=0)), 2 * np.pi / 8192
+        )
+        host = prepare_mlfmm_coupling(
+            lmax=source_degree,
+            k=k,
+            positions=positions,
+            particle_circumscribing_radii=np.full(len(positions), 0.04),
+            radial_lut=lut,
+            options=MLFMMOptions(
+                max_leaf_particles=2, max_depth=depth, accuracy_level=3, order_additive=4
+            ),
+            minimum_grid_order=target_degree,
+            dtype=np.complex128,
+        )
+        assert isinstance(host, MLFMMCouplingOperator)
+        assert host.resolved_plan.selected_depth == depth
+        return host
+
+    return build
+
+
+@pytest.mark.parametrize("depth", [2, 3])
+def test_native_preparation_builds_only_particle_degree_patterns(
+    direct_hierarchy, monkeypatch, depth
+):
+    from pyceles.core.operators import mlfmm_directional
+
+    source_degree = 3
+    # Guard the canonical constructors beneath any imported front-end alias.
+    # Both dense and structured box-modal preparation must remain absent.
+    for name in ("_cached_structured_directional_transforms", "_cached_directional_transforms"):
+        original = getattr(mlfmm_directional, name)
+
+        def particle_patterns(order, *args, _original=original, **kwargs):
+            assert order == source_degree, "A direct hierarchy must not build box-modal transforms"
+            return _original(order, *args, **kwargs)
+
+        monkeypatch.setattr(mlfmm_directional, name, particle_patterns)
+    host = direct_hierarchy(depth, 1.3, source_degree=source_degree, target_degree=4)
+    stage = host.single_level if host.single_level is not None else host.multilevel
+    assert stage is not None
+    grid = stage.grid if host.single_level is not None else stage.levels[stage.leaf_level].grid
+    assert stage.particle_basis.shape == (2, len(grid.directions), n_modes(source_degree))
+    # Raising receiving support affects the grid, not the physical source basis.
+    assert stage.source_order == source_degree
+    assert grid.order >= 4
+
+
+@pytest.mark.parametrize("depth", [2, 3])
+def test_native_leaf_boundaries_fill_every_row_from_particle_patterns(
+    direct_hierarchy, monkeypatch, depth
+):
+    from pyceles.core.operators import mlfmm
+
+    k = 1.3 + 0.08j
+    host = direct_hierarchy(depth, k)
+    stage = host.single_level if host.single_level is not None else host.multilevel
+    assert stage is not None
+    grid = stage.grid if host.single_level is not None else stage.levels[stage.leaf_level].grid
+    rng = np.random.default_rng(763)
+    storage = rng.normal(size=(len(host.positions), n_modes(host.lmax), 6)) + 1j * rng.normal(
+        size=(len(host.positions), n_modes(host.lmax), 6)
+    )
+    before = storage.copy()
+    storage.setflags(write=False)
+    values = storage[..., ::2]
+    shape = (len(stage.partition.leaves), 2, len(grid.directions), values.shape[-1])
+    incoming = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    incoming_before = incoming.copy()
+    incoming.setflags(write=False)
+    expected_emission = np.zeros(shape, dtype=np.complex128)
+    expected_reception = np.empty(values.shape, dtype=np.complex128)
+    for leaf in stage.partition.leaves:
+        for particle in leaf.particle_indices:
+            delta = leaf.center - host.positions[particle]
+            phase = np.exp(1j * k * (grid.directions @ delta))
+            radiation = (stage.particle_basis * phase[None, :, None]).reshape(
+                -1, n_modes(host.lmax)
+            )
+            expected_emission[leaf.id] += (radiation @ values[particle]).reshape(shape[1:])
+            expected_reception[particle] = radiation.conj().T @ incoming[leaf.id].reshape(
+                -1, values.shape[-1]
+            )
+
+    allocate = np.empty
+
+    def poisoned_empty(*args, **kwargs):
+        result = allocate(*args, **kwargs)
+        if np.issubdtype(result.dtype, np.complexfloating):
+            result.fill(np.nan)
+        return result
+
+    # Missing a row must remain visible when native boundaries skip zero fills.
+    monkeypatch.setattr(mlfmm.np, "empty", poisoned_empty)
+    emitted = mlfmm._aggregate_leaf_directions(k=k, x=values, operators=stage)
+    received = mlfmm._receive_leaf_directions(k=k, incoming=incoming, operators=stage)
+    np.testing.assert_allclose(emitted, expected_emission, rtol=2e-12, atol=2e-12)
+    np.testing.assert_allclose(received, expected_reception, rtol=2e-12, atol=2e-12)
+    np.testing.assert_array_equal(storage, before)
+    np.testing.assert_array_equal(incoming, incoming_before)
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("depth", [2, 3])
+@pytest.mark.parametrize("k", [1.3, 1.3 + 0.08j])
+def test_native_direct_operator_has_its_exact_adjoint(direct_hierarchy, request, backend, depth, k):
+    from pyceles._optional import asnumpy
+    from pyceles.core.operators.mlfmm_cupy import (
+        CuPyMLFMMHostCachePolicy,
+        prepare_mlfmm_cupy_coupling,
+    )
+
+    host = direct_hierarchy(depth, k)
+    if backend == "cupy":
+        xp, _ = request.getfixturevalue("cupy_runtime")
+        operator = prepare_mlfmm_cupy_coupling(
+            host,
+            host_cache_policy=CuPyMLFMMHostCachePolicy(
+                host_cache_retention="none", leaf_chunk_leaves=2
+            ),
+        )
+    else:
+        xp, operator = np, host
+    rng = np.random.default_rng(941)
+    shape = (len(host.positions) * n_modes(1), 6)
+    source_storage = xp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    probe_storage = xp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    source, probe = source_storage[:, ::2], probe_storage[:, ::2]
+    before_source, before_probe = source_storage.copy(), probe_storage.copy()
+    forward = operator.apply(source)
+    reverse = operator.apply_adjoint(probe)
+    scale = xp.linalg.norm(forward) * xp.linalg.norm(probe)
+    defect = xp.abs(xp.vdot(forward, probe) - xp.vdot(source, reverse)) / scale
+    assert float(defect) < 2e-11
+    xp.testing.assert_array_equal(source_storage, before_source)
+    xp.testing.assert_array_equal(probe_storage, before_probe)
+    if backend == "cupy":
+        # A self-consistent GPU adjoint can share a wrong forward convention.
+        # Compare both complete actions to the canonical native NumPy path.
+        for actual, expected in (
+            (asnumpy(forward), host.apply(asnumpy(source))),
+            (asnumpy(reverse), host.apply_adjoint(asnumpy(probe))),
+        ):
+            assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 2e-11
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("depth", [2, 3])
+def test_native_receiver_rejects_unsupported_output_before_traversal(
+    direct_hierarchy, backend, depth
+):
+    from pyceles.core.operators.mlfmm_reception import MLFMMRegularReception
+    from pyceles.core.operators.mlfmm_reception_cupy import CuPyMLFMMRegularReception
+
+    host = direct_hierarchy(depth, 1.3)
+    stage = host.single_level if host.single_level is not None else host.multilevel
+    assert stage is not None
+    grid = stage.grid if host.single_level is not None else stage.levels[stage.leaf_level].grid
+    receiver_type: Any = CuPyMLFMMRegularReception if backend == "cupy" else MLFMMRegularReception
+    with pytest.raises(ValueError, match="angular grid"):
+        receiver_type(host, lmax_out=grid.order + 1, accum_dtype=np.complex128)
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_native_added_degree_far_shell_preserves_qualified_direct_accuracy(
+    direct_hierarchy, request, backend
+):
+    from pyceles._optional import asnumpy
+    from pyceles.core.operators.mlfmm_reception import MLFMMRegularReception
+    from pyceles.core.operators.mlfmm_reception_cupy import CuPyMLFMMRegularReception
+    from pyceles.core.operators.reception import PairwiseRegularReception
+
+    k = 1.3 + 0.08j
+    host = direct_hierarchy(3, k)
+    assert host.multilevel is not None
+    partition = host.multilevel.partition
+    owners = np.empty(len(host.positions), dtype=np.intp)
+    for leaf in partition.leaves:
+        owners[leaf.particle_indices] = leaf.id
+    source_leaf = owners[0]
+    near = {source_leaf}
+    for first, second in partition.leaf_near_pairs:
+        if first == source_leaf:
+            near.add(second)
+        if second == source_leaf:
+            near.add(first)
+    far = np.flatnonzero(~np.isin(owners, tuple(near)))
+    assert len(far) >= 3
+    targets = far[[0, len(far) // 2, -1, 0]]
+    # Keep the qualified research vector and the stronger added-shell bound.
+    rng = np.random.default_rng(581)
+    values = rng.normal(size=(len(host.positions), 6)) + 1j * rng.normal(
+        size=(len(host.positions), 6)
+    )
+    values[1:] = 0
+    reference = PairwiseRegularReception(
+        host.positions,
+        lmax_in=1,
+        lmax_out=2,
+        k=k,
+        lut_dr=host.radial_lut.dr,
+        compute_dtype=np.complex128,
+        accum_dtype=np.complex128,
+    ).apply(values, targets)
+    receiver: Any
+    if backend == "cupy":
+        cp, _ = request.getfixturevalue("cupy_runtime")
+        receiver = CuPyMLFMMRegularReception(host, lmax_out=2, accum_dtype=np.complex128)
+        values = cp.asarray(values)
+    else:
+        receiver = MLFMMRegularReception(host, lmax_out=2, accum_dtype=np.complex128)
+    actual = asnumpy(receiver.apply(values, targets))
+    added = [index for _, degree, _, index in iter_modes(2) if degree == 2]
+    error = np.linalg.norm(actual[:, added] - reference[:, added]) / np.linalg.norm(
+        reference[:, added]
+    )
+    assert error < 2e-6
+
+
+@pytest.mark.gpu
+def test_native_leaf_chunk_budget_preserves_forward_and_adjoint(direct_hierarchy, cupy_runtime):
+    from pyceles.core.operators.mlfmm_cupy import (
+        CuPyMLFMMHostCachePolicy,
+        prepare_mlfmm_cupy_coupling,
+    )
+
+    cp, _ = cupy_runtime
+    host = direct_hierarchy(3, 1.3 + 0.08j)
+    operator = prepare_mlfmm_cupy_coupling(
+        host,
+        host_cache_policy=CuPyMLFMMHostCachePolicy(
+            host_cache_retention="none", leaf_chunk_leaves=2
+        ),
+    )
+    rng = np.random.default_rng(42)
+    count = len(host.positions) * n_modes(1)
+    values = cp.asarray(rng.normal(size=count) + 1j * rng.normal(size=count))
+    expected = operator.apply(values)
+    expected_adjoint = operator.apply_adjoint(values)
+    operator.host_cache_policy = replace(
+        operator.host_cache_policy, streamed_far_chunk_bytes_budget=128 * 1024
+    )
+    actual = operator.apply(values)
+    actual_adjoint = operator.apply_adjoint(values)
+    for candidate, reference in ((actual, expected), (actual_adjoint, expected_adjoint)):
+        assert float(cp.linalg.norm(candidate - reference) / cp.linalg.norm(reference)) < 2e-11
+    streaming = operator.memory_diagnostics()["multilevel_streaming"]
+    assert isinstance(streaming, dict)
+    assert streaming["resolved_streamed_far_chunk_bytes_budget"] <= 128 * 1024
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("dtype", "degree"), [(np.complex64, 1), (np.complex128, 3)])
+def test_native_kernels_preserve_strided_rhs_and_add_into_strided_output(
+    cupy_runtime, dtype, degree
+):
+    from pyceles.core.operators import mlfmm_leaf_cupy
+
+    cp, _ = cupy_runtime
+    rng = np.random.default_rng(510)
+    k = 1.3 + 0.08j
+    grid, basis = sampled_particle_basis(degree, 9)
+    particles = np.array([1, 4, 0], dtype=np.int32)
+    deltas = np.array([[0.2, -0.3, 0.1], [0, 0, 0], [-0.3, 0.3, -0.3]])
+    states_host = (
+        rng.normal(size=(5, n_modes(degree), 6)) + 1j * rng.normal(size=(5, n_modes(degree), 6))
+    ).astype(dtype)
+    states = cp.asarray(states_host)[..., ::2]
+    emitted_storage = cp.full((1, 2, len(grid.directions), 6), 7, cp.complex128)
+    emitted = emitted_storage[..., ::2]
+    rows = cp.zeros(1, cp.int32)
+    common = dict(
+        group_rows=rows,
+        indices=cp.asarray(particles[None]),
+        deltas=cp.asarray(deltas),
+        occupancy=len(particles),
+        basis=cp.asarray(basis),
+        directions=cp.asarray(grid.directions),
+        k=k,
+        cupy=cp,
+    )
+    mlfmm_leaf_cupy.emit_particle_directions(states, target_rows=rows, out=emitted, **common)
+    expected = emit_particle_directions(
+        states_host[particles, :, ::2], deltas, basis, grid.directions, k=k
+    )
+    cp.testing.assert_allclose(emitted[0], cp.asarray(expected), rtol=2e-12, atol=2e-12)
+    cp.testing.assert_array_equal(emitted_storage[..., 1::2], 7)
+    channels_host = rng.normal(size=(1, 2, len(grid.directions), 6)) + 1j * rng.normal(
+        size=(1, 2, len(grid.directions), 6)
+    )
+    channels = cp.asarray(channels_host)[..., ::2]
+    output = cp.ones((5, n_modes(degree), 6), cp.complex128)
+    mlfmm_leaf_cupy.receive_particle_directions(
+        channels, incoming_rows=rows, out=output[..., ::2], **common
+    )
+    received = receive_particle_directions(
+        channels_host[..., ::2],
+        deltas,
+        np.zeros(len(particles), int),
+        basis,
+        grid.directions,
+        k=k,
+    )
+    cp.testing.assert_allclose(
+        output[particles, :, ::2], 1 + cp.asarray(received), rtol=2e-12, atol=2e-12
+    )
+    cp.testing.assert_array_equal(output[..., 1::2], 1)
+    cp.testing.assert_array_equal(output[[2, 3]], 1)
+    cp.testing.assert_array_equal(states, cp.asarray(states_host[..., ::2]))

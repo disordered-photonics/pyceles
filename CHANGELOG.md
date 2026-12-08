@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and periodic Ewald/Rayleigh support NumPy and CuPy; finite periodic image sums
   use NumPy. Loads use Minkowski stress, with actual native spherical boundaries
   in absorbing hosts and explicit material/combined scopes for enclosed emitters.
-- MLFMM exposes independent angular interpolation width and grid refinement
-  controls without changing the modal or Hankel truncation order.
+- MLFMM exposes angular grid refinement independently of the Hankel
+  translation cutoff.
 
 - NumPy/CuPy periodic Ewald and Rayleigh dipoles and coherent collections support
   host and native sphere/layered-sphere emitters, total E/H, regular reaction fields and work
@@ -80,6 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retain double-precision sample generation and expose physical outgoing intervals.
 
 ### Changed
+- Outgoing translation tables generate regular Bessel samples only when a
+  regular translation requests them. CuPy radial preparation shares one
+  packing path without intermediate complex-table copies.
 - Electric dipoles use native Green fields and coefficient projections without
   radial interpolation. Their redundant `radial_lut_dr` option is removed;
   general local expansions use the near-field evaluation's `lut_dr` setting.
@@ -88,14 +91,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orders for multilevel and exact-near reception.
 - MLFMM small-box minimum orders use a linear heuristic in the positive
   accuracy setting. The additive order shift remains independent.
-- MLFMM angular transfers use eight interpolation nodes per angular coordinate
-  by default to reduce resampling error. The width remains independently
-  tunable through `MLFMMOptions.interpolation_half_width`.
-- MLFMM stores and applies successive theta/phi interpolation factors on both
-  backends. CuPy streaming accounts for their intermediate in its live-memory
-  and individual-allocation bounds.
-- Multilevel MLFMM prepares SVWF transforms only at the leaves, reducing host
-  and device storage for coarse levels.
+- MLFMM emits and receives particle coefficients directly on leaf angular
+  grids on NumPy and CuPy, including depth two, adjoints and higher-degree
+  regular reception. Unused leaf modal translations and transforms are removed.
+- MLFMM angular transfers use compact real Fourier/polar factors with shared
+  transpose storage. Removed `MLFMMOptions.interpolation_half_width`; spectral
+  resampling no longer uses a local stencil.
+- All active MLFMM levels use the face diagonal in the translation-order
+  estimate. Physical box geometry and exact-near ownership remain independent
+  of this heuristic. Accuracy, additive padding and angular refinement remain
+  available.
 - Periodic outgoing amplitudes, exterior E/H and finite-plane flux batch angular
   conversions in bounded workspaces while streaming particle and query-point
   contractions.
@@ -119,6 +124,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and near-field showcase plotting. Particle-centre fields use analytic limits.
 
 ### Fixed
+- Rectangular radial-table extensions preserve the supplied interpolation
+  policy. Finite CuPy preparation consistently rejects nearest-neighbour
+  tables instead of evaluating them with linear lookup.
 - CuPy MLFMM accepts noncontiguous input vectors and multiple right-hand sides
   for forward and adjoint actions.
 - GPU pairwise and MLFMM coupling pack radial LUT rows at the kernel order,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from functools import cache
+from functools import cache, cached_property
 
 import numpy as np
 import numpy.typing as npt
@@ -55,13 +55,16 @@ class RadialLUT:
     """Lookup table for radial spherical families up to `p=2*lmax`.
 
     Samples are evaluated in double precision before the storage cast.
+    Outgoing Hankel samples are prepared eagerly for particle coupling.
+    Regular Bessel samples are built once on first use by a regular translation.
     Validate physical outgoing query bounds once with `validate_interval`
     before repeated CPU/GPU lookups; the finite singular prefix is padding.
 
     Parameters
     ----------
     interpolation:
-        `linear` (default) or `nearest`.
+        `linear` (default) or `nearest` for host lookup. CuPy translation
+        kernels require `linear`; upload rejects other policies explicitly.
     """
 
     def __init__(
@@ -99,13 +102,23 @@ class RadialLUT:
         values = sph_hankel1(np.arange(2 * self.lmax + 1)[:, None], z[None, :])
         self.h, first_indices = _cast_radial_table_with_finite_guard(values, self.dtype)
         self.minimum_hankel_radius = float(self.r_grid[first_indices.max()])
-        self.j = spherical_bessel_j(2 * self.lmax, self.k * self.r_grid).astype(
+
+    @cached_property
+    def j(self) -> np.ndarray:
+        """Regular samples, allocated only when that translation family is used.
+
+        Regular waves can grow in an absorbing host even when outgoing waves
+        remain representable. Their storage check belongs to regular use, not
+        to preparation of an outgoing-only particle coupling table.
+        """
+        samples = spherical_bessel_j(2 * self.lmax, self.k * self.r_grid).astype(
             self.dtype, copy=False
         )
-        if not np.all(np.isfinite(self.j)):
+        if not np.all(np.isfinite(samples)):
             raise FloatingPointError(
                 "Regular radial samples are not representable in the requested dtype"
             )
+        return samples
 
     def validate_interval(self, r_min: float, r_max: float) -> None:
         """Reject outgoing queries that use singular padding or exceed the table.
@@ -119,36 +132,27 @@ class RadialLUT:
         ):
             raise ValueError("Outgoing query interval includes padding or exceeds the radial table")
 
-    def hankel_all_p(self, r: float) -> np.ndarray:
-        """Return interpolated `h_p^(1)(k r)` for all `p=0..2*lmax` at radius `r`."""
-        r = float(r)
+    def _lookup(self, r: float, samples: np.ndarray) -> np.ndarray:
+        """Apply the same uniform-grid lookup policy to either radial family."""
         if r <= 0.0:
-            return self.h[:, 0]
+            return samples[:, 0]
         t = min(r * self._inv_dr, self._last_index)
         if self.interpolation == "nearest":
             i = int(np.round(t))
             i = max(0, min(i, self._last_index))
-            return self.h[:, i]
+            return samples[:, i]
         i0 = int(np.floor(t))
         i0 = max(0, min(i0, self._last_index - 1))
         frac = t - i0
-        return (1.0 - frac) * self.h[:, i0] + frac * self.h[:, i0 + 1]
+        return (1.0 - frac) * samples[:, i0] + frac * samples[:, i0 + 1]
+
+    def hankel_all_p(self, r: float) -> np.ndarray:
+        """Return interpolated `h_p^(1)(k r)` for all `p=0..2*lmax` at radius `r`."""
+        return self._lookup(float(r), self.h)
 
     def bessel_j_all_p(self, r: float) -> np.ndarray:
         """Return interpolated `j_p(k r)` for all `p=0..2*lmax` at radius `r`."""
-
-        r = float(r)
-        if r <= 0.0:
-            return self.j[:, 0]
-        t = min(r * self._inv_dr, self._last_index)
-        if self.interpolation == "nearest":
-            i = int(np.round(t))
-            i = max(0, min(i, self._last_index))
-            return self.j[:, i]
-        i0 = int(np.floor(t))
-        i0 = max(0, min(i0, self._last_index - 1))
-        frac = t - i0
-        return (1.0 - frac) * self.j[:, i0] + frac * self.j[:, i0 + 1]
+        return self._lookup(float(r), self.j)
 
 
 @cache
@@ -378,6 +382,7 @@ def _rectangular_radial_lut_from_base(
     r_max: float,
     dr: float,
     dtype_str: str,
+    interpolation: str,
 ) -> RadialLUT:
     """Return a higher-order radial LUT compatible with a base LUT."""
 
@@ -386,6 +391,7 @@ def _rectangular_radial_lut_from_base(
         k=k,
         r_max=float(r_max),
         dr=float(dr),
+        interpolation=interpolation,
         dtype=np.dtype(dtype_str),
     )
 
@@ -583,11 +589,11 @@ def translation_block_rect(
     radial_lut: RadialLUT | None = None,
     family: str = "outgoing_to_regular",
 ) -> np.ndarray:
-    """Return a rectangular SVWF translation block between different orders.
+    """Translate source coefficients into an independently sized receiving basis.
 
-    This is the helper used when parent and child boxes, or particles and
-    boxes, do not share the same truncation order but still need one exact
-    CELES-order translation block.
+    Source and receiving degrees may differ without padding the source
+    coefficients. The requested family selects outgoing-to-regular or
+    regular-to-regular radial functions in the same CELES mode convention.
     """
 
     out_order = int(lmax_out)
@@ -601,6 +607,7 @@ def translation_block_rect(
             float(radial_lut.r_grid[-1]),
             radial_lut.dr,
             radial_lut.dtype.str,
+            radial_lut.interpolation,
         )
     full_block = _translation_block_family(
         full_order,

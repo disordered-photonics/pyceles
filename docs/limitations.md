@@ -110,11 +110,10 @@ Finite pairwise and periodic Rayleigh, Ewald, and direct-sum coupling expose
 those adjoints for diagonal and explicit dense particle-T groups. The NumPy
 backend uses SciPy's reference LSQR and CuPy uses the native implementation.
 Finite MLFMM coupling now exposes the same exact adjoint on NumPy and CuPy.
-Periodic direct-sum remains NumPy/reference-only. CuPy multilevel
-MLFMM plans with on-the-fly leaf maps stream the sampled-far adjoint through
-bounded reverse frontiers; dense/debug leaf plans retain the resident reference
-traversal. Its exact-near reverse action reuses the prepared device translation
-tables directly and therefore does not retain a second dense near-block cache.
+Periodic direct-sum remains NumPy/reference-only. Native CuPy multilevel MLFMM
+plans stream the sampled-far adjoint through bounded reverse frontiers. Their
+exact-near reverse action reuses the prepared device translation tables directly
+and therefore does not retain a second dense near-block cache.
 
 Other periodic limitations include:
 
@@ -156,6 +155,9 @@ Dense/direct periodic validation can remain memory-sensitive on small GPUs. Even
 
 ## GPU backend
 
+- Finite CuPy coupling uses linear radial lookup. Explicit low-level
+  nearest-neighbour `RadialLUT` objects are rejected during preparation;
+  ordinary simulations already select linear lookup on both backends.
 - CuPy is a separately installed dependency and requires a working
   CuPy/CUDA environment. The NumPy/SciPy reference path remains available
   without it, but the main large finite and periodic workflows target CuPy.

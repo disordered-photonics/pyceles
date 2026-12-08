@@ -14,6 +14,8 @@ from pyceles.core.operators.mlfmm_directional import (
     directional_to_box_regular,
     directional_to_box_regular_adjoint,
     directional_transforms,
+    receive_particle_directions,
+    sampled_particle_basis,
     structured_directional_transforms,
 )
 
@@ -33,6 +35,48 @@ def _rotate(channels: np.ndarray) -> np.ndarray:
         np.ndarray,
         np.stack((channels[0] + 1j * channels[1], channels[0] - 1j * channels[1])) / np.sqrt(2.0),
     )
+
+
+@pytest.mark.parametrize("order", (1, 3, 9))
+def test_particle_basis_matches_independent_linear_polarization_matrix(order: int) -> None:
+    grid, basis = sampled_particle_basis(order, order + 3)
+    dense = directional_transforms(order, grid_order=order + 3)
+    expected = _rotate(_linear_emission(dense).reshape(2, len(grid.directions), -1))
+    tolerance = 256 * order * np.finfo(float).eps
+    np.testing.assert_allclose(basis, expected, rtol=tolerance, atol=tolerance)
+    assert basis.flags.c_contiguous
+    assert not basis.flags.writeable
+
+
+@pytest.mark.parametrize("k", (1.3, 1.3 + 0.08j))
+@pytest.mark.parametrize("dtype", (np.complex64, np.complex128))
+def test_particle_reception_matches_shifted_linear_polarization_adjoint(k, dtype) -> None:
+    grid, basis = sampled_particle_basis(3, 7)
+    dense = directional_transforms(3, grid_order=7)
+    radiation = _rotate(_linear_emission(dense).reshape(2, len(grid.directions), -1))
+    rng = np.random.default_rng(815)
+    storage = np.asarray(
+        rng.standard_normal((2, 2, len(grid.directions), 6))
+        + 1j * rng.standard_normal((2, 2, len(grid.directions), 6)),
+        dtype=dtype,
+    )
+    before = storage.copy()
+    storage.setflags(write=False)
+    incoming = storage[..., ::2]
+    rows = np.array([1, 0, 1])
+    deltas = np.array([[0.3, -0.2, 0.1], [0.0, 0.0, 0.0], [-0.3, 0.2, -0.1]])
+    expected = np.empty((len(rows), basis.shape[-1], 3), dtype=np.complex128)
+    for query, (row, delta) in enumerate(zip(rows, deltas, strict=True)):
+        phase = np.exp(1j * k * (grid.directions @ delta))
+        emitted = (radiation * phase[None, :, None]).reshape(-1, basis.shape[-1])
+        expected[query] = emitted.conj().T @ np.asarray(incoming[row], dtype=np.complex128).reshape(
+            -1, 3
+        )
+    actual = receive_particle_directions(incoming, deltas, rows, basis, grid.directions, k=k)
+    np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-12)
+    assert actual.dtype == np.complex128
+    np.testing.assert_array_equal(storage, before)
+    assert not np.shares_memory(actual, storage)
 
 
 @pytest.mark.parametrize("order", (1, 3, 6))

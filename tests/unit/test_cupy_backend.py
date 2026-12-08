@@ -26,15 +26,6 @@ from pyceles.core.operators.mlfmm_cupy import (
     _combine_near_far_outputs,
     _upload_offset_batches,
 )
-from pyceles.core.operators.mlfmm_directional import (
-    box_outgoing_to_directional,
-    directional_transforms,
-)
-from pyceles.core.operators.mlfmm_directional_cupy import (
-    _box_outgoing_to_directional_cupy,
-    _directional_to_box_regular_cupy,
-    _upload_directional_transforms,
-)
 from pyceles.core.particles import Particle, ParticleCollection, spheres_from_arrays
 from pyceles.core.translation import RadialLUT
 from pyceles.io import far_field_intensity
@@ -135,7 +126,10 @@ def test_cupy_pairwise_scalar_mode_blocks_match_numpy(
 
 @pytest.mark.parametrize("compute_dtype", (np.complex64, np.complex128))
 @pytest.mark.parametrize("count", [0, 1])
-def test_cupy_pairwise_without_particle_pairs_has_zero_coupling(compute_dtype, count) -> None:
+@pytest.mark.parametrize("coupling_backend", ("pairwise", "mlfmm"))
+def test_cupy_without_particle_pairs_has_zero_coupling(
+    compute_dtype, count, coupling_backend
+) -> None:
     particles = spheres_from_arrays(
         positions=np.zeros((count, 3), dtype=float),
         radii=np.full(count, 0.1),
@@ -149,7 +143,7 @@ def test_cupy_pairwise_without_particle_pairs_has_zero_coupling(compute_dtype, c
         radial_lut_dr=0.01,
         cache_translation_blocks=False,
         operator_dtype=compute_dtype,
-        coupling_backend="pairwise",
+        coupling_backend=coupling_backend,
         backend="cupy",
     )
     rng = np.random.default_rng(20261007)
@@ -278,84 +272,6 @@ def _mixed_cluster_particles() -> tuple[Particle, ...]:
             euler_angles=(0.1, 0.35, -0.2),
         ),
     )
-
-
-def test_cupy_mlfmm_directional_upload_uses_structured_factors() -> None:
-    cupy, _ = import_cupy()
-    transforms = directional_transforms(5, grid_order=6)
-    uploaded = _upload_directional_transforms(transforms, cupy=cupy)
-
-    assert not hasattr(uploaded, "forward_F")
-    assert not hasattr(uploaded, "inverse_A_adj")
-    groups = uploaded.mode_groups
-    assert len(groups) == 2 * transforms.box_order + 1
-    indices = np.concatenate([asnumpy(group.indices) for group in groups])
-    np.testing.assert_array_equal(np.sort(indices), np.arange(transforms.Fth.shape[1]))
-    for group in groups:
-        assert tuple(group.hplus_beta.shape) == (transforms.grid.beta.size, group.indices.size)
-        assert group.hplus_beta.flags.c_contiguous
-        assert group.hminus_beta.flags.c_contiguous
-    dense_bytes = int(transforms.Fth.nbytes + transforms.Fph.nbytes)
-    factor_bytes = sum(group.hplus_beta.nbytes + group.hminus_beta.nbytes for group in groups)
-    assert factor_bytes == 2 * transforms.grid.beta.size * transforms.Fth.shape[1] * 16
-    structured_bytes = int(
-        factor_bytes + uploaded.phase_by_m.nbytes + sum(group.indices.nbytes for group in groups)
-    )
-    assert structured_bytes < dense_bytes // 4
-
-
-def test_cupy_mlfmm_structured_directional_maps_match_dense_reference() -> None:
-    cupy, _ = import_cupy()
-    transforms = directional_transforms(4, grid_order=5)
-    uploaded = _upload_directional_transforms(transforms, cupy=cupy)
-    rng = np.random.default_rng(20260603)
-    state = np.asarray(
-        rng.standard_normal((2, n_modes(4), 3)) + 1j * rng.standard_normal((2, n_modes(4), 3)),
-        dtype=np.complex128,
-    )
-
-    got = asnumpy(_box_outgoing_to_directional_cupy(uploaded, cupy.asarray(state), cupy=cupy))
-    for batch in range(state.shape[0]):
-        for rhs in range(state.shape[2]):
-            expected = box_outgoing_to_directional(transforms, state[batch, :, rhs])
-            for channel in range(2):
-                np.testing.assert_allclose(
-                    got[batch, channel, :, rhs],
-                    expected[channel],
-                    rtol=2.0e-12,
-                    atol=2.0e-12,
-                )
-
-    channels = np.asarray(
-        rng.standard_normal(got.shape) + 1j * rng.standard_normal(got.shape),
-        dtype=np.complex128,
-    )
-    theta = transforms.Fth[transforms.grid.reflection_permutation]
-    phi = transforms.Fph[transforms.grid.reflection_permutation]
-    receive = np.block(
-        [
-            [theta.conj().T, phi.conj().T],
-            [-1j * phi.conj().T, 1j * theta.conj().T],
-        ]
-    )
-    n_dir = theta.shape[0]
-    receive = np.concatenate(
-        (
-            (receive[:, :n_dir] - 1j * receive[:, n_dir:]) / np.sqrt(2.0),
-            (receive[:, :n_dir] + 1j * receive[:, n_dir:]) / np.sqrt(2.0),
-        ),
-        axis=1,
-    )
-    got_box = asnumpy(_directional_to_box_regular_cupy(uploaded, cupy.asarray(channels), cupy=cupy))
-    for batch in range(channels.shape[0]):
-        for rhs in range(channels.shape[3]):
-            expected_box = receive @ channels[batch, :, :, rhs].reshape(-1)
-            np.testing.assert_allclose(
-                got_box[batch, :, rhs],
-                expected_box,
-                rtol=2.0e-12,
-                atol=2.0e-12,
-            )
 
 
 def test_cupy_mlfmm_upload_offset_batches_rejects_nonunique() -> None:
@@ -506,15 +422,7 @@ def test_cupy_mlfmm_host_cache_recomputes_static_tables_during_upload(
     _policy_coupling_fixture: MLFMMCouplingOperator,
 ) -> None:
     coupling = _policy_coupling_fixture
-    policy = CuPyMLFMMHostCachePolicy()
-    host_cache = build_mlfmm_cupy_host_cache(coupling, host_cache_policy=policy)
-    assert host_cache.near_plm_coeffs is None
-    assert host_cache.near_compact_re_ab is None
-    assert host_cache.near_compact_im_ab is None
-    assert host_cache.near_mode_m is None
-    assert host_cache.near_pair_offset is None
-    assert host_cache.near_pair_pmin is None
-    assert host_cache.near_pair_pcount is None
+    host_cache = build_mlfmm_cupy_host_cache(coupling)
 
     prepared = prepare_mlfmm_cupy_data(host_cache)
     assert prepared.stage in {"single_level", "multilevel"}
@@ -522,7 +430,7 @@ def test_cupy_mlfmm_host_cache_recomputes_static_tables_during_upload(
     assert int(prepared.near_pairs.pair_offset.size) > 0
 
 
-def test_cupy_host_cache_build_supports_sparse_cpu_staging_without_dense_leaf_maps() -> None:
+def test_cupy_host_cache_preserves_shared_particle_basis_and_geometry() -> None:
     particles = _mlfmm_policy_particles()
     positions = particles.positions
     radii = particles.circumscribing_radii
@@ -543,26 +451,18 @@ def test_cupy_host_cache_build_supports_sparse_cpu_staging_without_dense_leaf_ma
         options=MLFMMOptions(max_leaf_particles=4, max_depth=4),
         dtype=np.complex128,
         cache_translation_blocks=False,
-        leaf_map_backend="cupy",
-        build_leaf_maps=False,
     )
     if not isinstance(coupling, MLFMMCouplingOperator):
         raise AssertionError("Transition fixture unexpectedly resolved to direct stage.")
-    if coupling.single_level is not None:
-        assert len(coupling.single_level.aggregation) == 0
-        assert len(coupling.single_level.receive) == 0
-    if coupling.multilevel is not None:
-        assert len(coupling.multilevel.aggregation) == 0
-        assert len(coupling.multilevel.receive) == 0
-
-    policy = CuPyMLFMMHostCachePolicy(leaf_apply_mode="on_the_fly")
-    host_cache = build_mlfmm_cupy_host_cache(coupling, host_cache_policy=policy)
-    if host_cache.single_level is not None:
-        assert host_cache.single_level.aggregation is None
-    if host_cache.multilevel is not None:
-        assert host_cache.multilevel.aggregation is None
+    native = coupling.single_level if coupling.single_level is not None else coupling.multilevel
+    assert native is not None
+    assert native.particle_basis.shape[-1] == n_modes(coupling.lmax)
+    host_cache = build_mlfmm_cupy_host_cache(coupling)
     prepared = prepare_mlfmm_cupy_data(host_cache)
-    assert prepared.stage in {"single_level", "multilevel"}
+    device = prepared.single_level if prepared.single_level is not None else prepared.multilevel
+    assert device is not None
+    np.testing.assert_array_equal(asnumpy(device.boundary.basis), native.particle_basis)
+    assert sum(group.particle_indices.size for group in device.leaf_groups) == len(positions)
 
 
 def test_cupy_mlfmm_runtime_operator_is_non_picklable() -> None:
@@ -603,12 +503,10 @@ def test_cupy_prepare_coupling_detaches_host_cache_by_default(
     level_rows = levels.get("levels")
     assert isinstance(level_rows, list)
     assert level_rows
-    assert all("box_order" in row and "n_directions" in row for row in level_rows)
+    assert all("translator_order" in row and "n_directions" in row for row in level_rows)
     if runtime.prepared_data.multilevel is not None:
         multilevel = runtime.prepared_data.multilevel
-        assert [
-            level.level for level in multilevel.levels if level.leaf_transforms is not None
-        ] == [multilevel.leaf_level]
+        assert multilevel.boundary.basis.shape[-1] == n_modes(coupling.lmax)
 
 
 def test_cupy_prepare_coupling_can_retain_host_cache_when_requested(
@@ -636,25 +534,14 @@ def test_cupy_prepare_coupling_can_drop_host_cache_summary_when_requested(
     assert runtime.host_cache_summary is None
 
 
-def test_cupy_prepare_coupling_rejects_nonpositive_leaf_otf_chunk_leaves(
+def test_cupy_prepare_coupling_rejects_nonpositive_leaf_chunk_leaves(
     _policy_coupling_fixture: MLFMMCouplingOperator,
 ) -> None:
     coupling = _policy_coupling_fixture
-    with pytest.raises(ValueError, match="leaf_otf_chunk_leaves must be positive"):
+    with pytest.raises(ValueError, match="leaf_chunk_leaves must be positive"):
         _ = prepare_mlfmm_cupy_coupling(
             coupling,
-            host_cache_policy=CuPyMLFMMHostCachePolicy(leaf_otf_chunk_leaves=0),
-        )
-
-
-def test_cupy_prepare_coupling_rejects_nonpositive_leaf_otf_bytes_budget(
-    _policy_coupling_fixture: MLFMMCouplingOperator,
-) -> None:
-    coupling = _policy_coupling_fixture
-    with pytest.raises(ValueError, match="leaf_otf_bytes_budget must be positive"):
-        _ = prepare_mlfmm_cupy_coupling(
-            coupling,
-            host_cache_policy=CuPyMLFMMHostCachePolicy(leaf_otf_bytes_budget=0),
+            host_cache_policy=CuPyMLFMMHostCachePolicy(leaf_chunk_leaves=0),
         )
 
 
@@ -913,9 +800,8 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
 
     diag = runtime.memory_diagnostics()
     streaming = diag.get("multilevel_streaming")
-    rolling = diag.get("multilevel_rolling")
     assert isinstance(streaming, dict)
-    assert isinstance(rolling, dict)
+    assert streaming["execution_mode"] == "streamed_chunk_local"
     if not collect_stream_stats:
         assert streaming.get("collect_stream_stats") is False
         assert streaming.get("last_apply_stats") is None
@@ -932,13 +818,10 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
     _ = asnumpy(runtime.apply(x))
     diag = runtime.memory_diagnostics()
     streaming = diag.get("multilevel_streaming")
-    rolling = diag.get("multilevel_rolling")
     assert isinstance(streaming, dict)
-    assert isinstance(rolling, dict)
     device_pool = diag.get("device_pool")
     device_mem_info = diag.get("device_mem_info")
     assert isinstance(streaming, dict)
-    assert isinstance(rolling, dict)
     assert isinstance(device_pool, dict)
     assert isinstance(device_mem_info, dict)
     assert device_mem_info["effective_free_bytes"] >= device_mem_info["free_bytes"]
@@ -946,24 +829,24 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
     assert streaming.get("collect_stream_stats") is collect_stream_stats
     chunk_box_cap = streaming.get("resolved_streamed_far_chunk_box_cap")
     frontier_box_cap = streaming.get("resolved_streamed_far_frontier_box_cap")
-    leaf_chunk_min = streaming.get("resolved_leaf_otf_chunk_leaves_min")
-    leaf_chunk_max = streaming.get("resolved_leaf_otf_chunk_leaves_max")
-    leaf_chunk_by_occupancy = streaming.get("resolved_leaf_otf_chunk_leaves_by_occupancy")
-    device_limit = streaming.get("device_limit_bytes")
-    pool_used_before_plan = streaming.get("pool_used_bytes_before_stream_plan")
-    pool_trimmed_before_plan = streaming.get("pool_trimmed_before_stream_plan")
-    pool_trimmed_for_fragmentation = streaming.get("pool_trimmed_for_fragmentation")
-    transient_budget = streaming.get("stream_transient_budget_bytes")
-    unmodeled_temp_reserve = streaming.get("stream_unmodeled_temp_reserve_bytes")
+    leaf_chunk_by_occupancy = streaming.get("resolved_leaf_chunk_leaves_by_occupancy")
+    memory_plan = streaming["memory_plan"]
+    allocator = streaming["allocator_before_plan"]
+    assert isinstance(memory_plan, dict)
+    assert isinstance(allocator, dict)
+    device_limit = memory_plan["device_limit_bytes"]
+    pool_used_before_plan = allocator["pool_used_bytes"]
+    pool_trimmed_before_plan = allocator["pool_trimmed_to_limit"]
+    pool_trimmed_for_fragmentation = allocator["pool_trimmed_for_fragmentation"]
+    transient_budget = memory_plan["stream_transient_budget_bytes"]
+    unmodeled_temp_reserve = memory_plan["unmodeled_temp_reserve_bytes"]
     chunk_bytes_budget = streaming.get("resolved_streamed_far_chunk_bytes_budget")
     frontier_bytes_budget = streaming.get("resolved_streamed_far_frontier_bytes_budget")
-    largest_stream_allocation = streaming.get("largest_single_stream_allocation_bytes")
-    guaranteed_fresh_allocation = streaming.get("guaranteed_fresh_allocation_bytes")
-    fragmentation_guard = streaming.get("stream_fragmentation_guard_bytes")
+    largest_stream_allocation = memory_plan["largest_single_allocation_bytes"]
+    guaranteed_fresh_allocation = memory_plan["guaranteed_fresh_allocation_bytes"]
+    fragmentation_guard = memory_plan["fragmentation_guard_bytes"]
     assert isinstance(chunk_box_cap, int)
     assert isinstance(frontier_box_cap, int)
-    assert isinstance(leaf_chunk_min, int)
-    assert isinstance(leaf_chunk_max, int)
     assert isinstance(leaf_chunk_by_occupancy, dict)
     assert isinstance(device_limit, int)
     assert isinstance(pool_used_before_plan, int)
@@ -978,9 +861,8 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
     assert isinstance(fragmentation_guard, int)
     assert chunk_box_cap > 0
     assert frontier_box_cap > 0
-    assert leaf_chunk_min > 0
-    assert leaf_chunk_max >= leaf_chunk_min
     assert leaf_chunk_by_occupancy
+    assert all(isinstance(value, int) and value > 0 for value in leaf_chunk_by_occupancy.values())
     assert device_limit > 0
     assert 0 <= pool_used_before_plan <= device_limit
     assert transient_budget > 0
@@ -992,14 +874,6 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
     assert fragmentation_guard >= 0
     assert chunk_bytes_budget + frontier_bytes_budget <= transient_budget
     assert pool_used_before_plan + transient_budget + unmodeled_temp_reserve <= device_limit
-    assert "resolved_leaf_otf_bytes_budget" not in streaming
-    assert "resolved_streamed_far_safety_reserve_bytes" not in streaming
-    assert rolling.get("execution_mode") == "streamed_chunk_local"
-    assert rolling.get("rolling_incoming_bytes_actual_peak") is None
-    assert rolling.get("rolling_outgoing_bytes_actual_peak") is None
-    assert rolling.get("incoming_reduction_ratio") is None
-    assert rolling.get("outgoing_reduction_ratio") is None
-    assert rolling.get("rolling_far_hierarchy_bytes") is None
     if collect_stream_stats:
         stats = streaming.get("last_apply_stats")
         assert isinstance(stats, dict)
@@ -1065,70 +939,6 @@ def test_cupy_mlfmm_accepts_strided_vectors_and_rhs(
             expected = apply(cupy.ascontiguousarray(values))
             assert float(cupy.linalg.norm(actual - expected) / cupy.linalg.norm(expected)) < 2e-11
     cupy.testing.assert_array_equal(storage, original)
-
-
-def test_cupy_mlfmm_dense_receive_cache_uses_stable_group_identity() -> None:
-    """Dense/debug receive caching is stable across repeated adjoint actions."""
-
-    particles = _mlfmm_policy_particles()
-    positions = particles.positions
-    k = 2.0 * np.pi / 550.0
-    radial_lut = RadialLUT(
-        lmax=3,
-        k=k,
-        r_max=float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2))),
-        dr=0.5,
-        dtype=np.complex128,
-    )
-    coupling = prepare_mlfmm_coupling(
-        lmax=3,
-        k=k,
-        positions=positions,
-        particle_circumscribing_radii=particles.circumscribing_radii,
-        radial_lut=radial_lut,
-        options=MLFMMOptions(max_leaf_particles=4, max_depth=4, accuracy_level=2, order_additive=1),
-        dtype=np.complex128,
-        cache_translation_blocks=False,
-        leaf_map_backend="cupy",
-        build_leaf_maps=True,
-    )
-    if not isinstance(coupling, MLFMMCouplingOperator):
-        raise AssertionError("Dense receive fixture unexpectedly resolved to direct stage.")
-    runtime = prepare_mlfmm_cupy_coupling(
-        coupling,
-        host_cache_policy=CuPyMLFMMHostCachePolicy(leaf_apply_mode="dense"),
-    )
-    n = int(coupling.positions.shape[0]) * n_modes(3)
-    rng = np.random.default_rng(20260913)
-    x = np.asarray(rng.standard_normal(n) + 1j * rng.standard_normal(n), dtype=np.complex128)
-    first = asnumpy(runtime.apply_adjoint(x))
-    first_diagnostics = runtime.memory_diagnostics()
-    second = asnumpy(runtime.apply_adjoint(x))
-    second_diagnostics = runtime.memory_diagnostics()
-    np.testing.assert_allclose(first, second, rtol=1e-14, atol=1e-14)
-    first_entries = first_diagnostics["workspace_cache_entries"]
-    second_entries = second_diagnostics["workspace_cache_entries"]
-    first_workspace = first_diagnostics["workspace_bytes"]
-    second_workspace = second_diagnostics["workspace_bytes"]
-    assert isinstance(first_entries, dict)
-    assert isinstance(second_entries, dict)
-    assert isinstance(first_workspace, dict)
-    assert isinstance(second_workspace, dict)
-    assert first_entries["leaf_receive"] > 0
-    assert second_entries["leaf_receive"] == first_entries["leaf_receive"]
-    assert (
-        second_workspace["leaf_receive_cache_bytes"] == first_workspace["leaf_receive_cache_bytes"]
-    )
-    # Resident reverse outputs are fresh allocations; forwarding their values
-    # must preserve them just as it preserves streamed action results.
-    retained_reverse = runtime.apply_adjoint(x)
-    saved_reverse = asnumpy(retained_reverse)
-    retained_forward = runtime.apply(retained_reverse)
-    saved_forward = asnumpy(retained_forward)
-    runtime.apply_adjoint(-x)
-    runtime.apply(x)
-    np.testing.assert_array_equal(asnumpy(retained_reverse), saved_reverse)
-    np.testing.assert_array_equal(asnumpy(retained_forward), saved_forward)
 
 
 @pytest.mark.parametrize(
@@ -1814,9 +1624,7 @@ def test_mlfmm_near_far_combination_owns_output_and_keeps_wide_sum(out_dtype, ne
     near_host = np.asarray([-(2.0**25), 2.0**25], dtype=near_dtype)
     far = cupy.asarray(far_host).reshape(1, 2, 1)
     near = cupy.asarray(near_host).reshape(1, 2, 1)
-    result = _combine_near_far_outputs(
-        near, far, out_dtype=np.dtype(out_dtype), far_is_workspace=True, cupy=cupy
-    )
+    result = _combine_near_far_outputs(near, far, out_dtype=np.dtype(out_dtype), cupy=cupy)
     expected = (far_host + near_host.astype(np.complex128)).astype(out_dtype)
     assert result.dtype == np.dtype(out_dtype)
     np.testing.assert_array_equal(asnumpy(result).reshape(-1), expected)
@@ -1827,16 +1635,3 @@ def test_mlfmm_near_far_combination_owns_output_and_keeps_wide_sum(out_dtype, ne
     far.fill(0)
     near.fill(0)
     np.testing.assert_array_equal(asnumpy(result).reshape(-1), expected)
-
-
-@pytest.mark.parametrize("near_dtype", (np.complex64, np.complex128))
-def test_mlfmm_near_far_combination_transfers_fresh_far_storage(near_dtype) -> None:
-    cupy, _ = import_cupy()
-    far = cupy.asarray([2.0**25 + 0.5], dtype=cupy.complex128)
-    near = cupy.asarray([-(2.0**25)], dtype=near_dtype)
-    result = _combine_near_far_outputs(
-        near, far, out_dtype=np.dtype(np.complex128), far_is_workspace=False, cupy=cupy
-    )
-    assert result is far
-    np.testing.assert_array_equal(asnumpy(result), np.asarray([0.5]))
-    np.testing.assert_array_equal(asnumpy(near), np.asarray([-(2.0**25)], dtype=near_dtype))

@@ -3,24 +3,18 @@
 from __future__ import annotations
 
 import math
-import operator
 from dataclasses import dataclass
-from functools import cache
 from time import perf_counter
 from typing import Literal
 
 import numpy as np
-import scipy.sparse
 from tqdm.auto import tqdm
 
+from pyceles.core.geometry_bounds import conservative_set_diameter
 from pyceles.core.indexing import n_modes
 from pyceles.core.radial import passive_wavenumber, sph_hankel1
-from pyceles.core.spherical import legendre_normalized_trigon_scalar
 from pyceles.core.translation import (
     RadialLUT,
-    _mode_indices_within_larger_lmax,
-    _rectangular_radial_lut_from_base,
-    _translation_radial_values,
     translation_ab5_table,
     translation_block,
 )
@@ -28,33 +22,25 @@ from pyceles.core.translation import (
 from .base import CouplingOperator
 from .coupling_pairwise import PairwiseCouplingOperator
 from .mlfmm_directional import (
-    _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
-    _SAMPLED_DIRECTIONAL_CHANNELS,
     MLFMMDirectionalGrid,
-    MLFMMDirectionalInterpolation,
-    MLFMMDirectionalStructuredTransforms,
-    MLFMMDirectionalTransformData,
-    box_outgoing_to_directional,
-    box_outgoing_to_directional_adjoint,
-    directional_anterpolation,
     directional_grid,
-    directional_interpolation,
-    directional_to_box_regular,
-    directional_to_box_regular_adjoint,
-    structured_directional_transforms,
+    directional_transfer,
+    emit_particle_directions,
+    receive_particle_directions,
+    sampled_particle_basis,
 )
 from .mlfmm_partition import (
     MLFMMBox,
     MLFMMPartition,
     build_uniform_mlfmm_partition,
+    leaf_near_distance_bound,
     root_cube,
     uniform_box_coords,
     validate_leaf_size_floor,
 )
-from .mode_metadata import mode_reverse_m_indices, rectangular_translation_data
+from .mlfmm_transfer import DirectionalTransfer, apply_directional_transfer
 
 MLFMMStage = Literal["direct", "single_level", "multilevel"]
-MLFMMLeafApplyMode = Literal["dense", "on_the_fly"]
 COMPLEX128_DTYPE = np.dtype(np.complex128)
 _DEFAULT_MLFMM_ACCURACY_LEVEL = 3
 _DEFAULT_MLFMM_ORDER_ADDITIVE = 2
@@ -67,17 +53,14 @@ _ROKHLIN_MINIMUM_ORDER_INTERCEPT = -3.9
 
 @dataclass(frozen=True)
 class MLFMMOptions:
-    """Expert tuning knobs for pyceles MLFMM partition resolution.
+    """Hierarchy and accuracy controls for sampled MLFMM.
 
-    Occupancy and depth determine the hierarchy. The leaf-size factor bounds
-    the particle-to-box geometry. ``accuracy_level`` selects the size-dependent
-    box-order estimate and its linear small-box floor; ``order_additive``
-    applies a fixed integer offset to that same estimated order. They are not
-    independent error estimates. ``interpolation_half_width`` sets half the
-    local nodes per angular coordinate (the default therefore uses eight
-    nodes); the angular grid factor refines quadrature. Neither setting changes
-    modal truncation.
-    Sampled transport includes every far-ownership level from 2 through leaves.
+    Occupancy and depth determine the boxes; their actual size is constrained
+    by particle support. ``accuracy_level`` and ``order_additive`` select one
+    translation cutoff from face size and the small-box order floor. They are
+    not independent error certificates. ``angular_grid_factor`` refines the
+    sampled spectrum. Adjacent levels use global Fourier/polar resampling.
+    Every far-ownership level from two through the leaves is included.
     """
 
     max_leaf_particles: int = 8
@@ -86,7 +69,6 @@ class MLFMMOptions:
     accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL
     order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE
     collect_stream_stats: bool = False
-    interpolation_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH
     angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR
 
 
@@ -126,37 +108,28 @@ class MLFMMResolvedPlan:
 
 @dataclass(frozen=True)
 class MLFMMLeafApplyGroup:
-    """Grouped leaf apply payload with uniform occupancy.
-
-    NumPy uses these grouped work units for both dense reusable leaf operators
-    and the reference on-the-fly path. Exactly one of `aggregation` or
-    `pair_deltas` is populated.
-    """
+    """Leaf membership and physical centre offsets, grouped by occupancy."""
 
     occupancy: int
-    nmodes: int
     leaf_ids: np.ndarray
     particle_indices: np.ndarray
-    aggregation: np.ndarray | None = None
-    pair_deltas: np.ndarray | None = None
+    pair_deltas: np.ndarray
 
 
 @dataclass(frozen=True)
 class MLFMMSingleLevelOperators:
-    """Prepared single-level HF far operators over one occupied leaf level."""
+    """Sampled far interactions over one occupied leaf level."""
 
     partition: MLFMMPartition
-    box_order: int
+    source_order: int
     translator_order: int
     grid_order: int
-    directional: MLFMMDirectionalTransformData
+    grid: MLFMMDirectionalGrid
+    particle_basis: np.ndarray
     leaf_cell_coords: dict[int, tuple[int, int, int]]
     far_offset_batches: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]
     offset_diagonals: dict[tuple[int, int, int], np.ndarray]
-    aggregation: tuple[np.ndarray, ...] = tuple()
-    receive: tuple[np.ndarray, ...] = tuple()
-    leaf_groups: tuple[MLFMMLeafApplyGroup, ...] = tuple()
-    leaf_apply_mode: MLFMMLeafApplyMode = "dense"
+    leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
 
 
 @dataclass(frozen=True)
@@ -168,7 +141,6 @@ class MLFMMLevelOperators:
     centers: np.ndarray
     parent_indices: np.ndarray
     children: tuple[np.ndarray, ...]
-    box_order: int
     translator_order: int
     grid_order: int
     grid: MLFMMDirectionalGrid
@@ -182,8 +154,8 @@ class MLFMMTransferOperators:
 
     child_level: int
     parent_level: int
-    interpolation: MLFMMDirectionalInterpolation
-    anterpolation: MLFMMDirectionalInterpolation
+    interpolation: DirectionalTransfer
+    anterpolation: DirectionalTransfer
     batches_by_shift: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]
     phase_up_by_shift: dict[tuple[int, int, int], np.ndarray]
     phase_down_by_shift: dict[tuple[int, int, int], np.ndarray]
@@ -191,19 +163,17 @@ class MLFMMTransferOperators:
 
 @dataclass(frozen=True)
 class MLFMMMultilevelOperators:
-    """Prepared sampled multilevel HF operators over occupied boxes only."""
+    """Sampled hierarchy with direct particle boundaries at its leaf grid."""
 
     partition: MLFMMPartition
+    source_order: int
     levels: tuple[MLFMMLevelOperators, ...]
-    leaf_directional: MLFMMDirectionalStructuredTransforms
+    particle_basis: np.ndarray
     transfers: tuple[MLFMMTransferOperators, ...]
     leaf_level: int
     hf_start_level: int
     hf_end_level: int
-    aggregation: tuple[np.ndarray, ...] = tuple()
-    receive: tuple[np.ndarray, ...] = tuple()
-    leaf_groups: tuple[MLFMMLeafApplyGroup, ...] = tuple()
-    leaf_apply_mode: MLFMMLeafApplyMode = "dense"
+    leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
 
 
 @dataclass
@@ -362,7 +332,7 @@ class MLFMMCouplingOperator:
         if stage == "single_level":
             if self.single_level is None:
                 raise RuntimeError("Internal error: single-level operators are missing.")
-            directional = self.single_level.directional
+            grid = self.single_level.grid
             return {
                 "stage": stage,
                 "leaf_level": int(self.resolved_plan.selected_depth),
@@ -373,15 +343,14 @@ class MLFMMCouplingOperator:
                     "n_levels": 1,
                     "translator_orders": [int(self.single_level.translator_order)],
                     "grid_orders": [int(self.single_level.grid_order)],
-                    "direction_counts": [int(directional.grid.directions.shape[0])],
+                    "direction_counts": [int(grid.directions.shape[0])],
                     "levels": [
                         {
                             "level": int(self.resolved_plan.selected_depth),
                             "n_boxes": len(self.single_level.leaf_cell_coords),
-                            "box_order": int(self.single_level.box_order),
                             "translator_order": int(self.single_level.translator_order),
                             "grid_order": int(self.single_level.grid_order),
-                            "n_directions": int(directional.grid.directions.shape[0]),
+                            "n_directions": int(grid.directions.shape[0]),
                             "parity_from_hf_start": 0,
                         }
                     ],
@@ -415,7 +384,6 @@ class MLFMMCouplingOperator:
                         {
                             "level": int(level.level),
                             "n_boxes": int(level.coords.shape[0]),
-                            "box_order": int(level.box_order),
                             "translator_order": int(level.translator_order),
                             "grid_order": int(level.grid_order),
                             "n_directions": int(level.grid.directions.shape[0]),
@@ -434,7 +402,7 @@ class MLFMMCouplingOperator:
         if stage == "single_level":
             if self.single_level is None:
                 raise RuntimeError("Internal error: single-level operators are missing.")
-            return _single_level_memory_diagnostics(
+            return _sampled_memory_diagnostics(
                 lmax=int(self.lmax),
                 n_particles=int(self.positions.shape[0]),
                 near_dtype=np.dtype(self.near_dtype),
@@ -445,7 +413,7 @@ class MLFMMCouplingOperator:
         if stage == "multilevel":
             if self.multilevel is None:
                 raise RuntimeError("Internal error: multilevel operators are missing.")
-            return _multilevel_memory_diagnostics(
+            return _sampled_memory_diagnostics(
                 lmax=int(self.lmax),
                 n_particles=int(self.positions.shape[0]),
                 near_dtype=np.dtype(self.near_dtype),
@@ -555,8 +523,6 @@ def resolve_mlfmm_plan(
         or float(resolved_options.leaf_size_radius_factor) <= 0.0
     ):
         raise ValueError("MLFMMOptions.leaf_size_radius_factor must be finite and > 0.")
-    if operator.index(resolved_options.interpolation_half_width) < 1:
-        raise ValueError("MLFMMOptions.interpolation_half_width must be >= 1.")
     _angular_grid_order(1, resolved_options.angular_grid_factor)
     if int(resolved_options.accuracy_level) < 1:
         raise ValueError("MLFMMOptions.accuracy_level must be >= 1.")
@@ -619,13 +585,13 @@ def resolve_mlfmm_plan(
 
 
 def estimate_rokhlin_order(ka: float, *, accuracy: int = 3) -> int:
-    """Estimate the HF box order from size parameter `ka`.
+    """Estimate the sampled translation cutoff from size parameter `ka`.
 
     The size-dependent order growth is bounded below by the linear heuristic
     ``max(3, ceil(5.5 * accuracy - 3.9))``. This maps the positive ordinal
     `accuracy` setting to a small-box minimum order; it does not specify a
     guaranteed number of correct decimal digits. The optional additive offset
-    is applied by :func:`box_order_rokhlin_like` to this same order estimate;
+    is applied by :func:`translation_order_rokhlin_like` to this same order estimate;
     it is not a separate error estimate.
     """
 
@@ -641,7 +607,7 @@ def estimate_rokhlin_order(ka: float, *, accuracy: int = 3) -> int:
     return int(max(order, minimum_order))
 
 
-def box_order_rokhlin_like(
+def translation_order_rokhlin_like(
     *,
     particle_lmax: int,
     k: complex,
@@ -649,15 +615,15 @@ def box_order_rokhlin_like(
     accuracy: int = 3,
     additive: int = 2,
 ) -> int:
-    """Return a grouped box order from the level side length.
+    """Estimate the cutoff using the same face size at every active level.
 
-    The accuracy setting and additive offset jointly determine one scalar
-    sampled order for the level. The result never drops below the particle
-    multipole order already present in that box.
+    The face is an effective size for this accuracy policy, not a bound on all
+    three-dimensional offsets. Partitioning, physical phases and radial table
+    support retain their actual geometric lengths.
     """
 
-    side_length = 2.0 * float(box_half_size)
-    base = estimate_rokhlin_order(abs(k) * side_length, accuracy=int(accuracy)) + int(additive)
+    face_length = math.sqrt(2.0) * 2.0 * float(box_half_size)
+    base = estimate_rokhlin_order(abs(k) * face_length, accuracy=int(accuracy)) + int(additive)
     return int(max(int(particle_lmax), base))
 
 
@@ -848,7 +814,7 @@ def _offset_delta_from_half_size(half_size: float, offset: tuple[int, int, int])
 
 
 def _angular_grid_order(base_order: int, factor: float) -> int:
-    """Refine angular samples without changing the modal or Hankel cutoff."""
+    """Refine angular samples without changing the Hankel cutoff."""
     value = float(factor)
     if not np.isfinite(value) or value < 1.0:
         raise ValueError("angular_grid_factor must be finite and >= 1.")
@@ -890,32 +856,18 @@ def _sampled_rokhlin_translator(
     return np.asarray(transfer * np.asarray(weights, dtype=float), dtype=dtype)
 
 
-def _sparse_matrix_nbytes(matrix: scipy.sparse.csr_matrix) -> int:
-    """Return the byte footprint of one CSR interpolation matrix."""
-
-    return int(matrix.data.nbytes + matrix.indices.nbytes + matrix.indptr.nbytes)
-
-
 def _leaf_apply_groups_nbytes(
     leaf_groups: tuple[MLFMMLeafApplyGroup, ...],
 ) -> dict[str, int]:
-    """Return grouped leaf-apply bytes split by payload type."""
-
-    aggregation_bytes = 0
-    pair_delta_bytes = 0
-    index_bytes = 0
-    for group in leaf_groups:
-        index_bytes += int(np.asarray(group.leaf_ids, dtype=np.int64).nbytes)
-        index_bytes += int(np.asarray(group.particle_indices, dtype=np.int64).nbytes)
-        if group.aggregation is not None:
-            aggregation_bytes += int(np.asarray(group.aggregation).nbytes)
-        if group.pair_deltas is not None:
-            pair_delta_bytes += int(np.asarray(group.pair_deltas, dtype=np.float64).nbytes)
+    """Return physical leaf geometry and index storage."""
+    pair_delta_bytes = sum(group.pair_deltas.nbytes for group in leaf_groups)
+    index_bytes = sum(
+        group.leaf_ids.nbytes + group.particle_indices.nbytes for group in leaf_groups
+    )
     return {
-        "aggregation_bytes": int(aggregation_bytes),
         "pair_delta_bytes": int(pair_delta_bytes),
         "index_bytes": int(index_bytes),
-        "persistent_total_bytes": int(aggregation_bytes + pair_delta_bytes + index_bytes),
+        "persistent_total_bytes": int(pair_delta_bytes + index_bytes),
     }
 
 
@@ -935,11 +887,14 @@ def _transfer_schedule_nbytes(transfers: tuple[MLFMMTransferOperators, ...]) -> 
     """Return packed transfer bytes split by maps, phases, and grouped indices."""
 
     map_bytes = 0
+    seen_maps: set[int] = set()
     phase_bytes = 0
     batch_index_bytes = 0
     for transfer in transfers:
-        map_bytes += sum(_sparse_matrix_nbytes(factor) for factor in transfer.interpolation.factors)
-        map_bytes += sum(_sparse_matrix_nbytes(factor) for factor in transfer.anterpolation.factors)
+        # The downward factors and repeated same-grid edges share host storage.
+        if id(transfer.interpolation) not in seen_maps:
+            map_bytes += transfer.interpolation.nbytes
+            seen_maps.add(id(transfer.interpolation))
         for child_idx, parent_idx in transfer.batches_by_shift.values():
             batch_index_bytes += int(np.asarray(child_idx, dtype=np.int64).nbytes)
             batch_index_bytes += int(np.asarray(parent_idx, dtype=np.int64).nbytes)
@@ -966,238 +921,77 @@ def _directional_grid_nbytes(grid: MLFMMDirectionalGrid) -> int:
     )
 
 
-def _directional_transform_nbytes(transforms: MLFMMDirectionalTransformData) -> int:
-    """Return persistent host bytes for one dense or structured directional payload."""
-
-    total = _directional_grid_nbytes(transforms.grid)
-    if isinstance(transforms, MLFMMDirectionalStructuredTransforms):
-        return int(
-            total
-            + np.asarray(transforms.fth_beta, dtype=np.complex128).nbytes
-            + np.asarray(transforms.fph_beta, dtype=np.complex128).nbytes
-            + np.asarray(transforms.m_of_scalar, dtype=np.int32).nbytes
-        )
-    return int(
-        total
-        + np.asarray(transforms.Fth, dtype=np.complex128).nbytes
-        + np.asarray(transforms.Fph, dtype=np.complex128).nbytes
-    )
-
-
-def _single_level_memory_diagnostics(
+def _sampled_memory_diagnostics(
     *,
     lmax: int,
     n_particles: int,
     near_dtype: np.dtype,
     far_dtype: np.dtype,
     plan_summary: dict[str, int | float | str],
-    operators: MLFMMSingleLevelOperators,
+    operators: MLFMMSingleLevelOperators | MLFMMMultilevelOperators,
 ) -> dict[str, object]:
-    """Return stage-aware memory diagnostics for one single-level NumPy plan."""
+    """Report direct-boundary storage and full NumPy hierarchy state sizes.
 
-    nm = int(n_modes(int(lmax)))
-    box_nm = int(n_modes(int(operators.box_order)))
-    n_leaves = len(operators.partition.leaves)
-    ndir = int(operators.directional.grid.directions.shape[0])
-    far_itemsize = int(np.dtype(far_dtype).itemsize)
-    near_itemsize = int(np.dtype(near_dtype).itemsize)
-    leaf_apply = _leaf_apply_groups_nbytes(operators.leaf_groups)
-    offset_index_bytes = _single_level_offset_index_bytes(operators.far_offset_batches)
-    offset_diagonal_bytes = int(
-        sum(
-            np.asarray(diagonal, dtype=far_dtype).nbytes
-            for diagonal in operators.offset_diagonals.values()
-        )
-    )
-    directional_transform_bytes = _directional_transform_nbytes(operators.directional)
-    return {
-        "stage": "single_level",
-        "plan_summary": dict(plan_summary),
-        "leaf_apply": {
-            "mode": str(operators.leaf_apply_mode),
-            "group_count": len(operators.leaf_groups),
-            "occupancies": [int(group.occupancy) for group in operators.leaf_groups],
-            **leaf_apply,
-        },
-        "workspace_bytes": {
-            "nrhs_reference": 1,
-            "near_total_bytes_estimate": int(n_particles * nm * near_itemsize),
-            "leaf_box_states_bytes": int(n_leaves * box_nm * far_itemsize),
-            "outgoing_hierarchy_bytes": int(
-                n_leaves * _SAMPLED_DIRECTIONAL_CHANNELS * ndir * far_itemsize
-            ),
-            "incoming_hierarchy_bytes": int(
-                n_leaves * _SAMPLED_DIRECTIONAL_CHANNELS * ndir * far_itemsize
-            ),
-            "incoming_box_bytes": int(n_leaves * box_nm * far_itemsize),
-            "full_far_hierarchy_bytes": int(
-                n_leaves * (2 * _SAMPLED_DIRECTIONAL_CHANNELS * ndir + 2 * box_nm) * far_itemsize
-            ),
-        },
-        "prepared_bytes": {
-            "directional_transform_bytes": int(directional_transform_bytes),
-            "same_level_offset_index_bytes": int(offset_index_bytes),
-            "same_level_offset_diagonal_bytes": int(offset_diagonal_bytes),
-        },
-    }
-
-
-def _multilevel_memory_diagnostics(
-    *,
-    lmax: int,
-    n_particles: int,
-    near_dtype: np.dtype,
-    far_dtype: np.dtype,
-    plan_summary: dict[str, int | float | str],
-    operators: MLFMMMultilevelOperators,
-) -> dict[str, object]:
-    """Return stage-aware memory diagnostics for one multilevel NumPy plan."""
-
-    nm = int(n_modes(int(lmax)))
-    leaf_box_nm = int(n_modes(int(operators.levels[int(operators.leaf_level)].box_order)))
-    n_leaves = len(operators.partition.leaves)
-    far_itemsize = int(np.dtype(far_dtype).itemsize)
-    near_itemsize = int(np.dtype(near_dtype).itemsize)
-    outgoing_bytes = int(
-        sum(
-            level.coords.shape[0]
-            * _SAMPLED_DIRECTIONAL_CHANNELS
-            * level.grid.directions.shape[0]
-            * far_itemsize
-            for level in operators.levels
-        )
-    )
-    incoming_bytes = int(
-        sum(
-            level.coords.shape[0]
-            * _SAMPLED_DIRECTIONAL_CHANNELS
-            * level.grid.directions.shape[0]
-            * far_itemsize
-            for level in operators.levels
-        )
-    )
-    level_transform_bytes = _directional_transform_nbytes(operators.leaf_directional) + sum(
-        _directional_grid_nbytes(level.grid)
-        for level in operators.levels
-        if level.level != operators.leaf_level
-    )
-    level_offset_index_bytes = int(
-        sum(
-            _single_level_offset_index_bytes(level.far_offset_batches) for level in operators.levels
-        )
-    )
-    level_offset_diagonal_bytes = int(
-        sum(
-            np.asarray(diagonal, dtype=far_dtype).nbytes
-            for level in operators.levels
-            for diagonal in level.offset_diagonals.values()
-        )
-    )
-    transfer_bytes = _transfer_schedule_nbytes(operators.transfers)
-    leaf_apply = _leaf_apply_groups_nbytes(operators.leaf_groups)
-    return {
-        "stage": "multilevel",
-        "plan_summary": dict(plan_summary),
-        "leaf_apply": {
-            "mode": str(operators.leaf_apply_mode),
-            "group_count": len(operators.leaf_groups),
-            "occupancies": [int(group.occupancy) for group in operators.leaf_groups],
-            **leaf_apply,
-        },
-        "workspace_bytes": {
-            "nrhs_reference": 1,
-            "near_total_bytes_estimate": int(n_particles * nm * near_itemsize),
-            "leaf_box_states_bytes": int(n_leaves * leaf_box_nm * far_itemsize),
-            "outgoing_hierarchy_bytes": int(outgoing_bytes),
-            "incoming_hierarchy_bytes": int(incoming_bytes),
-            "incoming_box_bytes": int(n_leaves * leaf_box_nm * far_itemsize),
-            "full_far_hierarchy_bytes": int(
-                outgoing_bytes + incoming_bytes + 2 * n_leaves * leaf_box_nm * far_itemsize
-            ),
-        },
-        "prepared_bytes": {
-            "directional_transform_bytes": int(level_transform_bytes),
-            "same_level_offset_index_bytes": int(level_offset_index_bytes),
-            "same_level_offset_diagonal_bytes": int(level_offset_diagonal_bytes),
-            "transfer_map_bytes": int(transfer_bytes["map_bytes"]),
-            "transfer_phase_bytes": int(transfer_bytes["phase_bytes"]),
-            "transfer_batch_index_bytes": int(transfer_bytes["batch_index_bytes"]),
-        },
-    }
-
-
-def _build_leaf_box_maps(
-    *,
-    lmax: int,
-    box_order: int,
-    k: complex,
-    positions: np.ndarray,
-    partition: MLFMMPartition,
-    radial_lut: RadialLUT | None,
-    dtype: np.dtype,
-    leaf_map_backend: Literal["numpy", "cupy"] = "numpy",
-) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
-    """Build aggregation and physical reception from opposite regular shifts."""
-
-    backend = str(leaf_map_backend).strip().lower()
-    if backend == "cupy":
-        from .mlfmm_cupy import build_leaf_box_maps_cupy
-
-        return build_leaf_box_maps_cupy(
-            lmax=int(lmax),
-            box_order=int(box_order),
-            k=k,
-            positions=np.asarray(positions, dtype=float),
-            partition=partition,
-            radial_lut=radial_lut,
-            dtype=np.dtype(dtype),
-        )
-    if backend != "numpy":
-        raise ValueError(
-            f"Unsupported leaf-map backend {leaf_map_backend!r}. Use 'numpy' or 'cupy'."
-        )
-
-    leaves = tuple(sorted(partition.leaves, key=lambda leaf: int(leaf.id)))
-    n_leaves = len(leaves)
-    aggregation_by_id: list[np.ndarray | None] = [None] * n_leaves
-    for leaf in leaves:
-        leaf_id = int(leaf.id)
-        leaf_center = np.asarray(leaf.center, dtype=float)
-        particle_indices = np.asarray(leaf.particle_indices, dtype=np.int64)
-        agg_blocks = _leaf_translation_blocks_from_pair_deltas(
-            lmax_out=int(box_order),
-            lmax_in=int(lmax),
-            k=k,
-            pair_deltas=leaf_center - positions[particle_indices],
-            radial_lut=radial_lut,
-            dtype=dtype,
-        )
-        aggregation_by_id[leaf_id] = np.hstack(tuple(agg_blocks)).astype(dtype, copy=False)
-    if any(agg is None for agg in aggregation_by_id):
-        raise RuntimeError("Internal error: incomplete leaf aggregation build.")
-    aggregation = tuple(
-        np.asarray(aggregation_by_id[leaf_id], dtype=dtype) for leaf_id in range(n_leaves)
-    )
-    receive = [
-        _regular_leaf_receive_map(agg, lmax=lmax, box_order=box_order, k=k) for agg in aggregation
-    ]
-    return tuple(aggregation), tuple(receive)
-
-
-def _regular_leaf_receive_map(
-    aggregation: np.ndarray, *, lmax: int, box_order: int, k: complex
-) -> np.ndarray:
-    """Build physical reception from particle-to-box aggregation.
-
-    In CELES ordering R=J_particle*G.T*J_box, where each J reverses m
-    within a (tau,l) block. Reception equals G.H only for real k.
+    Workspace figures describe one RHS and exclude transient array-library
+    contractions. They are representation estimates, not process-wide peaks.
     """
-    if not complex(k).imag:
-        return np.conjugate(aggregation).T
-    part_modes = n_modes(lmax)
-    indices = np.arange(aggregation.shape[1]).reshape(-1, part_modes)
-    reverse_parts = indices[:, mode_reverse_m_indices(lmax)].reshape(-1)
-    return aggregation[np.ix_(mode_reverse_m_indices(box_order), reverse_parts)].T
+    grids: tuple[MLFMMDirectionalGrid, ...]
+    batches: tuple[dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]], ...]
+    diagonals: tuple[dict[tuple[int, int, int], np.ndarray], ...]
+    sizes: tuple[int, ...]
+    if isinstance(operators, MLFMMSingleLevelOperators):
+        grids = (operators.grid,)
+        batches = (operators.far_offset_batches,)
+        diagonals = (operators.offset_diagonals,)
+        sizes = (len(operators.partition.leaves),)
+        transfers: tuple[MLFMMTransferOperators, ...] = ()
+        stage = "single_level"
+    else:
+        grids = tuple(level.grid for level in operators.levels)
+        batches = tuple(level.far_offset_batches for level in operators.levels)
+        diagonals = tuple(level.offset_diagonals for level in operators.levels)
+        sizes = tuple(len(level.coords) for level in operators.levels)
+        transfers = operators.transfers
+        stage = "multilevel"
+    directional_bytes = sum(
+        size * 2 * len(grid.directions) * np.dtype(far_dtype).itemsize
+        for size, grid in zip(sizes, grids, strict=True)
+    )
+    transfer_bytes = _transfer_schedule_nbytes(transfers)
+    return {
+        "stage": stage,
+        "plan_summary": dict(plan_summary),
+        "leaf_apply": {
+            "group_count": len(operators.leaf_groups),
+            "occupancies": [group.occupancy for group in operators.leaf_groups],
+            **_leaf_apply_groups_nbytes(operators.leaf_groups),
+        },
+        "workspace_bytes": {
+            "nrhs_reference": 1,
+            "near_total_bytes_estimate": int(
+                n_particles * n_modes(lmax) * np.dtype(near_dtype).itemsize
+            ),
+            "outgoing_hierarchy_bytes": int(directional_bytes),
+            "incoming_hierarchy_bytes": int(directional_bytes),
+            "full_far_hierarchy_bytes": int(2 * directional_bytes),
+        },
+        "prepared_bytes": {
+            "particle_basis_bytes": int(operators.particle_basis.nbytes),
+            "directional_grid_bytes": sum(
+                _directional_grid_nbytes(grid)
+                for grid in {id(grid): grid for grid in grids}.values()
+            ),
+            "same_level_offset_index_bytes": sum(
+                _single_level_offset_index_bytes(x) for x in batches
+            ),
+            "same_level_offset_diagonal_bytes": sum(
+                array.nbytes for mapping in diagonals for array in mapping.values()
+            ),
+            "transfer_map_bytes": transfer_bytes["map_bytes"],
+            "transfer_phase_bytes": transfer_bytes["phase_bytes"],
+            "transfer_batch_index_bytes": transfer_bytes["batch_index_bytes"],
+        },
+    }
 
 
 def _group_leaves_by_occupancy(partition: MLFMMPartition) -> tuple[tuple[MLFMMBox, ...], ...]:
@@ -1218,64 +1012,14 @@ def _group_leaves_by_occupancy(partition: MLFMMPartition) -> tuple[tuple[MLFMMBo
     return tuple(tuple(grouped[occupancy]) for occupancy in sorted(grouped))
 
 
-def _build_numpy_leaf_apply_groups_dense(
+def _build_leaf_apply_groups(
     *,
-    lmax: int,
-    box_order: int,
-    k: complex,
-    positions: np.ndarray,
-    partition: MLFMMPartition,
-    radial_lut: RadialLUT | None,
-    dtype: np.dtype,
-) -> tuple[MLFMMLeafApplyGroup, ...]:
-    """Build grouped dense leaf operators for the NumPy repeated-apply path."""
-
-    positions_arr = np.asarray(positions, dtype=float).reshape(-1, 3)
-    nmodes_in = int(n_modes(int(lmax)))
-    groups: list[MLFMMLeafApplyGroup] = []
-    for leaves in _group_leaves_by_occupancy(partition):
-        occupancy = int(leaves[0].particle_indices.size)
-        leaf_ids = np.asarray([int(leaf.id) for leaf in leaves], dtype=np.int64)
-        particle_indices = np.empty((len(leaves), occupancy), dtype=np.int64)
-        aggregation = np.empty(
-            (len(leaves), int(n_modes(int(box_order))), occupancy * nmodes_in),
-            dtype=np.dtype(dtype),
-        )
-        for local_idx, leaf in enumerate(leaves):
-            particle_idx = np.asarray(leaf.particle_indices, dtype=np.int64).reshape(-1)
-            particle_indices[local_idx] = particle_idx
-            agg_blocks = _leaf_translation_blocks_from_pair_deltas(
-                lmax_out=int(box_order),
-                lmax_in=int(lmax),
-                k=k,
-                pair_deltas=np.asarray(leaf.center, dtype=float) - positions_arr[particle_idx],
-                radial_lut=radial_lut,
-                dtype=np.dtype(dtype),
-            )
-            aggregation[local_idx] = np.hstack(tuple(agg_blocks)).astype(dtype, copy=False)
-        groups.append(
-            MLFMMLeafApplyGroup(
-                occupancy=occupancy,
-                nmodes=nmodes_in,
-                leaf_ids=leaf_ids,
-                particle_indices=particle_indices,
-                aggregation=np.ascontiguousarray(aggregation, dtype=dtype),
-                pair_deltas=None,
-            )
-        )
-    return tuple(groups)
-
-
-def _build_numpy_leaf_apply_groups_otf(
-    *,
-    lmax: int,
     positions: np.ndarray,
     partition: MLFMMPartition,
 ) -> tuple[MLFMMLeafApplyGroup, ...]:
-    """Build compact grouped leaf metadata for NumPy on-the-fly apply."""
+    """Group immutable leaf membership and physical centre displacements."""
 
     positions_arr = np.asarray(positions, dtype=float).reshape(-1, 3)
-    nmodes_in = int(n_modes(int(lmax)))
     groups: list[MLFMMLeafApplyGroup] = []
     for leaves in _group_leaves_by_occupancy(partition):
         occupancy = int(leaves[0].particle_indices.size)
@@ -1289,258 +1033,97 @@ def _build_numpy_leaf_apply_groups_otf(
                 np.asarray(leaf.center, dtype=np.float64).reshape(1, 3)
                 - positions_arr[particle_idx]
             )
+        for array in (leaf_ids, particle_indices, pair_deltas):
+            array.flags.writeable = False
         groups.append(
             MLFMMLeafApplyGroup(
                 occupancy=occupancy,
-                nmodes=nmodes_in,
                 leaf_ids=leaf_ids,
                 particle_indices=particle_indices,
-                aggregation=None,
                 pair_deltas=np.ascontiguousarray(pair_deltas, dtype=np.float64),
             )
         )
     return tuple(groups)
 
 
-@cache
-def _leaf_regular_translation_projection(
-    lmax_out: int, lmax_in: int
-) -> tuple[scipy.sparse.csr_matrix, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Map regular angular/radial moments directly to rectangular mode pairs."""
-    full_order = max(lmax_out, lmax_in)
-    out_modes = np.asarray(_mode_indices_within_larger_lmax(lmax_out, full_order), dtype=np.int32)
-    in_modes = np.asarray(_mode_indices_within_larger_lmax(lmax_in, full_order), dtype=np.int32)
-    real, imag, offsets, starts, counts, m_out, m_in = rectangular_translation_data(
-        full_order=full_order,
-        out_mode_indices=out_modes,
-        in_mode_indices=in_modes,
-        out_dtype=np.dtype(np.complex128),
-    )
-    delta_m = (m_in[None, :] - m_out[:, None]).reshape(-1)
-    # Only parity-admissible p terms are stored. Zero-length mode pairs keep
-    # equal CSR pointers, without acquiring a neighbouring pair's coefficient.
-    degrees = np.repeat(starts, counts) + 2 * (np.arange(len(real)) - np.repeat(offsets, counts))
-    orders = np.repeat(np.abs(delta_m), counts)
-    columns = degrees * (degrees + 1) // 2 + orders
-    degree, order = np.tril_indices(2 * full_order + 1)
-    projection = scipy.sparse.csr_matrix(
-        (real + 1j * imag, columns, np.r_[offsets, len(real)]),
-        shape=(len(delta_m), len(degree)),
-    )
-    return projection, delta_m, degree, order, out_modes, in_modes
+def _particle_states(x: np.ndarray, n_particles: int, source_order: int) -> np.ndarray:
+    """View particle coefficients with an explicit RHS axis."""
+    nm = n_modes(source_order)
+    values = np.asarray(x)
+    if values.size % (n_particles * nm):
+        raise ValueError("Coefficient shape does not match the prepared particles and degree.")
+    return values.reshape(n_particles, nm, -1)
 
 
-def clear_caches() -> None:
-    """Release process-global MLFMM regular-translation projections."""
-    _leaf_regular_translation_projection.cache_clear()
+def _flatten_coupling_result(values: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Keep the coupling vector/matrix protocol while allowing particle-shaped inputs."""
+    source = np.asarray(x)
+    if source.ndim == 2 and source.shape[0] == values.shape[0] * values.shape[1]:
+        return values.reshape(source.shape)
+    if source.ndim == 3:
+        return values.reshape(source.shape)
+    return values.reshape(-1)
 
 
-def _leaf_translation_blocks_from_pair_deltas(
+def _aggregate_leaf_directions(
     *,
-    lmax_out: int,
-    lmax_in: int,
-    k: complex,
-    pair_deltas: np.ndarray,
-    radial_lut: RadialLUT | None,
-    dtype: np.dtype,
-) -> np.ndarray:
-    """Build regular rectangular blocks without a square high-order ab5 table.
-
-    CPU and CUDA share the same compact coefficients. Geometry, normalized
-    Legendre values and radial samples retain the reference complex128 path
-    before the requested final storage cast.
-    """
-    lmax_out, lmax_in = int(lmax_out), int(lmax_in)
-    pair_rows = np.asarray(pair_deltas, dtype=float).reshape(-1, 3)
-    full_order = max(lmax_out, lmax_in)
-    projection, delta_m, degrees, orders, out_modes, in_modes = (
-        _leaf_regular_translation_projection(lmax_out, lmax_in)
-    )
-    lut = radial_lut
-    if lut is not None and lut.lmax < full_order:
-        lut = _rectangular_radial_lut_from_base(
-            full_order, lut.k, float(lut.r_grid[-1]), lut.dr, lut.dtype.str
-        )
-    blocks = np.empty((len(pair_rows), len(out_modes), len(in_modes)), dtype=dtype)
-    for index, delta in enumerate(pair_rows):
-        radius = float(np.linalg.norm(delta))
-        if radius == 0:
-            blocks[index] = out_modes[:, None] == in_modes[None, :]
-            continue
-        ct = float(delta[2] / radius)
-        st = np.sqrt(max(0.0, 1.0 - ct * ct))
-        phi = float(np.arctan2(delta[1], delta[0]))
-        radial = _translation_radial_values(
-            full_order,
-            k,
-            radius,
-            out_dtype=np.dtype(np.complex128),
-            family="interior",
-            radial_lut=lut,
-        )
-        legendre = legendre_normalized_trigon_scalar(ct, st, 2 * full_order)
-        moments = legendre[degrees, orders] * radial[degrees]
-        values = projection @ moments
-        values *= np.exp(1j * phi * delta_m)
-        blocks[index] = values.reshape(len(out_modes), len(in_modes))
-    return blocks
-
-
-def _apply_reflection_to_channel_batches(
-    channel_batches: np.ndarray,
-    permutation: np.ndarray,
-) -> np.ndarray:
-    """Apply the sampled physical reflection permutation to batched directional channels."""
-
-    perm = np.asarray(permutation, dtype=np.int64).reshape(-1)
-    arr = np.asarray(channel_batches)
-    if arr.shape[-1] != perm.size:
-        raise ValueError(
-            f"directional channel size {arr.shape[-1]} does not match permutation {perm.size}."
-        )
-    return np.asarray(np.take(arr, perm, axis=-1), dtype=arr.dtype)
-
-
-def _leaf_box_states_from_dense_maps(
-    *,
-    lmax: int,
-    positions: np.ndarray,
-    x: np.ndarray,
-    partition: MLFMMPartition,
-    aggregation: tuple[np.ndarray, ...],
-    dtype: np.dtype,
-    adjoint: bool = False,
-) -> np.ndarray:
-    """Aggregate particle outgoing coefficients into one box state per occupied leaf."""
-
-    nm = n_modes(int(lmax))
-    arr = np.asarray(x, dtype=dtype).reshape(np.asarray(positions).shape[0], nm)
-    box_nm = aggregation[0].shape[1 if adjoint else 0]
-    states = np.zeros((len(partition.leaves), box_nm), dtype=dtype)
-    for leaf in partition.leaves:
-        coeffs = arr[leaf.particle_indices].reshape(-1)
-        matrix = aggregation[int(leaf.id)]
-        states[int(leaf.id)] = (matrix.conj().T if adjoint else matrix) @ coeffs
-    return states
-
-
-def _aggregate_leaf_box_states(
-    *,
-    lmax: int,
-    box_order: int,
     k: complex,
     x: np.ndarray,
-    leaf_groups: tuple[MLFMMLeafApplyGroup, ...],
-    n_leaves: int,
-    radial_lut: RadialLUT | None,
-    dtype: np.dtype,
-    adjoint_receive: bool = False,
+    operators: MLFMMSingleLevelOperators | MLFMMMultilevelOperators,
 ) -> np.ndarray:
-    """Aggregate particle coefficients into grouped leaf box states."""
-
-    nm = int(n_modes(int(lmax)))
-    box_nm = int(n_modes(int(box_order)))
-    arr = np.asarray(x, dtype=dtype).reshape(-1, nm)
-    reverse = adjoint_receive and k.imag != 0
-    if reverse:
-        arr = np.conjugate(arr[:, mode_reverse_m_indices(lmax)])
-    states = np.zeros((int(n_leaves), box_nm), dtype=dtype)
-    for group in leaf_groups:
-        coeffs = arr[np.asarray(group.particle_indices, dtype=np.int64)]
-        if group.aggregation is not None:
-            coeffs_flat = coeffs.reshape(coeffs.shape[0], -1)
-            states[np.asarray(group.leaf_ids, dtype=np.int64)] = np.einsum(
-                "gmn,gn->gm",
-                np.asarray(group.aggregation, dtype=dtype),
-                coeffs_flat,
-                optimize=True,
+    n_particles = sum(group.particle_indices.size for group in operators.leaf_groups)
+    states = _particle_states(
+        np.asarray(x, dtype=np.complex128), n_particles, operators.source_order
+    )
+    grid = (
+        operators.grid
+        if isinstance(operators, MLFMMSingleLevelOperators)
+        else operators.levels[operators.leaf_level].grid
+    )
+    # Canonical occupancy groups cover every leaf exactly once.
+    result = np.empty(
+        (len(operators.partition.leaves), 2, len(grid.directions), states.shape[-1]),
+        dtype=np.complex128,
+    )
+    for group in operators.leaf_groups:
+        for row, leaf_id in enumerate(group.leaf_ids):
+            result[leaf_id] = emit_particle_directions(
+                states[group.particle_indices[row]],
+                group.pair_deltas[row],
+                operators.particle_basis,
+                grid.directions,
+                k=k,
             )
-            continue
-        if group.pair_deltas is None:
-            raise RuntimeError(
-                "Internal error: grouped NumPy leaf apply is missing translation data."
-            )
-        pair_blocks = _leaf_translation_blocks_from_pair_deltas(
-            lmax_out=int(box_order),
-            lmax_in=int(lmax),
-            k=k,
-            pair_deltas=group.pair_deltas,
-            radial_lut=radial_lut,
-            dtype=np.dtype(dtype),
-        ).reshape(coeffs.shape[0], int(group.occupancy), box_nm, nm)
-        states[np.asarray(group.leaf_ids, dtype=np.int64)] = np.einsum(
-            "gqmn,gqn->gm",
-            pair_blocks,
-            coeffs,
-            optimize=True,
-        )
-    return np.conjugate(states[:, mode_reverse_m_indices(box_order)]) if reverse else states
+    return result
 
 
-def _receive_leaf_boxes_to_particles(
+def _receive_leaf_directions(
     *,
-    lmax: int,
-    box_order: int,
     k: complex,
-    n_particles: int,
-    incoming_box: np.ndarray,
-    leaf_groups: tuple[MLFMMLeafApplyGroup, ...],
-    radial_lut: RadialLUT | None,
-    dtype: np.dtype,
-    adjoint_aggregation: bool = False,
+    incoming: np.ndarray,
+    operators: MLFMMSingleLevelOperators | MLFMMMultilevelOperators,
 ) -> np.ndarray:
-    """Apply regular reception or the true Hermitian adjoint of aggregation."""
-
-    nm = int(n_modes(int(lmax)))
-    box_nm = int(n_modes(int(box_order)))
-    y_far = np.zeros((int(n_particles), nm), dtype=dtype)
-    incoming = np.asarray(incoming_box, dtype=dtype).reshape(-1, box_nm)
-    use_adjoint = adjoint_aggregation or k.imag == 0
-    if not use_adjoint:
-        incoming = incoming[:, mode_reverse_m_indices(box_order)]
-    for group in leaf_groups:
-        leaf_ids = np.asarray(group.leaf_ids, dtype=np.int64)
-        particle_indices = np.asarray(group.particle_indices, dtype=np.int64)
-        if group.aggregation is not None:
-            # Reuse one aggregation tensor: real-k reception and true adjoints
-            # use G^H; complex-k reception uses J*G.T*J without a second tensor.
-            contribution = np.einsum(
-                "gmb,gb->gm",
-                np.swapaxes(np.asarray(group.aggregation, dtype=dtype), 1, 2),
-                np.conjugate(incoming[leaf_ids]) if use_adjoint else incoming[leaf_ids],
-                optimize=True,
+    n_particles = sum(group.particle_indices.size for group in operators.leaf_groups)
+    grid = (
+        operators.grid
+        if isinstance(operators, MLFMMSingleLevelOperators)
+        else operators.levels[operators.leaf_level].grid
+    )
+    # Every particle belongs to one leaf and receives a complete coefficient row.
+    result = np.empty(
+        (n_particles, n_modes(operators.source_order), incoming.shape[-1]), dtype=np.complex128
+    )
+    for group in operators.leaf_groups:
+        for row, leaf_id in enumerate(group.leaf_ids):
+            result[group.particle_indices[row]] = receive_particle_directions(
+                incoming,
+                group.pair_deltas[row],
+                np.full(group.occupancy, leaf_id),
+                operators.particle_basis,
+                grid.directions,
+                k=k,
             )
-            if use_adjoint:
-                np.conjugate(contribution, out=contribution)
-            contribution = contribution.reshape(particle_indices.shape[0], int(group.occupancy), nm)
-            if not use_adjoint:
-                contribution = contribution[..., mode_reverse_m_indices(lmax)]
-            y_far[particle_indices] += contribution
-            continue
-        if group.pair_deltas is None:
-            raise RuntimeError(
-                "Internal error: grouped NumPy leaf receive is missing translation data."
-            )
-        pair_blocks = _leaf_translation_blocks_from_pair_deltas(
-            lmax_out=int(box_order),
-            lmax_in=int(lmax),
-            k=k,
-            pair_deltas=group.pair_deltas,
-            radial_lut=radial_lut,
-            dtype=np.dtype(dtype),
-        ).reshape(particle_indices.shape[0], int(group.occupancy), box_nm, nm)
-        contribution = np.einsum(
-            "gqmn,gm->gqn",
-            pair_blocks,
-            np.conjugate(incoming[leaf_ids]) if use_adjoint else incoming[leaf_ids],
-            optimize=True,
-        )
-        if use_adjoint:
-            np.conjugate(contribution, out=contribution)
-        else:
-            contribution = contribution[..., mode_reverse_m_indices(lmax)]
-        y_far[particle_indices] += contribution
-    return y_far
+    return result
 
 
 def _exact_leaf_near_apply(
@@ -1556,8 +1139,7 @@ def _exact_leaf_near_apply(
 ) -> np.ndarray:
     """Apply exact interactions for leaf-near particle pairs only."""
 
-    nm = n_modes(int(lmax))
-    arr = np.asarray(x, dtype=dtype).reshape(np.asarray(positions).shape[0], nm)
+    arr = _particle_states(np.asarray(x, dtype=dtype), np.asarray(positions).shape[0], lmax)
     y = np.zeros_like(arr, dtype=dtype)
     ab5 = translation_ab5_table(int(lmax), dtype=np.complex128)
     for a, b in partition.leaf_near_pairs:
@@ -1610,7 +1192,7 @@ def _exact_leaf_near_apply(
                         block_cache[key_ji] = wji
                 y[int(i)] += np.asarray(wij, dtype=dtype) @ arr[int(j)]
                 y[int(j)] += np.asarray(wji, dtype=dtype) @ arr[int(i)]
-    return y.reshape(-1)
+    return _flatten_coupling_result(y, x)
 
 
 def _exact_leaf_near_adjoint_apply(
@@ -1626,8 +1208,7 @@ def _exact_leaf_near_adjoint_apply(
 ) -> np.ndarray:
     """Apply the Hermitian adjoint of the exact leaf-near interactions."""
 
-    nm = n_modes(int(lmax))
-    arr = np.asarray(x, dtype=dtype).reshape(np.asarray(positions).shape[0], nm)
+    arr = _particle_states(np.asarray(x, dtype=dtype), np.asarray(positions).shape[0], lmax)
     arr_conj = np.conjugate(arr)
     y = np.zeros_like(arr, dtype=dtype)
     ab5 = translation_ab5_table(int(lmax), dtype=np.complex128)
@@ -1662,7 +1243,7 @@ def _exact_leaf_near_adjoint_apply(
                 if int(a) != int(b):
                     wji = block(int(j), int(i))
                     y[int(i)] += np.conjugate(wji.T @ arr_conj[int(j)])
-    return y.reshape(-1)
+    return _flatten_coupling_result(y, x)
 
 
 def _populate_exact_leaf_near_cache(
@@ -1726,178 +1307,86 @@ def build_single_level_mlfmm_operators(
     k: complex,
     positions: np.ndarray,
     partition: MLFMMPartition,
-    radial_lut: RadialLUT | None = None,
-    box_order: int | None = None,
-    minimum_box_order: int | None = None,
+    minimum_grid_order: int | None = None,
     translator_order: int | None = None,
     accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL,
     order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE,
     angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR,
     dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
-    leaf_map_backend: Literal["numpy", "cupy"] = "numpy",
-    build_leaf_maps: bool = True,
 ) -> MLFMMSingleLevelOperators:
-    """Build the sampled single-level HF far operator over one occupied leaf level.
-
-    NumPy keeps grouped reusable leaf work units by default and can switch to
-    a compact on-the-fly leaf path when `build_leaf_maps=False`. Relative-
-    offset keyed sampled translators remain shared across all occupied leaves
-    at the resolved depth.
-    """
-
+    """Prepare direct particle boundaries and sampled leaf-level translation."""
     if not partition.leaves:
         raise ValueError("single-level MLFMM requires at least one occupied leaf.")
-    leaf_half_size = float(partition.leaves[0].half_size)
-    shared_box_order = (
-        box_order_rokhlin_like(
-            particle_lmax=int(lmax),
+    half_size = float(partition.leaves[0].half_size)
+    order = (
+        translation_order_rokhlin_like(
+            particle_lmax=lmax,
             k=k,
-            box_half_size=leaf_half_size,
-            accuracy=int(accuracy_level),
-            additive=int(order_additive),
+            box_half_size=half_size,
+            accuracy=accuracy_level,
+            additive=order_additive,
         )
-        if box_order is None
-        else int(box_order)
+        if translator_order is None
+        else int(translator_order)
     )
-    if minimum_box_order is not None:
-        shared_box_order = max(shared_box_order, int(minimum_box_order))
-    shared_translator_order = (
-        int(shared_box_order) if translator_order is None else int(translator_order)
-    )
-    shared_grid_order = _angular_grid_order(
-        max(int(shared_box_order), int(shared_translator_order)), angular_grid_factor
-    )
-    out_dtype = np.dtype(dtype)
-    aggregation: tuple[np.ndarray, ...]
-    receive: tuple[np.ndarray, ...]
-    backend = str(leaf_map_backend).strip().lower()
-    directional = structured_directional_transforms(
-        int(shared_box_order), grid_order=int(shared_grid_order)
-    )
-    leaf_cell_coords = _leaf_cell_coords(partition)
-    far_offset_batches = _leaf_offset_batches(partition, leaf_cell_coords)
-    offset_diagonals: dict[tuple[int, int, int], np.ndarray] = {}
-    for offset in far_offset_batches:
-        delta = _offset_delta_from_half_size(leaf_half_size, offset)
-        offset_diagonals[offset] = _sampled_rokhlin_translator(
-            delta,
+    # Requested receiving degree raises the representation floor as in the
+    # ordinary source boundary; it is not truncated to the solved degree.
+    minimum = 0 if minimum_grid_order is None else int(minimum_grid_order)
+    if translator_order is None:
+        order = max(order, minimum)
+    grid_order = _angular_grid_order(max(lmax, order, minimum), angular_grid_factor)
+    grid = directional_grid(grid_order)
+    leaf_coords = _leaf_cell_coords(partition)
+    batches = _leaf_offset_batches(partition, leaf_coords)
+    diagonals = {
+        offset: _sampled_rokhlin_translator(
+            _offset_delta_from_half_size(half_size, offset),
             k=complex(k),
-            truncation_order=int(shared_translator_order),
-            directions=directional.grid.directions,
-            weights=directional.grid.weights,
-            dtype=out_dtype,
+            truncation_order=order,
+            directions=grid.directions,
+            weights=grid.weights,
+            dtype=np.dtype(dtype),
         )
-    if backend == "numpy":
-        if bool(build_leaf_maps):
-            leaf_groups = _build_numpy_leaf_apply_groups_dense(
-                lmax=int(lmax),
-                box_order=int(shared_box_order),
-                k=k,
-                positions=np.asarray(positions, dtype=float),
-                partition=partition,
-                radial_lut=radial_lut,
-                dtype=out_dtype,
-            )
-            leaf_apply_mode: MLFMMLeafApplyMode = "dense"
-        else:
-            leaf_groups = _build_numpy_leaf_apply_groups_otf(
-                lmax=int(lmax),
-                positions=np.asarray(positions, dtype=float),
-                partition=partition,
-            )
-            leaf_apply_mode = "on_the_fly"
-        aggregation = tuple()
-        receive = tuple()
-    elif bool(build_leaf_maps):
-        aggregation, receive = _build_leaf_box_maps(
-            lmax=int(lmax),
-            box_order=int(shared_box_order),
-            k=k,
-            positions=np.asarray(positions, dtype=float),
-            partition=partition,
-            radial_lut=radial_lut,
-            dtype=out_dtype,
-            leaf_map_backend=leaf_map_backend,
-        )
-        leaf_groups = tuple()
-        leaf_apply_mode = "dense"
-    else:
-        aggregation = tuple()
-        receive = tuple()
-        leaf_groups = tuple()
-        leaf_apply_mode = "on_the_fly"
+        for offset in batches
+    }
+    _, basis = sampled_particle_basis(lmax, grid_order)
     return MLFMMSingleLevelOperators(
         partition=partition,
-        box_order=int(shared_box_order),
-        translator_order=int(shared_translator_order),
-        grid_order=int(shared_grid_order),
-        directional=directional,
-        leaf_cell_coords=leaf_cell_coords,
-        far_offset_batches=far_offset_batches,
-        offset_diagonals=offset_diagonals,
-        aggregation=aggregation,
-        receive=receive,
-        leaf_groups=leaf_groups,
-        leaf_apply_mode=leaf_apply_mode,
+        source_order=lmax,
+        translator_order=order,
+        grid_order=grid_order,
+        grid=grid,
+        particle_basis=basis,
+        leaf_cell_coords=leaf_coords,
+        far_offset_batches=batches,
+        offset_diagonals=diagonals,
+        leaf_groups=_build_leaf_apply_groups(positions=positions, partition=partition),
     )
 
 
-def _single_level_incoming_box(
+def _single_level_translate(
+    values: np.ndarray, operators: MLFMMSingleLevelOperators, *, adjoint: bool = False
+) -> np.ndarray:
+    result = np.zeros_like(values)
+    for offset, (source, target) in operators.far_offset_batches.items():
+        diagonal = operators.offset_diagonals[offset]
+        if adjoint:
+            source, target = target, source
+            diagonal = diagonal.conj()
+        np.add.at(result, target, values[source] * diagonal[None, None, :, None])
+    return result
+
+
+def _single_level_incoming_directions(
     *,
-    lmax: int,
     k: complex,
-    positions: np.ndarray,
     x: np.ndarray,
     operators: MLFMMSingleLevelOperators,
-    radial_lut: RadialLUT | None,
-    far_out_dtype: np.dtype,
+    far_out_dtype: np.dtype = COMPLEX128_DTYPE,
 ) -> np.ndarray:
-    """Propagate solved-order outgoing coefficients to regular leaf box states."""
-    if operators.leaf_groups:
-        leaf_states = _aggregate_leaf_box_states(
-            lmax=int(lmax),
-            box_order=int(operators.box_order),
-            k=k,
-            x=np.asarray(x, dtype=far_out_dtype),
-            leaf_groups=operators.leaf_groups,
-            n_leaves=len(operators.partition.leaves),
-            radial_lut=radial_lut,
-            dtype=far_out_dtype,
-        )
-    else:
-        leaf_states = _leaf_box_states_from_dense_maps(
-            lmax=int(lmax),
-            positions=np.asarray(positions, dtype=float),
-            x=np.asarray(x, dtype=far_out_dtype),
-            partition=operators.partition,
-            aggregation=operators.aggregation,
-            dtype=far_out_dtype,
-        )
-    ndir = int(operators.directional.grid.directions.shape[0])
-    outgoing = np.zeros(
-        (len(operators.partition.leaves), _SAMPLED_DIRECTIONAL_CHANNELS, ndir),
-        dtype=far_out_dtype,
-    )
-    for leaf_id, box_state in enumerate(leaf_states):
-        channels = box_outgoing_to_directional(operators.directional, box_state)
-        for chan_idx, channel in enumerate(channels):
-            outgoing[leaf_id, chan_idx] = np.asarray(channel, dtype=far_out_dtype)
-
-    incoming = np.zeros_like(outgoing, dtype=far_out_dtype)
-    for offset, (src_idx, dst_idx) in operators.far_offset_batches.items():
-        translated = outgoing[src_idx] * operators.offset_diagonals[offset][None, None, :]
-        np.add.at(incoming, dst_idx, translated)
-
-    box_nm = n_modes(int(operators.box_order))
-    incoming_box = np.zeros((len(operators.partition.leaves), box_nm), dtype=far_out_dtype)
-    for leaf_id in range(len(operators.partition.leaves)):
-        incoming_box[leaf_id] = directional_to_box_regular(
-            operators.directional,
-            incoming[leaf_id, 0],
-            incoming[leaf_id, 1],
-        )
-
-    return incoming_box
+    """Return weighted physical incoming leaf channels, with an explicit RHS axis."""
+    outgoing = _aggregate_leaf_directions(k=k, x=x, operators=operators)
+    return np.asarray(_single_level_translate(outgoing, operators), dtype=far_out_dtype)
 
 
 def apply_single_level_mlfmm(
@@ -1913,61 +1402,29 @@ def apply_single_level_mlfmm(
     far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
     block_cache: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply exact leaf-near interactions and sampled single-level far interactions.
-
-    The return value keeps the exact near contribution separate from the
-    sampled far contribution so diagnostics can compare each piece directly
-    against pairwise references.
-    """
-
-    out_dtype = np.dtype(dtype)
-    if not operators.leaf_groups and (
-        len(operators.aggregation) == 0 or len(operators.receive) == 0
-    ):
-        raise RuntimeError(
-            "single-level MLFMM operators are missing reusable leaf apply data. "
-            "This operator was likely prepared for CuPy host-cache conversion only."
-        )
-    near_out_dtype = np.dtype(out_dtype if near_dtype is None else near_dtype)
-    far_out_dtype = np.dtype(out_dtype if far_dtype is None else far_dtype)
+    """Apply exact leaf-near interactions and sampled single-level far interactions."""
+    near_out_dtype = np.dtype(dtype if near_dtype is None else near_dtype)
+    far_out_dtype = np.dtype(dtype if far_dtype is None else far_dtype)
     y_near = _exact_leaf_near_apply(
-        lmax=int(lmax),
+        lmax=lmax,
         k=k,
-        positions=np.asarray(positions, dtype=float),
-        x=np.asarray(x, dtype=near_out_dtype),
+        positions=positions,
+        x=x,
         partition=operators.partition,
         radial_lut=radial_lut,
         dtype=near_out_dtype,
         block_cache=block_cache,
     )
-    incoming_box = _single_level_incoming_box(
-        lmax=int(lmax),
+    incoming = _single_level_incoming_directions(
         k=k,
-        positions=np.asarray(positions, dtype=float),
         x=x,
         operators=operators,
-        radial_lut=radial_lut,
         far_out_dtype=far_out_dtype,
     )
-    if operators.leaf_groups:
-        y_far = _receive_leaf_boxes_to_particles(
-            lmax=int(lmax),
-            box_order=int(operators.box_order),
-            k=k,
-            n_particles=np.asarray(positions).shape[0],
-            incoming_box=incoming_box,
-            leaf_groups=operators.leaf_groups,
-            radial_lut=radial_lut,
-            dtype=far_out_dtype,
-        )
-    else:
-        nm = n_modes(int(lmax))
-        ns = np.asarray(positions).shape[0]
-        y_far = np.zeros((ns, nm), dtype=far_out_dtype)
-        for leaf in operators.partition.leaves:
-            contribution = operators.receive[int(leaf.id)] @ incoming_box[int(leaf.id)]
-            y_far[leaf.particle_indices] += contribution.reshape(leaf.particle_indices.size, nm)
-    return y_near.reshape(-1), y_far.reshape(-1)
+    y_far = _receive_leaf_directions(
+        k=complex(k).conjugate(), incoming=incoming, operators=operators
+    )
+    return y_near, np.asarray(_flatten_coupling_result(y_far, x), dtype=far_out_dtype)
 
 
 def build_multilevel_mlfmm_operators(
@@ -1976,16 +1433,12 @@ def build_multilevel_mlfmm_operators(
     k: complex,
     positions: np.ndarray,
     partition: MLFMMPartition,
-    radial_lut: RadialLUT | None = None,
-    box_order: int | None = None,
-    minimum_box_order: int | None = None,
+    translator_order: int | None = None,
+    minimum_grid_order: int | None = None,
     accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL,
     order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE,
-    interpolation_half_width: int = _DEFAULT_MLFMM_INTERPOLATION_HALF_WIDTH,
     angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR,
     dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
-    leaf_map_backend: Literal["numpy", "cupy"] = "numpy",
-    build_leaf_maps: bool = True,
     show_progress: bool = False,
 ) -> MLFMMMultilevelOperators:
     """Build multilevel sampled HF operators over occupied boxes only.
@@ -2073,22 +1526,28 @@ def build_multilevel_mlfmm_operators(
             )
 
         half_size = float(partition.root_half_size) / float(1 << level)
-        level_box_order = (
-            box_order_rokhlin_like(
-                particle_lmax=int(lmax),
-                k=k,
-                box_half_size=half_size,
-                accuracy=int(accuracy_level),
-                additive=int(order_additive),
+        active = hf_start_level <= level <= hf_end_level
+        if active:
+            level_order = (
+                translation_order_rokhlin_like(
+                    particle_lmax=int(lmax),
+                    k=k,
+                    box_half_size=half_size,
+                    accuracy=int(accuracy_level),
+                    additive=int(order_additive),
+                )
+                if translator_order is None
+                else int(translator_order)
             )
-            if box_order is None
-            else int(box_order)
-        )
-        if minimum_box_order is not None:
-            level_box_order = max(level_box_order, int(minimum_box_order))
-        level_grid_order = _angular_grid_order(level_box_order, angular_grid_factor)
-        # Only the leaf boundary converts between SVWFs and directional samples.
-        grid = directional_grid(level_grid_order if hf_start_level <= level <= hf_end_level else 1)
+            minimum = 0 if minimum_grid_order is None else int(minimum_grid_order)
+            if translator_order is None:
+                level_order = max(level_order, minimum)
+            level_grid_order = _angular_grid_order(
+                max(lmax, level_order, minimum), angular_grid_factor
+            )
+        else:
+            level_order, level_grid_order = 0, 1
+        grid = directional_grid(level_grid_order)
         if level == 0:
             far_offset_batches = {}
         else:
@@ -2105,14 +1564,14 @@ def build_multilevel_mlfmm_operators(
         if hf_start_level <= level <= hf_end_level:
             if level_progress is not None:
                 level_progress.set_postfix_str(
-                    f"L{level}: translators order={level_box_order} offsets={len(far_offset_batches)}",
+                    f"L{level}: translators order={level_order} offsets={len(far_offset_batches)}",
                     refresh=True,
                 )
             offset_diagonals = {
                 offset: _sampled_rokhlin_translator(
                     _offset_delta_from_half_size(half_size, offset),
                     k=complex(k),
-                    truncation_order=int(level_box_order),
+                    truncation_order=int(level_order),
                     directions=grid.directions,
                     weights=grid.weights,
                     dtype=out_dtype,
@@ -2133,8 +1592,7 @@ def build_multilevel_mlfmm_operators(
                 ),
                 parent_indices=parent_indices,
                 children=children,
-                box_order=int(level_box_order),
-                translator_order=int(level_box_order),
+                translator_order=int(level_order),
                 grid_order=level_grid_order,
                 grid=grid,
                 far_offset_batches=far_offset_batches
@@ -2149,16 +1607,11 @@ def build_multilevel_mlfmm_operators(
         parent_level = child_level - 1
         child = levels[child_level]
         parent = levels[parent_level]
-        interpolation = directional_interpolation(
+        interpolation = directional_transfer(
             child.grid_order,
             parent.grid_order,
-            stencil_half_width=interpolation_half_width,
         )
-        anterpolation = directional_anterpolation(
-            child.grid_order,
-            parent.grid_order,
-            stencil_half_width=interpolation_half_width,
-        )
+        anterpolation = interpolation.transpose()
         grouped: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
         for child_idx, parent_idx in enumerate(child.parent_indices):
             shift = (
@@ -2201,467 +1654,86 @@ def build_multilevel_mlfmm_operators(
             )
         )
 
-    backend = str(leaf_map_backend).strip().lower()
-    aggregation: tuple[np.ndarray, ...]
-    receive: tuple[np.ndarray, ...]
-    if backend == "numpy":
-        if bool(build_leaf_maps):
-            leaf_groups = _build_numpy_leaf_apply_groups_dense(
-                lmax=int(lmax),
-                box_order=int(levels[leaf_level].box_order),
-                k=k,
-                positions=np.asarray(positions, dtype=float),
-                partition=partition,
-                radial_lut=radial_lut,
-                dtype=out_dtype,
-            )
-            leaf_apply_mode: MLFMMLeafApplyMode = "dense"
-        else:
-            leaf_groups = _build_numpy_leaf_apply_groups_otf(
-                lmax=int(lmax),
-                positions=np.asarray(positions, dtype=float),
-                partition=partition,
-            )
-            leaf_apply_mode = "on_the_fly"
-        aggregation = tuple()
-        receive = tuple()
-    elif bool(build_leaf_maps):
-        aggregation, receive = _build_leaf_box_maps(
-            lmax=int(lmax),
-            box_order=int(levels[leaf_level].box_order),
-            k=k,
-            positions=np.asarray(positions, dtype=float),
-            partition=partition,
-            radial_lut=radial_lut,
-            dtype=out_dtype,
-            leaf_map_backend=leaf_map_backend,
-        )
-        leaf_groups = tuple()
-        leaf_apply_mode = "dense"
-    else:
-        aggregation = tuple()
-        receive = tuple()
-        leaf_groups = tuple()
-        leaf_apply_mode = "on_the_fly"
+    _, particle_basis = sampled_particle_basis(lmax, levels[leaf_level].grid_order)
     return MLFMMMultilevelOperators(
         partition=partition,
+        source_order=lmax,
         levels=tuple(levels),
-        leaf_directional=structured_directional_transforms(
-            levels[leaf_level].box_order, grid_order=levels[leaf_level].grid_order
-        ),
+        particle_basis=particle_basis,
         transfers=tuple(transfers),
         leaf_level=leaf_level,
         hf_start_level=hf_start_level,
         hf_end_level=hf_end_level,
-        aggregation=aggregation,
-        receive=receive,
-        leaf_groups=leaf_groups,
-        leaf_apply_mode=leaf_apply_mode,
+        leaf_groups=_build_leaf_apply_groups(positions=positions, partition=partition),
     )
 
 
-def _apply_linear_map_to_channel_batches(
-    channel_batches: np.ndarray,
-    interpolation: MLFMMDirectionalInterpolation,
+def _propagate_multilevel_directions(
+    leaf_values: np.ndarray, operators: MLFMMMultilevelOperators, *, adjoint: bool = False
 ) -> np.ndarray:
-    """Apply successive sparse angular factors to batched channel samples."""
-    arr = np.asarray(channel_batches)
-    flat = arr.reshape(-1, arr.shape[-1])
-    for factor in interpolation.factors:
-        flat = (factor @ flat.T).T
-    return np.asarray(flat, dtype=arr.dtype).reshape(*arr.shape[:-1], flat.shape[-1])
-
-
-def _apply_linear_map_adjoint_to_channel_batches(
-    channel_batches: np.ndarray,
-    interpolation: MLFMMDirectionalInterpolation,
-) -> np.ndarray:
-    """Apply the Hermitian adjoint of one sparse directional map to batches."""
-
-    arr = np.asarray(channel_batches)
-    flat = arr.reshape(-1, arr.shape[-1])
-    for factor in reversed(interpolation.factors):
-        flat = (factor.T @ flat.T).T
-    return np.asarray(flat, dtype=arr.dtype).reshape(*arr.shape[:-1], flat.shape[-1])
-
-
-def _apply_single_level_mlfmm_adjoint(
-    *,
-    lmax: int,
-    k: complex,
-    positions: np.ndarray,
-    x: np.ndarray,
-    operators: MLFMMSingleLevelOperators,
-    radial_lut: RadialLUT | None,
-    near_dtype: np.dtype,
-    far_dtype: np.dtype,
-    block_cache: dict[tuple[int, int], np.ndarray] | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply the Hermitian adjoint of the single-level sampled MLFMM map."""
-
-    positions_arr = np.asarray(positions, dtype=float)
-    x_arr = np.asarray(x)
-    y_near = _exact_leaf_near_adjoint_apply(
-        lmax=int(lmax),
-        k=k,
-        positions=positions_arr,
-        x=np.asarray(x_arr, dtype=near_dtype),
-        partition=operators.partition,
-        radial_lut=radial_lut,
-        dtype=near_dtype,
-        block_cache=block_cache,
-    )
-    if operators.leaf_groups:
-        leaf_box = _aggregate_leaf_box_states(
-            lmax=int(lmax),
-            box_order=int(operators.box_order),
-            k=k,
-            x=np.asarray(x_arr, dtype=far_dtype),
-            leaf_groups=operators.leaf_groups,
-            n_leaves=len(operators.partition.leaves),
-            adjoint_receive=True,
-            radial_lut=radial_lut,
-            dtype=far_dtype,
-        )
-    else:
-        leaf_box = _leaf_box_states_from_dense_maps(
-            lmax=int(lmax),
-            positions=positions_arr,
-            x=np.asarray(x_arr, dtype=far_dtype),
-            partition=operators.partition,
-            aggregation=operators.receive,
-            adjoint=True,
-            dtype=far_dtype,
-        )
-    ndir = int(operators.directional.grid.directions.shape[0])
-    incoming_adj = np.zeros(
-        (len(operators.partition.leaves), _SAMPLED_DIRECTIONAL_CHANNELS, ndir),
-        dtype=far_dtype,
-    )
-    for leaf_id, state in enumerate(leaf_box):
-        channels = directional_to_box_regular_adjoint(operators.directional, state)
-        for channel_idx, channel in enumerate(channels):
-            incoming_adj[leaf_id, channel_idx] = np.asarray(channel, dtype=far_dtype)
-
-    outgoing_adj = np.zeros_like(incoming_adj, dtype=far_dtype)
-    for offset, (src_idx, dst_idx) in operators.far_offset_batches.items():
-        np.add.at(
-            outgoing_adj,
-            src_idx,
-            incoming_adj[dst_idx] * np.conjugate(operators.offset_diagonals[offset])[None, None, :],
-        )
-    box_nm = n_modes(int(operators.box_order))
-    outgoing_box = np.zeros((len(operators.partition.leaves), box_nm), dtype=far_dtype)
-    for leaf_id in range(len(operators.partition.leaves)):
-        outgoing_box[leaf_id] = box_outgoing_to_directional_adjoint(
-            operators.directional,
-            outgoing_adj[leaf_id, 0],
-            outgoing_adj[leaf_id, 1],
-        )
-    if operators.leaf_groups:
-        y_far = _receive_leaf_boxes_to_particles(
-            lmax=int(lmax),
-            box_order=int(operators.box_order),
-            k=k,
-            n_particles=positions_arr.shape[0],
-            incoming_box=outgoing_box,
-            adjoint_aggregation=True,
-            leaf_groups=operators.leaf_groups,
-            radial_lut=radial_lut,
-            dtype=far_dtype,
-        )
-    else:
-        nm = n_modes(int(lmax))
-        y_far = np.zeros((positions_arr.shape[0], nm), dtype=far_dtype)
-        for leaf in operators.partition.leaves:
-            contribution = operators.aggregation[int(leaf.id)].conj().T @ outgoing_box[int(leaf.id)]
-            y_far[leaf.particle_indices] += contribution.reshape(leaf.particle_indices.size, nm)
-    return y_near.reshape(-1), y_far.reshape(-1)
-
-
-def _apply_multilevel_mlfmm_adjoint(
-    *,
-    lmax: int,
-    k: complex,
-    positions: np.ndarray,
-    x: np.ndarray,
-    operators: MLFMMMultilevelOperators,
-    radial_lut: RadialLUT | None,
-    near_dtype: np.dtype,
-    far_dtype: np.dtype,
-    block_cache: dict[tuple[int, int], np.ndarray] | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply the Hermitian adjoint of the multilevel sampled MLFMM map."""
-
-    positions_arr = np.asarray(positions, dtype=float)
-    x_arr = np.asarray(x)
-    y_near = _exact_leaf_near_adjoint_apply(
-        lmax=int(lmax),
-        k=k,
-        positions=positions_arr,
-        x=np.asarray(x_arr, dtype=near_dtype),
-        partition=operators.partition,
-        radial_lut=radial_lut,
-        dtype=near_dtype,
-        block_cache=block_cache,
-    )
-    leaf_level = int(operators.leaf_level)
-    if operators.leaf_groups:
-        leaf_box = _aggregate_leaf_box_states(
-            lmax=int(lmax),
-            box_order=int(operators.levels[leaf_level].box_order),
-            k=k,
-            x=np.asarray(x_arr, dtype=far_dtype),
-            leaf_groups=operators.leaf_groups,
-            n_leaves=len(operators.partition.leaves),
-            adjoint_receive=True,
-            radial_lut=radial_lut,
-            dtype=far_dtype,
-        )
-    else:
-        leaf_box = _leaf_box_states_from_dense_maps(
-            lmax=int(lmax),
-            positions=positions_arr,
-            x=np.asarray(x_arr, dtype=far_dtype),
-            partition=operators.partition,
-            aggregation=operators.receive,
-            adjoint=True,
-            dtype=far_dtype,
-        )
-    incoming_adj = [
-        np.zeros(
-            (
-                level.coords.shape[0],
-                _SAMPLED_DIRECTIONAL_CHANNELS,
-                level.grid.directions.shape[0],
-            ),
-            dtype=far_dtype,
+    """Apply the sampled hierarchy or its exact algebraic reverse."""
+    values = [
+        leaf_values
+        if level.level == operators.leaf_level
+        else np.zeros(
+            (len(level.coords), 2, len(level.grid.directions), leaf_values.shape[-1]),
+            dtype=np.complex128,
         )
         for level in operators.levels
     ]
-    for leaf_id, state in enumerate(leaf_box):
-        channels = directional_to_box_regular_adjoint(operators.leaf_directional, state)
-        for channel_idx, channel in enumerate(channels):
-            incoming_adj[leaf_level][leaf_id, channel_idx] = np.asarray(channel, dtype=far_dtype)
-
-    # Reverse the forward downward pass (child -> parent adjoint).
+    # For the reverse operator this is the adjoint of forward disaggregation.
     for transfer in reversed(operators.transfers):
-        parent_adj = incoming_adj[int(transfer.parent_level)]
-        child_adj = incoming_adj[int(transfer.child_level)]
-        parent_level = operators.levels[int(transfer.parent_level)]
-        child_level = operators.levels[int(transfer.child_level)]
-        for shift, (child_idx, parent_idx) in transfer.batches_by_shift.items():
-            child_values = child_adj[child_idx]
-            reflected_child = _apply_reflection_to_channel_batches(
-                child_values, child_level.grid.reflection_permutation
+        child = values[transfer.child_level]
+        parent = values[transfer.parent_level]
+        mapping = transfer.anterpolation.transpose() if adjoint else transfer.interpolation
+        for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
+            phase = (
+                transfer.phase_down_by_shift[shift].conj()
+                if adjoint
+                else transfer.phase_up_by_shift[shift]
             )
-            mapped = _apply_linear_map_adjoint_to_channel_batches(
-                reflected_child, transfer.anterpolation
-            )
-            reflected_parent = _apply_reflection_to_channel_batches(
-                mapped, parent_level.grid.reflection_permutation
-            )
-            reflected_parent *= np.conjugate(
-                np.asarray(transfer.phase_down_by_shift[shift], dtype=far_dtype)
-            )[None, None, :]
-            np.add.at(parent_adj, parent_idx, reflected_parent)
-
-    outgoing_adj = [np.zeros_like(values, dtype=far_dtype) for values in incoming_adj]
-    # Reverse same-level translations, from the finest sampled level upward.
-    for level_idx in range(int(operators.hf_end_level), int(operators.hf_start_level) - 1, -1):
+            mapped = apply_directional_transfer(child[child_ids], mapping)
+            mapped *= phase[None, None, :, None]
+            np.add.at(parent, parent_ids, mapped)
+    incoming = [np.zeros_like(value) for value in values]
+    for level_idx in range(operators.hf_start_level, operators.hf_end_level + 1):
         level = operators.levels[level_idx]
-        for offset, (src_idx, dst_idx) in level.far_offset_batches.items():
+        for offset, (source, target) in level.far_offset_batches.items():
+            diagonal = level.offset_diagonals[offset]
+            if adjoint:
+                source, target = target, source
+                diagonal = diagonal.conj()
             np.add.at(
-                outgoing_adj[level_idx],
-                src_idx,
-                incoming_adj[level_idx][dst_idx]
-                * np.conjugate(level.offset_diagonals[offset])[None, None, :],
+                incoming[level_idx],
+                target,
+                values[level_idx][source] * diagonal[None, None, :, None],
             )
-
-    # Reverse the forward upward pass (parent adjoint -> child adjoint).
+    # For the reverse operator this is the adjoint of forward aggregation.
     for transfer in operators.transfers:
-        parent_adj = outgoing_adj[int(transfer.parent_level)]
-        child_adj = outgoing_adj[int(transfer.child_level)]
-        parent_level = operators.levels[int(transfer.parent_level)]
-        child_level = operators.levels[int(transfer.child_level)]
-        for shift, (child_idx, parent_idx) in transfer.batches_by_shift.items():
-            shifted = (
-                parent_adj[parent_idx]
-                * np.conjugate(np.asarray(transfer.phase_up_by_shift[shift], dtype=far_dtype))[
-                    None, None, :
-                ]
+        parent = incoming[transfer.parent_level]
+        child = incoming[transfer.child_level]
+        mapping = transfer.interpolation.transpose() if adjoint else transfer.anterpolation
+        for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
+            phase = (
+                transfer.phase_up_by_shift[shift].conj()
+                if adjoint
+                else transfer.phase_down_by_shift[shift]
             )
-            reflected_parent = _apply_reflection_to_channel_batches(
-                shifted, parent_level.grid.reflection_permutation
-            )
-            mapped = _apply_linear_map_adjoint_to_channel_batches(
-                reflected_parent, transfer.interpolation
-            )
-            reflected_child = _apply_reflection_to_channel_batches(
-                mapped, child_level.grid.reflection_permutation
-            )
-            np.add.at(child_adj, child_idx, reflected_child)
-
-    box_nm = n_modes(int(operators.levels[leaf_level].box_order))
-    outgoing_box = np.zeros((len(operators.partition.leaves), box_nm), dtype=far_dtype)
-    for leaf_id in range(len(operators.partition.leaves)):
-        outgoing_box[leaf_id] = box_outgoing_to_directional_adjoint(
-            operators.leaf_directional,
-            outgoing_adj[leaf_level][leaf_id, 0],
-            outgoing_adj[leaf_level][leaf_id, 1],
-        )
-    if operators.leaf_groups:
-        y_far = _receive_leaf_boxes_to_particles(
-            lmax=int(lmax),
-            box_order=int(operators.levels[leaf_level].box_order),
-            k=k,
-            n_particles=positions_arr.shape[0],
-            incoming_box=outgoing_box,
-            adjoint_aggregation=True,
-            leaf_groups=operators.leaf_groups,
-            radial_lut=radial_lut,
-            dtype=far_dtype,
-        )
-    else:
-        nm = n_modes(int(lmax))
-        y_far = np.zeros((positions_arr.shape[0], nm), dtype=far_dtype)
-        for leaf in operators.partition.leaves:
-            contribution = operators.aggregation[int(leaf.id)].conj().T @ outgoing_box[int(leaf.id)]
-            y_far[leaf.particle_indices] += contribution.reshape(leaf.particle_indices.size, nm)
-    return y_near.reshape(-1), y_far.reshape(-1)
+            shifted = parent[parent_ids] * phase[None, None, :, None]
+            np.add.at(child, child_ids, apply_directional_transfer(shifted, mapping))
+    return incoming[operators.leaf_level]
 
 
-def _multilevel_incoming_box(
+def _multilevel_incoming_directions(
     *,
-    lmax: int,
     k: complex,
-    positions: np.ndarray,
     x: np.ndarray,
     operators: MLFMMMultilevelOperators,
-    radial_lut: RadialLUT | None,
-    far_out_dtype: np.dtype,
+    far_out_dtype: np.dtype = COMPLEX128_DTYPE,
 ) -> np.ndarray:
-    """Propagate solved-order outgoing coefficients to regular leaf box states."""
-    outgoing = [
-        np.zeros(
-            (
-                level.coords.shape[0],
-                _SAMPLED_DIRECTIONAL_CHANNELS,
-                level.grid.directions.shape[0],
-            ),
-            dtype=far_out_dtype,
-        )
-        for level in operators.levels
-    ]
-    incoming = [np.zeros_like(values, dtype=far_out_dtype) for values in outgoing]
-
-    leaf_level = int(operators.leaf_level)
-    if operators.leaf_groups:
-        leaf_states = _aggregate_leaf_box_states(
-            lmax=int(lmax),
-            box_order=int(operators.levels[leaf_level].box_order),
-            k=k,
-            x=np.asarray(x, dtype=far_out_dtype),
-            leaf_groups=operators.leaf_groups,
-            n_leaves=len(operators.partition.leaves),
-            radial_lut=radial_lut,
-            dtype=far_out_dtype,
-        )
-    else:
-        leaf_states = _leaf_box_states_from_dense_maps(
-            lmax=int(lmax),
-            positions=np.asarray(positions, dtype=float),
-            x=np.asarray(x, dtype=far_out_dtype),
-            partition=operators.partition,
-            aggregation=operators.aggregation,
-            dtype=far_out_dtype,
-        )
-    for leaf_id, box_state in enumerate(leaf_states):
-        channels = box_outgoing_to_directional(operators.leaf_directional, box_state)
-        for chan_idx, channel in enumerate(channels):
-            outgoing[leaf_level][leaf_id, chan_idx] = np.asarray(channel, dtype=far_out_dtype)
-
-    # Upward transfer uses the reflection-indexed directional ordering expected
-    # by the sparse interpolation tables. We therefore:
-    # 1. reindex child samples from the physical directional ordering into the
-    #    interpolation ordering,
-    # 2. interpolate onto the parent directional grid in that reflected basis,
-    # 3. reindex back to the parent physical ordering,
-    # 4. attach the parent-center translation phase, because the interpolated
-    #    samples still represent the child-centered outgoing field.
-    for transfer in reversed(operators.transfers):
-        child_values = outgoing[int(transfer.child_level)]
-        parent_values = outgoing[int(transfer.parent_level)]
-        child_level = operators.levels[int(transfer.child_level)]
-        parent_level = operators.levels[int(transfer.parent_level)]
-        for shift, (child_idx, parent_idx) in transfer.batches_by_shift.items():
-            child_reindexed = _apply_reflection_to_channel_batches(
-                child_values[child_idx],
-                child_level.grid.reflection_permutation,
-            )
-            mapped_reindexed = _apply_linear_map_to_channel_batches(
-                child_reindexed,
-                transfer.interpolation,
-            )
-            mapped = _apply_reflection_to_channel_batches(
-                mapped_reindexed,
-                parent_level.grid.reflection_permutation,
-            )
-            mapped *= np.asarray(transfer.phase_up_by_shift[shift], dtype=far_out_dtype)[
-                None, None, :
-            ]
-            np.add.at(parent_values, parent_idx, mapped)
-
-    for level_idx in range(int(operators.hf_start_level), int(operators.hf_end_level) + 1):
-        level = operators.levels[level_idx]
-        for offset, (src_idx, dst_idx) in level.far_offset_batches.items():
-            translated = (
-                outgoing[level_idx][src_idx] * level.offset_diagonals[offset][None, None, :]
-            )
-            np.add.at(incoming[level_idx], dst_idx, translated)
-
-    # Downward transfer mirrors the same convention change in the opposite
-    # direction. The parent local samples first receive the child-center phase
-    # shift, then move into the reflection-indexed interpolation basis, then
-    # anterpolate onto the child grid, and finally return to the child physical
-    # directional ordering before accumulating into the child local field.
-    for transfer in operators.transfers:
-        parent_values = incoming[int(transfer.parent_level)]
-        child_values = incoming[int(transfer.child_level)]
-        child_level = operators.levels[int(transfer.child_level)]
-        parent_level = operators.levels[int(transfer.parent_level)]
-        for shift, (child_idx, parent_idx) in transfer.batches_by_shift.items():
-            shifted = (
-                parent_values[parent_idx]
-                * np.asarray(
-                    transfer.phase_down_by_shift[shift],
-                    dtype=far_out_dtype,
-                )[None, None, :]
-            )
-            shifted_reindexed = _apply_reflection_to_channel_batches(
-                shifted,
-                parent_level.grid.reflection_permutation,
-            )
-            mapped_reindexed = _apply_linear_map_to_channel_batches(
-                shifted_reindexed,
-                transfer.anterpolation,
-            )
-            mapped = _apply_reflection_to_channel_batches(
-                mapped_reindexed,
-                child_level.grid.reflection_permutation,
-            )
-            np.add.at(child_values, child_idx, mapped)
-
-    box_nm = n_modes(int(operators.levels[leaf_level].box_order))
-    incoming_box = np.zeros((len(operators.partition.leaves), box_nm), dtype=far_out_dtype)
-    for leaf_id in range(len(operators.partition.leaves)):
-        incoming_box[leaf_id] = directional_to_box_regular(
-            operators.leaf_directional,
-            incoming[leaf_level][leaf_id, 0],
-            incoming[leaf_level][leaf_id, 1],
-        )
-
-    return incoming_box
+    """Return weighted physical incoming leaf channels, with an explicit RHS axis."""
+    outgoing = _aggregate_leaf_directions(k=k, x=x, operators=operators)
+    return np.asarray(_propagate_multilevel_directions(outgoing, operators), dtype=far_out_dtype)
 
 
 def apply_multilevel_mlfmm(
@@ -2677,62 +1749,89 @@ def apply_multilevel_mlfmm(
     far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
     block_cache: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply exact leaf-near interactions and multilevel sampled far interactions.
-
-    The far field is assembled by upward transfer, same-level directional
-    translation, downward transfer, and leaf-local receive maps, while the
-    near field remains an exact leaf-partition correction.
-    """
-
-    out_dtype = np.dtype(dtype)
-    if not operators.leaf_groups and (
-        len(operators.aggregation) == 0 or len(operators.receive) == 0
-    ):
-        raise RuntimeError(
-            "multilevel MLFMM operators are missing reusable leaf apply data. "
-            "This operator was likely prepared for CuPy host-cache conversion only."
-        )
-    near_out_dtype = np.dtype(out_dtype if near_dtype is None else near_dtype)
-    far_out_dtype = np.dtype(out_dtype if far_dtype is None else far_dtype)
+    """Apply exact near interactions and the sampled multilevel far hierarchy."""
+    near_out_dtype = np.dtype(dtype if near_dtype is None else near_dtype)
+    far_out_dtype = np.dtype(dtype if far_dtype is None else far_dtype)
     y_near = _exact_leaf_near_apply(
-        lmax=int(lmax),
+        lmax=lmax,
         k=k,
-        positions=np.asarray(positions, dtype=float),
-        x=np.asarray(x, dtype=near_out_dtype),
+        positions=positions,
+        x=x,
         partition=operators.partition,
         radial_lut=radial_lut,
         dtype=near_out_dtype,
         block_cache=block_cache,
     )
-    leaf_level = int(operators.leaf_level)
-    incoming_box = _multilevel_incoming_box(
-        lmax=int(lmax),
+    incoming = _multilevel_incoming_directions(
         k=k,
-        positions=np.asarray(positions, dtype=float),
         x=x,
         operators=operators,
-        radial_lut=radial_lut,
         far_out_dtype=far_out_dtype,
     )
-    if operators.leaf_groups:
-        y_far = _receive_leaf_boxes_to_particles(
-            lmax=int(lmax),
-            box_order=int(operators.levels[leaf_level].box_order),
-            k=k,
-            n_particles=np.asarray(positions).shape[0],
-            incoming_box=incoming_box,
-            leaf_groups=operators.leaf_groups,
-            radial_lut=radial_lut,
-            dtype=far_out_dtype,
-        )
-    else:
-        nm = n_modes(int(lmax))
-        ns = np.asarray(positions).shape[0]
-        y_far = np.zeros((ns, nm), dtype=far_out_dtype)
-        for leaf in operators.partition.leaves:
-            contribution = operators.receive[int(leaf.id)] @ incoming_box[int(leaf.id)]
-            y_far[leaf.particle_indices] += contribution.reshape(leaf.particle_indices.size, nm)
-    return y_near.reshape(-1), y_far.reshape(-1)
+    y_far = _receive_leaf_directions(
+        k=complex(k).conjugate(), incoming=incoming, operators=operators
+    )
+    return y_near, np.asarray(_flatten_coupling_result(y_far, x), dtype=far_out_dtype)
+
+
+def _apply_single_level_mlfmm_adjoint(
+    *,
+    lmax: int,
+    k: complex,
+    positions: np.ndarray,
+    x: np.ndarray,
+    operators: MLFMMSingleLevelOperators,
+    radial_lut: RadialLUT | None,
+    near_dtype: np.dtype,
+    far_dtype: np.dtype,
+    block_cache: dict[tuple[int, int], np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    y_near = _exact_leaf_near_adjoint_apply(
+        lmax=lmax,
+        k=k,
+        positions=positions,
+        x=x,
+        partition=operators.partition,
+        radial_lut=radial_lut,
+        dtype=near_dtype,
+        block_cache=block_cache,
+    )
+    incoming_adjoint = _aggregate_leaf_directions(
+        k=complex(k).conjugate(), x=x, operators=operators
+    )
+    outgoing_adjoint = _single_level_translate(incoming_adjoint, operators, adjoint=True)
+    result = _receive_leaf_directions(k=k, incoming=outgoing_adjoint, operators=operators)
+    return y_near, np.asarray(_flatten_coupling_result(result, x), dtype=far_dtype)
+
+
+def _apply_multilevel_mlfmm_adjoint(
+    *,
+    lmax: int,
+    k: complex,
+    positions: np.ndarray,
+    x: np.ndarray,
+    operators: MLFMMMultilevelOperators,
+    radial_lut: RadialLUT | None,
+    near_dtype: np.dtype,
+    far_dtype: np.dtype,
+    block_cache: dict[tuple[int, int], np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    y_near = _exact_leaf_near_adjoint_apply(
+        lmax=lmax,
+        k=k,
+        positions=positions,
+        x=x,
+        partition=operators.partition,
+        radial_lut=radial_lut,
+        dtype=near_dtype,
+        block_cache=block_cache,
+    )
+    incoming_adjoint = _aggregate_leaf_directions(
+        k=complex(k).conjugate(), x=x, operators=operators
+    )
+    outgoing_adjoint = _propagate_multilevel_directions(incoming_adjoint, operators, adjoint=True)
+    result = _receive_leaf_directions(k=k, incoming=outgoing_adjoint, operators=operators)
+    return y_near, np.asarray(_flatten_coupling_result(result, x), dtype=far_dtype)
 
 
 def prepare_mlfmm_coupling(
@@ -2741,15 +1840,14 @@ def prepare_mlfmm_coupling(
     k: complex,
     positions: np.ndarray,
     particle_circumscribing_radii: np.ndarray,
-    radial_lut: RadialLUT,
+    radial_lut: RadialLUT | None = None,
+    radial_lut_dr: float | None = None,
     ab5: np.ndarray | None = None,
     options: MLFMMOptions | None = None,
     dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
     cache_translation_blocks: bool = False,
     show_progress: bool = False,
-    leaf_map_backend: Literal["numpy", "cupy"] = "numpy",
-    build_leaf_maps: bool = True,
-    minimum_box_order: int | None = None,
+    minimum_grid_order: int | None = None,
 ) -> CouplingOperator:
     """Prepare the native NumPy MLFMM coupling operator or direct fallback.
 
@@ -2760,35 +1858,53 @@ def prepare_mlfmm_coupling(
 
     For non-direct MLFMM stages, sampled-far operators are always prepared in
     complex128 while exact-near interactions keep the requested compute dtype.
+    Radial samples retain double precision and cover only the resolved near
+    interactions. ``radial_lut_dr`` selects their spacing (zero or None uses
+    ``1e-2 / abs(k)``); an explicit ``radial_lut`` supplies its own policy.
     """
 
     t_prepare_start = perf_counter()
     k = passive_wavenumber(k)
     out_dtype = np.dtype(dtype)
-    leaf_backend = str(leaf_map_backend).strip().lower()
-    if leaf_backend not in {"numpy", "cupy"}:
-        raise ValueError(
-            f"Unsupported leaf-map backend {leaf_map_backend!r}. Use 'numpy' or 'cupy'."
-        )
-    leaf_backend_lit: Literal["numpy", "cupy"]
-    leaf_backend_lit = "cupy" if leaf_backend == "cupy" else "numpy"
     near_out_dtype = np.dtype(dtype)
     far_out_dtype = np.dtype(np.complex128)
     pts = np.asarray(positions, dtype=float)
     radii = np.asarray(particle_circumscribing_radii, dtype=float)
+    if radial_lut is not None and radial_lut_dr is not None:
+        raise ValueError("Provide either radial_lut or radial_lut_dr, not both.")
+    dr_user = 0.0 if radial_lut_dr is None else float(radial_lut_dr)
+    if not np.isfinite(dr_user) or dr_user < 0.0:
+        raise ValueError(f"radial_lut_dr must be finite and >= 0, got {dr_user}.")
     resolved_options = MLFMMOptions() if options is None else options
     resolved = resolve_mlfmm_plan(
         pts,
         particle_circumscribing_radii=radii,
         options=resolved_options,
     )
-    radial_lut_hf = radial_lut
-    if resolved.stage != "direct" and np.dtype(radial_lut.dtype) != np.dtype(np.complex128):
-        radial_lut_hf = RadialLUT(
+    if radial_lut is None and (resolved.stage != "direct" or len(pts) > 1):
+        r_max = conservative_set_diameter(pts)
+        if resolved.stage != "direct":
+            r_max = min(r_max, leaf_near_distance_bound(resolved.partition))
+        radial_lut = RadialLUT(
             lmax=int(lmax),
+            k=k,
+            r_max=r_max,
+            dr=1.0e-2 / abs(k) if dr_user == 0.0 else dr_user,
+            dtype=out_dtype if resolved.stage == "direct" else np.complex128,
+        )
+    elif (
+        resolved.stage != "direct"
+        and radial_lut is not None
+        and np.dtype(radial_lut.dtype) != np.dtype(np.complex128)
+    ):
+        # Preserve double-precision near samples while respecting an explicit
+        # table's degree, extent, spacing and interpolation policy.
+        radial_lut = RadialLUT(
+            lmax=int(radial_lut.lmax),
             k=k,
             r_max=float(radial_lut.r_grid[-1]),
             dr=float(radial_lut.dr),
+            interpolation=radial_lut.interpolation,
             dtype=np.complex128,
         )
     if show_progress:
@@ -2809,11 +1925,13 @@ def prepare_mlfmm_coupling(
     out: CouplingOperator
     if resolved.stage == "direct":
         t_stage_start = perf_counter()
-        ab5_table = (
-            np.asarray(ab5, dtype=out_dtype)
-            if ab5 is not None
-            else translation_ab5_table(int(lmax), dtype=out_dtype)
-        )
+        ab5_table: np.ndarray | None = None
+        if len(pts) > 1:
+            ab5_table = (
+                np.asarray(ab5, dtype=out_dtype)
+                if ab5 is not None
+                else translation_ab5_table(int(lmax), dtype=out_dtype)
+            )
         out = PairwiseCouplingOperator(
             lmax=int(lmax),
             k=k,
@@ -2829,6 +1947,7 @@ def prepare_mlfmm_coupling(
             )
             tqdm.write(f"[MLFMM] prepare total elapsed_s={perf_counter() - t_prepare_start:.2f}")
         return out
+    assert radial_lut is not None
     if resolved.stage == "single_level":
         t_stage_start = perf_counter()
         single_level = build_single_level_mlfmm_operators(
@@ -2836,20 +1955,17 @@ def prepare_mlfmm_coupling(
             k=k,
             positions=pts,
             partition=resolved.partition,
-            radial_lut=radial_lut_hf,
             accuracy_level=int(resolved_options.accuracy_level),
             order_additive=int(resolved_options.order_additive),
             angular_grid_factor=resolved_options.angular_grid_factor,
-            minimum_box_order=minimum_box_order,
+            minimum_grid_order=minimum_grid_order,
             dtype=far_out_dtype,
-            leaf_map_backend=leaf_backend_lit,
-            build_leaf_maps=bool(build_leaf_maps),
         )
         out = MLFMMCouplingOperator(
             lmax=int(lmax),
             k=k,
             positions=pts,
-            radial_lut=radial_lut_hf,
+            radial_lut=radial_lut,
             resolved_plan=resolved,
             dtype=out_dtype,
             near_dtype=near_out_dtype,
@@ -2869,22 +1985,18 @@ def prepare_mlfmm_coupling(
         k=k,
         positions=pts,
         partition=resolved.partition,
-        radial_lut=radial_lut_hf,
         accuracy_level=int(resolved_options.accuracy_level),
         order_additive=int(resolved_options.order_additive),
-        interpolation_half_width=resolved_options.interpolation_half_width,
         angular_grid_factor=resolved_options.angular_grid_factor,
-        minimum_box_order=minimum_box_order,
+        minimum_grid_order=minimum_grid_order,
         dtype=far_out_dtype,
-        leaf_map_backend=leaf_backend_lit,
-        build_leaf_maps=bool(build_leaf_maps),
         show_progress=bool(show_progress),
     )
     out = MLFMMCouplingOperator(
         lmax=int(lmax),
         k=k,
         positions=pts,
-        radial_lut=radial_lut_hf,
+        radial_lut=radial_lut,
         resolved_plan=resolved,
         dtype=out_dtype,
         near_dtype=near_out_dtype,
@@ -2911,12 +2023,11 @@ __all__ = [
     "MLFMMTransferOperators",
     "apply_multilevel_mlfmm",
     "apply_single_level_mlfmm",
-    "box_order_rokhlin_like",
     "build_multilevel_mlfmm_operators",
     "build_single_level_mlfmm_operators",
-    "clear_caches",
     "estimate_rokhlin_order",
     "prepare_mlfmm_coupling",
     "resolve_mlfmm_plan",
     "select_mlfmm_stage",
+    "translation_order_rokhlin_like",
 ]

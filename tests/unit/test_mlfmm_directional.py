@@ -8,18 +8,18 @@ from scipy.special import lpmv
 
 from pyceles.core.indexing import n_modes, scalar_index
 from pyceles.core.operators.mlfmm_directional import (
-    _legendre2,
+    _directional_legendre_beta_table,
     apply_directional_reflection,
     box_outgoing_to_directional,
     box_outgoing_to_directional_structured,
-    directional_anterpolation,
     directional_grid,
-    directional_interpolation,
     directional_to_box_regular,
     directional_to_box_regular_structured,
+    directional_transfer,
     directional_transforms,
     structured_directional_transforms,
 )
+from pyceles.core.operators.mlfmm_transfer import apply_directional_transfer
 from pyceles.core.translation import translate_coefficients
 
 
@@ -51,19 +51,24 @@ def test_directional_transform_maps_are_finite_and_shape_consistent() -> None:
 
 def test_high_order_directional_legendre_column_stays_finite() -> None:
     for degree in (153, 291):
-        column = _legendre2(degree, 0.3)
+        table = _directional_legendre_beta_table(np.arccos(np.array([0.3])), degree)
+        column = table[degree, : degree + 1, 0]
         assert column.shape == (degree + 1,)
         assert np.all(np.isfinite(column))
 
 
 @pytest.mark.reference
 def test_directional_legendre_matches_direct_scipy_reference_at_low_order() -> None:
-    xs = (0.0, 0.3, -0.7, 0.999, -0.999)
-    for x in xs:
+    beta = np.arccos(np.array([0.0, 0.3, -0.7, 0.999, -0.999]))
+    table = _directional_legendre_beta_table(beta, 24)
+    for angle_index, x in enumerate(np.cos(beta)):
         for degree in (1, 2, 3, 5, 8, 16, 24):
-            got = _legendre2(degree, x)
+            got = table[degree, : degree + 1, angle_index]
             expected = _directional_legendre_4pi_reference(degree, x)
-            np.testing.assert_allclose(got, expected, rtol=5e-15, atol=5e-15)
+            # The production table evaluates sin/cos from beta; include their
+            # rounding near the poles in this independent x-based reference.
+            tolerance = 128 * np.finfo(float).eps if abs(x) > 0.99 else 5e-15
+            np.testing.assert_allclose(got, expected, rtol=tolerance, atol=tolerance)
 
 
 @pytest.mark.reference
@@ -191,19 +196,19 @@ def test_structured_directional_storage_is_smaller_than_dense() -> None:
     assert structured_bytes < dense_bytes // 10
 
 
-def test_directional_interpolation_anterpolation_transpose_relation() -> None:
-    interpolation = directional_interpolation(3, 5)
-    anterpolation = directional_anterpolation(3, 5)
+def test_directional_transfer_anterpolation_transpose_relation() -> None:
+    interpolation = directional_transfer(3, 5)
+    anterpolation = interpolation.transpose()
     rng = np.random.default_rng(7)
-    u = rng.standard_normal(interpolation.matrix.shape[1]) + 1j * rng.standard_normal(
-        interpolation.matrix.shape[1]
+    u = rng.standard_normal(directional_grid(3).directions.shape[0]) + 1j * rng.standard_normal(
+        directional_grid(3).directions.shape[0]
     )
-    v = rng.standard_normal(interpolation.matrix.shape[0]) + 1j * rng.standard_normal(
-        interpolation.matrix.shape[0]
+    v = rng.standard_normal(directional_grid(5).directions.shape[0]) + 1j * rng.standard_normal(
+        directional_grid(5).directions.shape[0]
     )
 
-    lhs = np.vdot(interpolation.matrix @ u, v)
-    rhs = np.vdot(u, anterpolation.matrix @ v)
+    lhs = np.vdot(apply_directional_transfer(np.asarray(u)[:, None], interpolation)[:, 0], v)
+    rhs = np.vdot(u, apply_directional_transfer(np.asarray(v)[:, None], anterpolation)[:, 0])
     np.testing.assert_allclose(lhs, rhs, rtol=1.0e-12, atol=1.0e-12)
 
 
@@ -300,39 +305,6 @@ def test_directional_phase_mediation_matches_exact_recenter_channels() -> None:
         )
     ) / np.linalg.norm(np.concatenate(exact_channels))
     assert rel < 2e-9
-
-
-@pytest.mark.parametrize("beta_perm", ([1, 2, 0], [0, 0, 2], [0, 1, 3]))
-def test_uploaded_beta_reflection_rejects_invalid_involutions(beta_perm: list[int]) -> None:
-    from pyceles.core.operators.mlfmm_directional_cupy import _beta_reflection_permutation
-
-    reflection = (np.arange(2, dtype=np.int32)[:, None] * 3 + beta_perm).reshape(-1)
-    with pytest.raises(ValueError, match=r"permutation|involution"):
-        _beta_reflection_permutation(reflection, n_alpha=2, n_beta=3)
-
-
-def test_compact_host_directional_payload_preserves_nondefault_sampling() -> None:
-    from pyceles.core.operators.mlfmm_directional_cupy import (
-        _copy_directional_host,
-        _directional_structured_host_view,
-    )
-
-    dense = directional_transforms(4, grid_order=6, alpha_factor=1.5, beta_factor=1.25)
-    structured = structured_directional_transforms(
-        4, grid_order=6, alpha_factor=1.5, beta_factor=1.25
-    )
-    cache = _copy_directional_host(dense)
-    for payload in (dense, cache):
-        grid, theta, phi, modes = _directional_structured_host_view(payload)
-        assert grid.n_alpha == dense.grid.alpha.size
-        assert grid.n_beta == dense.grid.beta.size
-        np.testing.assert_array_equal(grid.alpha, dense.grid.alpha)
-        np.testing.assert_array_equal(
-            grid.reflection_permutation, dense.grid.reflection_permutation
-        )
-        np.testing.assert_array_equal(theta, structured.fth_beta)
-        np.testing.assert_array_equal(phi, structured.fph_beta)
-        np.testing.assert_array_equal(modes, structured.m_of_scalar)
 
 
 @pytest.mark.parametrize("distance, order", [(0.5, 13), (1e-10, 64)])

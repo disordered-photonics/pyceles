@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from scipy.special import spherical_jn
 
 from pyceles.core.radial import passive_wavenumber
 from pyceles.core.translation import (
@@ -50,6 +51,46 @@ def test_finite_singular_prefix_is_outside_physical_query_interval():
     np.testing.assert_array_equal(lut.bessel_j_all_p(0), [1] + [0] * 10)
 
 
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_outgoing_radial_use_defers_regular_sampling_until_requested(monkeypatch, dtype):
+    import pyceles.core.translation as translation
+
+    calls: list[None] = []
+    original = translation.spherical_bessel_j
+
+    def sample_regular(*args, **kwargs):
+        calls.append(None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(translation, "spherical_bessel_j", sample_regular)
+    lut = RadialLUT(2, 1.3 + 0.2j, 2.0, 0.125, dtype=dtype)
+    outgoing = lut.h.copy()
+    lut.validate_interval(0.25, 2.0)
+    lut.hankel_all_p(0.7)
+    assert not calls
+
+    regular = lut.j
+    expected = spherical_jn(np.arange(5)[:, None], lut.k * lut.r_grid[None, :]).astype(dtype)
+    np.testing.assert_array_equal(regular, expected)
+    np.testing.assert_array_equal(lut.bessel_j_all_p(0), [1, 0, 0, 0, 0])
+    assert lut.j is regular
+    assert len(calls) == 1
+    np.testing.assert_array_equal(lut.h, outgoing)
+
+
+def test_unrepresentable_regular_samples_do_not_reject_outgoing_only_table():
+    # At the far end Im(k*r) > 100: regular j grows beyond complex64 storage,
+    # while the outgoing Hankel family decays and remains finite.
+    lut = RadialLUT(1, 1.3 + 4j, 30.0, 0.05, dtype=np.complex64)
+    lut.validate_interval(0.1, 30.0)
+    assert np.isfinite(lut.h).all()
+    with (
+        np.errstate(over="ignore", invalid="ignore"),
+        pytest.raises(FloatingPointError, match="Regular radial samples"),
+    ):
+        lut.bessel_j_all_p(30.0)
+
+
 @pytest.mark.parametrize("k", [1.3, 1.3 + 0.5j])
 def test_last_translation_sample_is_preserved_at_upper_endpoint(k):
     lut = RadialLUT(2, k, 2.0, 0.125)
@@ -71,6 +112,23 @@ def test_rectangular_translation_preserves_complex_k_when_expanding_table():
     actual = translation_block_rect(2, 2, k, displacement, radial_lut=lut)
     expected = translation_block(2, k, displacement, ab5=translation_ab5_table(2))
     np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=1e-10)
+
+
+@pytest.mark.parametrize("family", ["outgoing_to_regular", "regular_to_regular"])
+def test_rectangular_radial_extension_preserves_interpolation_and_cache_identity(family):
+    k = 1.3 + 0.2j
+    displacement = np.array([1.1, 0.2, -0.4])
+    references = {}
+    # Use both policies with identical degree/grid/dtype: the extension cache
+    # must distinguish them, including when a policy is requested again.
+    for interpolation in ("nearest", "linear", "nearest"):
+        small = RadialLUT(1, k, 3.0, 0.5, interpolation=interpolation)
+        full = RadialLUT(3, k, 3.0, 0.5, interpolation=interpolation)
+        actual = translation_block_rect(3, 1, k, displacement, radial_lut=small, family=family)
+        expected = translation_block_rect(3, 1, k, displacement, radial_lut=full, family=family)
+        np.testing.assert_array_equal(actual, expected)
+        references[interpolation] = expected
+    assert not np.array_equal(references["nearest"], references["linear"])
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])

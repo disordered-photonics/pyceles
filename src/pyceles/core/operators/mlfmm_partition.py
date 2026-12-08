@@ -227,11 +227,28 @@ def validate_leaf_size_floor(
             )
 
 
+def leaf_near_distance_bound(partition: MLFMMPartition) -> float:
+    """Bound centre-to-centre distances for every leaf-near particle pair.
+
+    Each occupied cube contributes its full circumscribing radius. This is a
+    geometric radial-table bound, independent of angular truncation estimates.
+    """
+    if not partition.leaf_near_pairs:
+        return 0.0
+    centres = np.asarray([leaf.center for leaf in partition.leaves], dtype=float)
+    half_sizes = np.asarray([leaf.half_size for leaf in partition.leaves], dtype=float)
+    pairs = np.asarray(partition.leaf_near_pairs, dtype=np.intp)
+    distances = np.linalg.norm(centres[pairs[:, 0]] - centres[pairs[:, 1]], axis=1)
+    support = np.sqrt(3) * (half_sizes[pairs[:, 0]] + half_sizes[pairs[:, 1]])
+    return float(np.max(distances + support))
+
+
 __all__ = [
     "MLFMMBox",
     "MLFMMPartition",
     "build_uniform_mlfmm_partition",
     "classify_leaf_pairs",
+    "leaf_near_distance_bound",
     "root_cube",
     "uniform_box_coords",
     "validate_leaf_size_floor",

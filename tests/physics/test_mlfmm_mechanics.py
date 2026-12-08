@@ -41,7 +41,6 @@ def _simulation(backend):
                 max_depth=3,
                 accuracy_level=3,
                 order_additive=2,
-                interpolation_half_width=3,
             ),
             radial_lut_dr=2 * np.pi / 8192,
             polar_angles=np.linspace(0, np.pi, 17),

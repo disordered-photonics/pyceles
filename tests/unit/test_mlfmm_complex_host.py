@@ -14,7 +14,6 @@ from pyceles.core.operators.mlfmm import (
     resolve_mlfmm_plan,
 )
 from pyceles.core.operators.mlfmm_cupy import (
-    CuPyMLFMMHostCachePolicy,
     prepare_mlfmm_cupy_coupling,
 )
 from pyceles.core.particles import TMatrixParticle, spheres_from_arrays
@@ -25,27 +24,22 @@ from pyceles.linear import solve_linear_system
 @pytest.fixture(
     scope="module",
     params=[
-        (1, True, "complex128"),
-        (2, True, "complex128"),
-        (2, False, "complex128"),
-        (3, True, "complex128"),
-        (3, False, "complex128"),
-        (4, True, "complex128"),
-        (4, False, "complex128"),
-        (3, False, "complex64"),
+        (1, "complex128"),
+        (2, "complex128"),
+        (3, "complex128"),
+        (4, "complex128"),
+        (3, "complex64"),
     ],
-    ids=lambda case: f"depth{case[0]}-{'dense' if case[1] else 'otf'}-{case[2]}",
+    ids=lambda case: f"depth{case[0]}-{case[1]}",
 )
 def absorbing_hierarchy(request, sampled_mlfmm_positions):
-    depth, dense, dtype = request.param
+    depth, dtype = request.param
     positions = sampled_mlfmm_positions(depth)
     host = 1.33 + 0.1j
     particles = spheres_from_arrays(
         positions=positions, radii=np.full(len(positions), 0.04), refractive_indices=1.7 + 0.03j
     )
-    options = MLFMMOptions(
-        max_leaf_particles=2, max_depth=depth, order_additive=4, interpolation_half_width=3
-    )
+    options = MLFMMOptions(max_leaf_particles=2, max_depth=depth, order_additive=4)
     reference = prepare_matvec(
         lmax=1,
         k=host,
@@ -68,7 +62,6 @@ def absorbing_hierarchy(request, sampled_mlfmm_positions):
         radial_lut=reference.coupling.radial_lut,
         options=options,
         dtype=np.dtype(dtype),
-        build_leaf_maps=dense,
     )
     near: set[tuple[int, int]] = set()
     for a, b in plan.partition.leaf_near_pairs:
@@ -100,7 +93,7 @@ def absorbing_hierarchy(request, sampled_mlfmm_positions):
                     np.testing.assert_allclose(
                         transfer.phase_down_by_shift[shift], np.exp(-1j * phase), rtol=1e-14
                     )
-    return reference, coupling, particles, options, far_targets, dense
+    return reference, coupling, particles, options, far_targets
 
 
 def _check_hierarchy(reference, candidate, far_targets, backend):
@@ -162,43 +155,15 @@ def _check_hierarchy(reference, candidate, far_targets, backend):
 
 
 def test_absorbing_hierarchy_numpy_actions_and_solve(absorbing_hierarchy):
-    reference, coupling, particles, options, far_targets, dense = absorbing_hierarchy
-    if dense:
-        _check_hierarchy(reference, replace(reference, coupling=coupling), far_targets, "numpy")
-        return
-    # The diagnostic NumPy on-the-fly route uses the same maps. Compare its two
-    # actions directly rather than repeating the dense path's full solves.
-    dense_coupling = prepare_mlfmm_coupling(
-        lmax=1,
-        k=1.33 + 0.1j,
-        positions=reference.positions,
-        particle_circumscribing_radii=particles.circumscribing_radii,
-        radial_lut=reference.coupling.radial_lut,
-        options=options,
-        dtype=reference.dtype,
-        build_leaf_maps=True,
-    )
-    assert isinstance(dense_coupling, MLFMMCouplingOperator)
-    rng = np.random.default_rng(68)
-    x = np.asarray(
-        rng.normal(size=len(reference.positions) * 6)
-        + 1j * rng.normal(size=len(reference.positions) * 6),
-        dtype=reference.dtype,
-    )
-    for action, expected_action in (
-        (coupling.apply, dense_coupling.apply),
-        (coupling.apply_adjoint, dense_coupling.apply_adjoint),
-    ):
-        actual, expected = action(x), expected_action(x)
-        tolerance = 2e-6 if reference.dtype == np.dtype(np.complex64) else 1e-11
-        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < tolerance
+    reference, coupling, _particles, _options, far_targets = absorbing_hierarchy
+    _check_hierarchy(reference, replace(reference, coupling=coupling), far_targets, "numpy")
 
 
 @pytest.mark.gpu
 def test_absorbing_hierarchy_cupy_actions_and_solve(absorbing_hierarchy):
-    reference, coupling, particles, options, far_targets, dense = absorbing_hierarchy
-    # Sampled cases upload either dense or on-the-fly maps explicitly below;
-    # the depth-1 case exercises public MLFMM preparation's exact fallback.
+    reference, coupling, particles, options, far_targets = absorbing_hierarchy
+    # Depth one exercises the public exact fallback; sampled stages upload
+    # the same canonical angular hierarchy used by NumPy.
     device = prepare_matvec(
         lmax=1,
         k=1.33 + 0.1j,
@@ -211,19 +176,14 @@ def test_absorbing_hierarchy_cupy_actions_and_solve(absorbing_hierarchy):
         mlfmm_options=options,
     )
     if isinstance(coupling, MLFMMCouplingOperator):
-        runtime = prepare_mlfmm_cupy_coupling(
-            coupling,
-            host_cache_policy=CuPyMLFMMHostCachePolicy(
-                leaf_apply_mode="dense" if dense else "on_the_fly"
-            ),
-        )
+        runtime = prepare_mlfmm_cupy_coupling(coupling)
         device = replace(device, coupling=runtime)
     _check_hierarchy(reference, device, far_targets, "cupy")
 
 
-@pytest.mark.parametrize("absorbing_hierarchy", [(3, True, "complex128")], indirect=True)
+@pytest.mark.parametrize("absorbing_hierarchy", [(3, "complex128")], indirect=True)
 def test_absorbing_hierarchy_lsqr_with_general_dense_particle_responses(absorbing_hierarchy):
-    reference, coupling, _particles, _options, _targets, _dense = absorbing_hierarchy
+    reference, coupling, _particles, _options, _targets = absorbing_hierarchy
     rng = np.random.default_rng(69)
     # A general T does not commute with W: A^H must apply W^H T^H in that order.
     matrix = 1e-4 * (rng.normal(size=(6, 6)) + 1j * rng.normal(size=(6, 6)))

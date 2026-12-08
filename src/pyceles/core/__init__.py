@@ -51,7 +51,7 @@ from .operators import (
     prepare_matvec,
     rhs_Tb_numpy,
 )
-from .operators.mlfmm import clear_caches as _clear_mlfmm_caches
+from .operators.mlfmm_directional import clear_caches as _clear_mlfmm_caches
 from .operators.mode_metadata import clear_caches as _clear_mode_metadata_caches
 from .particles import (
     LayeredSphere,
