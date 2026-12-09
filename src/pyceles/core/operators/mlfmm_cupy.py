@@ -2816,6 +2816,10 @@ def _partition_local_pairs_by_compact_unique_chunks(
         cupy.int32, copy=False
     )
     chunk_size = int(chunk_size)
+    if int(unique_ids_sorted.size) <= chunk_size:
+        # Every pair belongs to chunk zero. The paired rows are already final
+        # and read-only; there is no partition boundary to find on the host.
+        return {0: (unique_local_rows, cupy.ascontiguousarray(paired_rows))}
     chunk_indices = unique_local_rows // chunk_size
     order = cupy.argsort(chunk_indices)
     chunk_indices_sorted = chunk_indices[order]
@@ -2861,8 +2865,8 @@ def _build_compact_streamed_schedules(
     """Resolve filtered `(tag, source, destination)` batches into local pairs.
 
     Only the compact source union and final per-chunk row pairs escape this
-    preparation scope. Filtered arrays must not stay live through recursive
-    directional construction, where the large angular workspaces are needed.
+    preparation scope. Reuse a filtered row array if it is already final; do
+    not retain otherwise redundant filtered arrays through directional builds.
     """
 
     batch_refs = tuple(batches)

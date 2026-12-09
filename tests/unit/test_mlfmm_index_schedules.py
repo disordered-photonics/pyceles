@@ -249,3 +249,28 @@ def test_empty_same_level_far_does_not_build_outgoing(monkeypatch: pytest.Monkey
     runtime._apply_same_level_far_streamed_chunk_group(chunks=chunks, **common)
     runtime._apply_same_level_far_adjoint_streamed_chunk_group(source_chunks=chunks, **common)
     np.testing.assert_array_equal(target, 1)
+
+
+@pytest.mark.parametrize("chunk_size", [4, 8])
+def test_single_chunk_partition_skips_sort_and_readback(chunk_size: int) -> None:
+    class NoPartition:
+        def __getattr__(self, name: str) -> Any:
+            if name in ("argsort", "unique", "asnumpy"):
+                raise AssertionError("One chunk requires no partitioning or readback")
+            return getattr(np, name)
+
+    ids = np.array([0, 3, 5, 9], dtype=np.int32)
+    queries = np.array([9, 0, 5], dtype=np.int32)
+    rows = np.array([6, 10, 4, 10, 1, 10], dtype=np.int32)[::2]
+    result = runtime._partition_local_pairs_by_compact_unique_chunks(
+        unique_ids_sorted=ids,
+        query_ids=queries,
+        paired_rows=rows,
+        chunk_size=chunk_size,
+        cupy=NoPartition(),
+    )
+    assert list(result) == [0]
+    local, paired = result[0]
+    np.testing.assert_array_equal(ids[local], queries)
+    np.testing.assert_array_equal(paired, rows)
+    assert local.flags.c_contiguous and paired.flags.c_contiguous
