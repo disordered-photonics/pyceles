@@ -79,8 +79,7 @@ def test_spectral_device_parity_widens_before_summing(cupy_runtime, transpose):
     cp.testing.assert_array_equal(storage, cp.asarray(values))
 
 
-@pytest.mark.parametrize("validated", [False, True])
-def test_unique_child_assignment_overwrites_strided_values(cupy_runtime, validated):
+def test_unique_child_assignment_overwrites_strided_values(cupy_runtime):
     cp, _ = cupy_runtime
     rng = np.random.default_rng(746)
     values_host = rng.normal(size=(3, 2, 4, 6)) + 1j * rng.normal(size=(3, 2, 4, 6))
@@ -89,8 +88,6 @@ def test_unique_child_assignment_overwrites_strided_values(cupy_runtime, validat
     target = cp.full((5, 2, 4, 3), 9 + 2j, dtype=cp.complex128)
     expected = cp.asnumpy(target)
     expected[rows] = values_host[..., ::2]
-    runtime._assign_at_complex128(
-        target, cp.asarray(rows), values, cupy=cp, indices_validated=validated
-    )
+    runtime._assign_at_complex128(target, cp.asarray(rows), values, cupy=cp)
     cp.testing.assert_array_equal(target, cp.asarray(expected))
     cp.testing.assert_array_equal(values, cp.asarray(values_host[..., ::2]))

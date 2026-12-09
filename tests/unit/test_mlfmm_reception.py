@@ -51,7 +51,6 @@ def test_near_radial_bound_covers_opposite_cube_corners_without_far_extent(scale
         occupied_levels=((),) * 8 + (leaves,),
         leaves=leaves,
         leaf_near_pairs=((0, 0), (0, 1), (1, 1), (2, 2)),
-        leaf_far_pairs=(),
     )
     bound = leaf_near_distance_bound(partition)
     opposite_corners = np.linalg.norm(np.full(3, 4 * scale))

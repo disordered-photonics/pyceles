@@ -626,13 +626,43 @@ def test_multilevel_owns_each_directed_particle_pair_exactly_once(
             box.grid_index: box.particle_indices for box in partition.occupied_levels[level.level]
         }
         for source_boxes, target_boxes in level.far_offset_batches.values():
+            assert np.all(source_boxes[1:] > source_boxes[:-1])
+            assert np.all(target_boxes[1:] > target_boxes[:-1])
             for source_box, target_box in zip(source_boxes, target_boxes, strict=True):
                 particles_source = particles_by_cell[tuple(level.coords[source_box])]
                 particles_target = particles_by_cell[tuple(level.coords[target_box])]
                 counts[np.ix_(particles_target, particles_source)] += 1
+    for transfer in operators.transfers:
+        child_batches = []
+        for child_ids, parent_ids in transfer.batches_by_shift.values():
+            assert np.all(child_ids[1:] > child_ids[:-1])
+            assert np.all(parent_ids[1:] > parent_ids[:-1])
+            child_batches.append(child_ids)
+        np.testing.assert_array_equal(
+            np.sort(np.concatenate(child_batches)),
+            np.arange(len(operators.levels[transfer.child_level].coords)),
+        )
     # Self pairs belong to one near block; its action excludes the singular
     # self interaction. Checking them also catches spurious far self pairs.
     np.testing.assert_array_equal(counts, 1)
+
+
+def test_single_level_offset_batches_are_strictly_increasing() -> None:
+    positions = np.random.default_rng(20261210).uniform(-300.0, 300.0, (80, 3))
+    partition = build_uniform_mlfmm_partition(
+        positions, particle_circumscribing_radii=np.ones(len(positions)), depth=3
+    )
+    operators = build_single_level_mlfmm_operators(
+        lmax=1,
+        k=2.0 * np.pi / 550.0,
+        positions=positions,
+        partition=partition,
+        translator_order=4,
+    )
+    assert operators.far_offset_batches
+    for source_ids, destination_ids in operators.far_offset_batches.values():
+        assert np.all(source_ids[1:] > source_ids[:-1])
+        assert np.all(destination_ids[1:] > destination_ids[:-1])
 
 
 @pytest.mark.parametrize("depth", [2, 3])

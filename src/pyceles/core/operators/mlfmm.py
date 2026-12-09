@@ -118,7 +118,10 @@ class MLFMMLeafApplyGroup:
 
 @dataclass(frozen=True)
 class MLFMMSingleLevelOperators:
-    """Sampled far interactions over one occupied leaf level."""
+    """Sampled far interactions over one occupied leaf level.
+
+    Each fixed-offset source/target batch is strictly increasing in both ids.
+    """
 
     partition: MLFMMPartition
     source_order: int
@@ -134,7 +137,10 @@ class MLFMMSingleLevelOperators:
 
 @dataclass(frozen=True)
 class MLFMMLevelOperators:
-    """Prepared sampled HF data for one occupied multilevel hierarchy level."""
+    """Prepared sampled HF data for one occupied multilevel hierarchy level.
+
+    Each fixed-offset source/target batch is strictly increasing in both ids.
+    """
 
     level: int
     coords: np.ndarray
@@ -150,7 +156,11 @@ class MLFMMLevelOperators:
 
 @dataclass(frozen=True)
 class MLFMMTransferOperators:
-    """Sampled parent/child transfer operators between adjacent occupied levels."""
+    """Sampled parent/child transfers grouped by child-to-parent shift.
+
+    Each shift's child and parent ids are strictly increasing. Across shifts,
+    child ids form a disjoint cover of the child level.
+    """
 
     child_level: int
     parent_level: int
@@ -684,7 +694,7 @@ def _coords_to_centers(
 def _coords_far_offset_batches(
     coords: np.ndarray,
 ) -> dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]:
-    """Group directed far same-level occupied-box interactions by relative offset."""
+    """Group far box pairs by offset with increasing source and target ids."""
 
     coords_arr = np.asarray(coords, dtype=np.int64).reshape(-1, 3)
     grouped: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
@@ -759,6 +769,8 @@ def _build_multilevel_far_offset_batches(
     interaction is handled at this level only when the source and target boxes
     are not near neighbors themselves, but their parents are near neighbors.
     This avoids double-counting the far field across multiple hierarchy levels.
+    Lexicographic coordinates and fixed offsets make both index arrays strictly
+    increasing within each batch.
     """
 
     coords_arr = np.asarray(coords, dtype=np.int64).reshape(-1, 3)
@@ -1373,7 +1385,8 @@ def _single_level_translate(
         if adjoint:
             source, target = target, source
             diagonal = diagonal.conj()
-        np.add.at(result, target, values[source] * diagonal[None, None, :, None])
+        # A fixed spatial offset maps each source to a unique target row.
+        result[target] += values[source] * diagonal[None, None, :, None]
     return result
 
 
@@ -1613,6 +1626,8 @@ def build_multilevel_mlfmm_operators(
         )
         anterpolation = interpolation.transpose()
         grouped: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+        # Child ids are enumerated in coordinate order. A fixed octant shift
+        # preserves that order for parent ids and assigns each child once.
         for child_idx, parent_idx in enumerate(child.parent_indices):
             shift = (
                 int(child.coords[child_idx, 0] - 2 * parent.coords[int(parent_idx), 0]),
@@ -1694,7 +1709,8 @@ def _propagate_multilevel_directions(
             )
             mapped = apply_directional_transfer(child[child_ids], mapping)
             mapped *= phase[None, None, :, None]
-            np.add.at(parent, parent_ids, mapped)
+            # Within one child shift, each parent receives at most one row.
+            parent[parent_ids] += mapped
     incoming = [np.zeros_like(value) for value in values]
     for level_idx in range(operators.hf_start_level, operators.hf_end_level + 1):
         level = operators.levels[level_idx]
@@ -1703,11 +1719,8 @@ def _propagate_multilevel_directions(
             if adjoint:
                 source, target = target, source
                 diagonal = diagonal.conj()
-            np.add.at(
-                incoming[level_idx],
-                target,
-                values[level_idx][source] * diagonal[None, None, :, None],
-            )
+            # A fixed offset gives each target at most one contribution.
+            incoming[level_idx][target] += values[level_idx][source] * diagonal[None, None, :, None]
     # For the reverse operator this is the adjoint of forward aggregation.
     for transfer in operators.transfers:
         parent = incoming[transfer.parent_level]
@@ -1720,7 +1733,9 @@ def _propagate_multilevel_directions(
                 else transfer.phase_down_by_shift[shift]
             )
             shifted = parent[parent_ids] * phase[None, None, :, None]
-            np.add.at(child, child_ids, apply_directional_transfer(shifted, mapping))
+            # Each child row has one parent, while its existing M2L term must
+            # be retained, so accumulate into the disjoint child selection.
+            child[child_ids] += apply_directional_transfer(shifted, mapping)
     return incoming[operators.leaf_level]
 
 

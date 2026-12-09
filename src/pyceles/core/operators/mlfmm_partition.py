@@ -37,7 +37,6 @@ class MLFMMPartition:
     occupied_levels: tuple[tuple[MLFMMBox, ...], ...]
     leaves: tuple[MLFMMBox, ...]
     leaf_near_pairs: tuple[tuple[int, int], ...]
-    leaf_far_pairs: tuple[tuple[int, int], ...]
 
     @property
     def root_side_length(self) -> float:
@@ -155,7 +154,7 @@ def build_uniform_mlfmm_partition(
         occupied_levels.append(tuple(level_boxes))
 
     leaves = occupied_levels[-1] if occupied_levels else tuple()
-    leaf_near_pairs, leaf_far_pairs = classify_leaf_pairs(leaves)
+    leaf_near_pairs = build_leaf_near_pairs(leaves)
     return MLFMMPartition(
         root_center=np.asarray(root_center, dtype=float),
         root_half_size=float(root_half_size),
@@ -163,24 +162,21 @@ def build_uniform_mlfmm_partition(
         occupied_levels=tuple(occupied_levels),
         leaves=tuple(leaves),
         leaf_near_pairs=leaf_near_pairs,
-        leaf_far_pairs=leaf_far_pairs,
     )
 
 
-def classify_leaf_pairs(
+def build_leaf_near_pairs(
     leaves: tuple[MLFMMBox, ...] | list[MLFMMBox],
-) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
-    """Return sparse leaf-near pairs and omit explicit far-pair materialization.
+) -> tuple[tuple[int, int], ...]:
+    """Enumerate unordered Chebyshev-near leaf pairs with the 27-cell stencil.
 
-    For large occupied trees, storing all separated leaf pairs is quadratic in
-    occupied-leaf count and can dominate host memory before preparation starts.
-    We therefore enumerate only Chebyshev-near pairs via a 27-neighbor stencil
-    over occupied grid keys and keep `leaf_far_pairs` empty by design.
+    Far interactions belong to the sampled operators' per-level offset batches,
+    not the partition; no quadratic global far-pair list is constructed.
     """
 
     leaves_seq = tuple(leaves)
     if not leaves_seq:
-        return tuple(), tuple()
+        return ()
 
     coord_to_leaf: dict[tuple[int, int, int], int] = {}
     for i, leaf in enumerate(leaves_seq):
@@ -198,9 +194,7 @@ def classify_leaf_pairs(
                         continue
                     near_pairs.append((i, int(j)))
 
-    # Far pairs are grouped later where needed (single-level only), avoiding
-    # global quadratic pair storage in the partition object.
-    return tuple(near_pairs), tuple()
+    return tuple(near_pairs)
 
 
 def validate_leaf_size_floor(
@@ -246,8 +240,8 @@ def leaf_near_distance_bound(partition: MLFMMPartition) -> float:
 __all__ = [
     "MLFMMBox",
     "MLFMMPartition",
+    "build_leaf_near_pairs",
     "build_uniform_mlfmm_partition",
-    "classify_leaf_pairs",
     "leaf_near_distance_bound",
     "root_cube",
     "uniform_box_coords",

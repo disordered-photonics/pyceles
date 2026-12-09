@@ -21,8 +21,10 @@ pytestmark = [pytest.mark.unit, pytest.mark.fake_gpu]
         ([0], [3], "dst index out of bounds"),
         ([2**32], [0], "src index out of bounds"),
         ([0], [2**32], "dst index out of bounds"),
-        ([1, 1], [0, 1], "uniqueness"),
-        ([0, 1], [1, 1], "uniqueness"),
+        ([1, 1], [0, 1], "strictly increasing"),
+        ([0, 1], [1, 1], "strictly increasing"),
+        ([0, 2, 1], [0, 1, 2], "strictly increasing"),
+        ([0, 1, 2], [0, 2, 1], "strictly increasing"),
         ([0, 1], [1], "size mismatch"),
     ],
 )
@@ -35,7 +37,7 @@ def test_upload_rejects_invalid_rectangular_schedule(
             raise AssertionError("Invalid schedule reached upload")
 
     with pytest.raises(ValueError, match=message):
-        runtime._upload_unique_index_batch(
+        runtime._upload_sorted_index_batch(
             np.array(src, dtype=np.int64),
             np.array(dst, dtype=np.int64),
             cupy=NoUpload(),
@@ -54,15 +56,28 @@ def test_host_cache_packing_rejects_ids_before_narrowing(bad: int) -> None:
 
 
 @pytest.mark.parametrize("empty", [False, True])
-def test_upload_preserves_pair_order_and_int32_dtype(empty: bool) -> None:
-    src = np.array([] if empty else [4, 0, 3], dtype=np.int64)
-    dst = np.array([] if empty else [1, 2, 0], dtype=np.int64)
-    batch = runtime._upload_unique_index_batch(
+def test_upload_preserves_sorted_pairs_and_int32_dtype(empty: bool) -> None:
+    src = np.array([] if empty else [0, 3, 4], dtype=np.int64)
+    dst = np.array([] if empty else [0, 1, 2], dtype=np.int64)
+    batch = runtime._upload_sorted_index_batch(
         src, dst, cupy=np, name="batch", n_source_rows=5, n_destination_rows=3
     )
     assert batch.src_indices.dtype == batch.dst_indices.dtype == np.dtype(np.int32)
     np.testing.assert_array_equal(batch.src_indices, src)
     np.testing.assert_array_equal(batch.dst_indices, dst)
+
+
+def test_upload_accepts_strictly_increasing_schedule_rows() -> None:
+    batch = runtime._upload_sorted_index_batch(
+        np.array([0, 2, 4], dtype=np.int64),
+        np.array([1, 3, 5], dtype=np.int64),
+        cupy=np,
+        name="batch",
+        n_source_rows=6,
+        n_destination_rows=6,
+    )
+    np.testing.assert_array_equal(batch.src_indices, [0, 2, 4])
+    np.testing.assert_array_equal(batch.dst_indices, [1, 3, 5])
 
 
 class _NoReductions:
@@ -73,7 +88,7 @@ class _NoReductions:
 
 
 @pytest.mark.parametrize("kind", ["assign", "weighted", "gather"])
-def test_validated_accumulation_skips_only_bounds_reductions(
+def test_prepared_accumulation_needs_no_device_bounds_reductions(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     source = np.arange(24, dtype=np.complex128).reshape(4, 2, 3, 1)
@@ -100,8 +115,8 @@ def test_validated_accumulation_skips_only_bounds_reductions(
                 data.reshape(-1, 2, ndir, nrhs)[source_rows] * w[None, None, :, None]
             )
 
-    def apply(output: Any, rows: Any, *, cupy: Any, trusted: bool = False) -> None:
-        kwargs = dict(cupy=cupy, indices_validated=trusted)
+    def apply(output: Any, rows: Any, *, cupy: Any) -> None:
+        kwargs = dict(cupy=cupy)
         if kind == "assign":
             runtime._assign_at_complex128(output, rows, values, **kwargs)
         elif kind == "weighted":
@@ -116,28 +131,33 @@ def test_validated_accumulation_skips_only_bounds_reductions(
     }[kind]
     monkeypatch.setattr(runtime, factory, lambda: launch)
     expected = target.copy()
-    apply(expected, dst, cupy=np)
-    apply(target, dst, cupy=_NoReductions(), trusted=True)
+    if kind == "assign":
+        expected[dst] = values
+    else:
+        expected[dst] += values * weights[None, None, :, None]
+    apply(target, dst, cupy=_NoReductions())
     np.testing.assert_array_equal(target, expected)
-    assert len(launches) == 2
-    with pytest.raises(ValueError, match="out of bounds"):
-        apply(target, np.array([3, 0], dtype=np.int32), cupy=np)
+    assert len(launches) == 1
+    with pytest.raises(ValueError, match="C-contiguous complex128"):
+        apply(target.astype(np.complex64), dst, cupy=_NoReductions())
+    with pytest.raises(ValueError, match="C-contiguous complex128"):
+        apply(target[::-1], dst, cupy=_NoReductions())
     with pytest.raises(ValueError):
-        apply(target, np.array([0], dtype=np.int32), cupy=_NoReductions(), trusted=True)
-    assert len(launches) == 2
+        apply(target, np.array([0], dtype=np.int32), cupy=_NoReductions())
+    assert len(launches) == 1
 
 
 @pytest.mark.parametrize("selection", [range(0), range(2, 5), range(10, 12), range(8), range(3, 4)])
 @pytest.mark.parametrize("adjoint", [False, True])
-def test_contiguous_filter_preserves_generic_pair_order(selection: range, adjoint: bool) -> None:
+def test_contiguous_filter_preserves_sorted_batch_order(selection: range, adjoint: bool) -> None:
     class NoSearch:
         def __getattr__(self, name: str) -> Any:
             if name in ("searchsorted", "minimum"):
                 raise AssertionError("Known contiguous range must not binary search")
             return getattr(np, name)
 
-    src = np.array([3, 6, 0, 7, 2], dtype=np.int32)
-    dst = np.array([2, 1, 5, 3, 0], dtype=np.int32)
+    src = np.array([0, 2, 4, 6, 8], dtype=np.int32)
+    dst = np.array([0, 1, 2, 3, 4], dtype=np.int32)
     if adjoint:
         src, dst = dst, src
     expected = runtime._filter_batch_for_sorted_dst_ids(
@@ -165,8 +185,11 @@ def test_upload_rejects_leaf_id_overflow_before_narrowing() -> None:
     from types import SimpleNamespace
 
     group: Any = SimpleNamespace(leaf_ids=np.array([2**32], dtype=np.int64))
+    partition = runtime.CuPyMLFMMPartitionData(
+        np.array([0, 1], dtype=np.int32), np.array([0], dtype=np.int32)
+    )
     with pytest.raises(ValueError, match="leaf group ids index out of bounds"):
-        runtime._upload_leaf_groups((group,), n_leaves=1, cupy=np)
+        runtime._upload_leaf_groups((group,), partition=partition, cupy=np)
 
 
 @pytest.mark.parametrize("parent,child", [(-1, 0), (0, 2), (1, 1), (2, 3)])
@@ -202,8 +225,8 @@ def test_full_domain_filter_borrows_validated_pairs_without_device_work() -> Non
                 raise AssertionError("Full-domain filter must not dispatch device work")
             return getattr(np, name)
 
-    src = np.array([4, 1, 3], dtype=np.int32)
-    dst = np.array([2, 0, 1], dtype=np.int32)
+    src = np.array([1, 3, 4], dtype=np.int32)
+    dst = np.array([0, 1, 2], dtype=np.int32)
     src.setflags(write=False)
     dst.setflags(write=False)
     actual = runtime._filter_batch_for_sorted_dst_ids(
@@ -260,7 +283,7 @@ def test_single_chunk_partition_skips_sort_and_readback(chunk_size: int) -> None
             return getattr(np, name)
 
     ids = np.array([0, 3, 5, 9], dtype=np.int32)
-    queries = np.array([9, 0, 5], dtype=np.int32)
+    queries = np.array([0, 5, 9], dtype=np.int32)
     rows = np.array([6, 10, 4, 10, 1, 10], dtype=np.int32)[::2]
     result = runtime._partition_local_pairs_by_compact_unique_chunks(
         unique_ids_sorted=ids,
@@ -274,6 +297,33 @@ def test_single_chunk_partition_skips_sort_and_readback(chunk_size: int) -> None
     np.testing.assert_array_equal(ids[local], queries)
     np.testing.assert_array_equal(paired, rows)
     assert local.flags.c_contiguous and paired.flags.c_contiguous
+
+
+def test_sorted_chunk_partition_skips_pair_sort() -> None:
+    class NoPairSort:
+        def __getattr__(self, name: str) -> Any:
+            if name in ("argsort", "unique"):
+                raise AssertionError("Increasing query rows need no pair sorting")
+            if name == "asnumpy":
+                return np.asarray
+            return getattr(np, name)
+
+    ids = np.array([0, 2, 4, 6, 8, 10], dtype=np.int32)
+    queries = np.array([0, 4, 6, 10], dtype=np.int32)
+    paired = np.array([3, 5, 7, 9], dtype=np.int32)
+    partitions = runtime._partition_local_pairs_by_compact_unique_chunks(
+        unique_ids_sorted=ids,
+        query_ids=queries,
+        paired_rows=paired,
+        chunk_size=2,
+        cupy=NoPairSort(),
+    )
+    actual: list[tuple[int, int]] = []
+    for chunk, (local_rows, paired_rows) in partitions.items():
+        actual.extend(
+            zip((ids[2 * chunk + local_rows]).tolist(), paired_rows.tolist(), strict=True)
+        )
+    assert sorted(actual) == sorted(zip(queries.tolist(), paired.tolist(), strict=True))
 
 
 @pytest.mark.parametrize("one_group", [False, True])
@@ -331,3 +381,124 @@ def test_transfer_accepts_complete_child_partition() -> None:
         },
         n_children=3,
     )
+
+
+@pytest.mark.parametrize(
+    "offsets,particles,message",
+    [
+        ([0, 2, 2, 3], [0, 1, 2], "nonempty leaves"),
+        ([0, 2, 4], [0, 1, 2], "offsets index out of bounds"),
+        ([0, 2, 3], [0, 1, 1], "every particle exactly once"),
+        ([0, 2, 3], [0, 1, 2**32], "indices index out of bounds"),
+        ([0, 2, 2**32 + 3], [0, 1, 2], "offsets index out of bounds"),
+    ],
+)
+def test_host_partition_rejects_malformed_packed_rows(offsets, particles, message):
+    from types import SimpleNamespace
+
+    cache: Any = SimpleNamespace(
+        n_particles=3,
+        leaf_particle_offsets=np.array(offsets, dtype=np.int64),
+        leaf_particle_indices=np.array(particles, dtype=np.int64),
+        near_positions_flat=np.zeros(9),
+    )
+    with pytest.raises(ValueError, match=message):
+        runtime._partition_from_host_cache(cache)
+
+
+@pytest.mark.parametrize("particles", [[1, 0], [0, 2], [0, 2**32]])
+def test_leaf_groups_must_match_canonical_particle_rows(particles):
+    from types import SimpleNamespace
+
+    partition = runtime.CuPyMLFMMPartitionData(
+        np.array([0, 2, 3], dtype=np.int32), np.array([0, 1, 2], dtype=np.int32)
+    )
+    group: Any = SimpleNamespace(
+        occupancy=2,
+        leaf_ids=np.array([0]),
+        particle_indices=np.array([particles], dtype=np.int64),
+        pair_deltas=np.zeros((1, 2, 3)),
+    )
+    with pytest.raises(ValueError, match=r"leaf group particle indices|Leaf group particles"):
+        runtime._upload_leaf_groups((group,), partition=partition, cupy=np)
+
+
+def test_valid_leaf_groups_match_packed_partition():
+    from types import SimpleNamespace
+
+    partition = runtime.CuPyMLFMMPartitionData(
+        np.array([0, 2, 3], dtype=np.int32), np.array([0, 2, 1], dtype=np.int32)
+    )
+    groups: Any = (
+        SimpleNamespace(
+            occupancy=1,
+            leaf_ids=np.array([1]),
+            particle_indices=np.array([[1]]),
+            pair_deltas=np.zeros((1, 1, 3)),
+        ),
+        SimpleNamespace(
+            occupancy=2,
+            leaf_ids=np.array([0]),
+            particle_indices=np.array([[0, 2]]),
+            pair_deltas=np.zeros((1, 2, 3)),
+        ),
+    )
+    uploaded = runtime._upload_leaf_groups(groups, partition=partition, cupy=np)
+    for group, original in zip(uploaded, groups, strict=True):
+        np.testing.assert_array_equal(group.particle_indices, original.particle_indices)
+        assert group.particle_indices.dtype == np.int32
+
+
+@pytest.mark.parametrize(
+    "source,target,message",
+    [
+        ([0], [1], "near dst index out of bounds"),
+        ([2**32], [0], "near src index out of bounds"),
+        ([0], [], "size mismatch"),
+    ],
+)
+def test_near_schedule_rejects_bad_indices_before_upload(source, target, message):
+    from types import SimpleNamespace
+
+    partition = runtime.CuPyMLFMMPartitionData(
+        np.array([0, 1], dtype=np.int32), np.array([0], dtype=np.int32)
+    )
+    cache: Any = SimpleNamespace(
+        near_src_leaf_indices=np.array(source, dtype=np.int64),
+        near_dst_leaf_indices=np.array(target, dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match=message):
+        runtime._upload_exact_near_pair_data_from_host_cache(cache, partition=partition, cupy=np)
+
+
+@pytest.mark.parametrize("chunk_size", [2, 8])
+def test_single_filtered_batch_is_already_the_compact_union(chunk_size):
+    class NoUnion:
+        def __getattr__(self, name: str) -> Any:
+            if name in ("unique", "searchsorted", "argsort"):
+                raise AssertionError("One monotone batch is already the compact union")
+            if name == "asnumpy":
+                return np.asarray
+            return getattr(np, name)
+
+    src = np.array([0, 3, 5, 9], dtype=np.int32)
+    dst = np.array([0, 1, 2, 4], dtype=np.int32)
+    src.flags.writeable = dst.flags.writeable = False
+    union, schedules = runtime._build_compact_streamed_schedules(
+        batches=(("offset", src, dst),),
+        destination_id_groups=(range(5),),
+        chunk_size=chunk_size,
+        cupy=NoUnion(),
+        n_destination_rows=5,
+    )
+    np.testing.assert_array_equal(union, src)
+    assert np.shares_memory(union, src)
+    [(tag, partitions)] = schedules[0]
+    assert tag == "offset"
+    for chunk, (rows, paired) in partitions.items():
+        start = chunk * chunk_size
+        stop = start + len(rows)
+        np.testing.assert_array_equal(union[start + rows], src[start:stop])
+        np.testing.assert_array_equal(paired, dst[start:stop])
+    if chunk_size >= len(src):
+        assert np.shares_memory(partitions[0][1], dst)

@@ -218,8 +218,8 @@ class CuPyMLFMMPartitionData:
 class CuPyOffsetBatchData:
     """Device copy of grouped source/target index batches for one relative offset.
 
-    Grouped schedules are validated for bounds and uniqueness during upload,
-    so repeated apply can run non-atomic unique-index accumulation kernels.
+    Grouped schedules are validated as strictly increasing during upload, so
+    repeated apply can use monotone chunk partitioning and non-atomic kernels.
     """
 
     src_indices: Any
@@ -440,20 +440,19 @@ def _as_numpy_1d(arr: np.ndarray, *, dtype: npt.DTypeLike, name: str) -> np.ndar
 
 
 def _pack_index_lists(
-    index_lists: tuple[np.ndarray, ...] | list[np.ndarray],
+    index_lists: tuple[np.ndarray, ...] | list[np.ndarray], *, n_particles: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    offsets = np.zeros((len(index_lists) + 1,), dtype=np.int32)
-    flat_parts: list[np.ndarray] = []
-    cursor = 0
-    for i, values in enumerate(index_lists):
-        arr = np.asarray(values, dtype=np.int32).reshape(-1)
-        flat_parts.append(np.ascontiguousarray(arr))
-        cursor += int(arr.size)
-        offsets[i + 1] = cursor
-    flat = (
-        np.concatenate(flat_parts, dtype=np.int32) if flat_parts else np.zeros((0,), dtype=np.int32)
+    """Pack particle rows after checking values and cumulative offsets."""
+    lengths = np.asarray([values.size for values in index_lists], dtype=np.int64)
+    offsets = np.empty(len(lengths) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, out=offsets[1:])
+    if int(offsets[-1]) > np.iinfo(np.int32).max:
+        raise ValueError("Packed MLFMM particle offsets do not fit int32.")
+    flat = np.concatenate(index_lists) if index_lists else np.empty(0, dtype=np.int64)
+    return offsets.astype(np.int32), _validated_host_indices(
+        flat, n_rows=n_particles, name="leaf particle indices"
     )
-    return offsets, flat
 
 
 def _translation_legendre_coefficients(max_degree: int, dtype: Any = np.float64) -> np.ndarray:
@@ -699,7 +698,7 @@ def _validated_host_indices(indices: np.ndarray, *, n_rows: int, name: str) -> n
     return np.ascontiguousarray(values, dtype=np.int32)
 
 
-def _upload_unique_index_batch(
+def _upload_sorted_index_batch(
     source_indices: np.ndarray,
     destination_indices: np.ndarray,
     *,
@@ -708,7 +707,7 @@ def _upload_unique_index_batch(
     n_source_rows: int,
     n_destination_rows: int,
 ) -> CuPyOffsetBatchData:
-    """Upload one unique grouped source/destination schedule."""
+    """Upload one strictly increasing source/destination schedule."""
 
     src = _validated_host_indices(source_indices, n_rows=n_source_rows, name=f"{name}.src")
     dst = _validated_host_indices(
@@ -716,12 +715,12 @@ def _upload_unique_index_batch(
     )
     if src.size != dst.size:
         raise ValueError(f"{name} source/target batch size mismatch: {src.size} vs {dst.size}.")
-    src_unique = bool(np.unique(src).size == src.size)
-    dst_unique = bool(np.unique(dst).size == dst.size)
-    if not src_unique or not dst_unique:
+    src_sorted = bool(src.size < 2 or np.all(src[1:] > src[:-1]))
+    dst_sorted = bool(dst.size < 2 or np.all(dst[1:] > dst[:-1]))
+    if not src_sorted or not dst_sorted:
         raise ValueError(
-            f"{name} violates grouped uniqueness contract "
-            f"(src_unique={src_unique}, dst_unique={dst_unique})."
+            f"{name} source and destination indices must be strictly increasing "
+            f"(src_sorted={src_sorted}, dst_sorted={dst_sorted})."
         )
     return CuPyOffsetBatchData(
         src_indices=cupy.asarray(src, dtype=cupy.int32),
@@ -737,10 +736,10 @@ def _upload_offset_batches(
     n_source_rows: int,
     n_destination_rows: int,
 ) -> dict[Offset3, CuPyOffsetBatchData]:
-    """Upload grouped source/target batches and enforce uniqueness contract."""
+    """Upload grouped source/target batches and enforce strict ordering."""
 
     return {
-        offset: _upload_unique_index_batch(
+        offset: _upload_sorted_index_batch(
             src_idx,
             dst_idx,
             cupy=cupy,
@@ -753,11 +752,31 @@ def _upload_offset_batches(
 
 
 def _partition_from_host_cache(cache: CuPyMLFMMHostCacheData) -> CuPyMLFMMPartitionData:
-    """Build upload-only partition lookup from compact host cache data."""
-
+    """Validate complete particle ownership before preparing native kernels."""
+    n_particles = cache.n_particles
+    offsets = _validated_host_indices(
+        cache.leaf_particle_offsets, n_rows=n_particles + 1, name="leaf particle offsets"
+    )
+    indices = _validated_host_indices(
+        cache.leaf_particle_indices, n_rows=n_particles, name="leaf particle indices"
+    )
+    if (
+        offsets.size < 2
+        or offsets[0] != 0
+        or offsets[-1] != n_particles
+        or indices.size != n_particles
+        or np.any(offsets[1:] <= offsets[:-1])
+    ):
+        raise ValueError("Packed leaf particle offsets must delimit nonempty leaves exactly.")
+    seen = np.zeros(n_particles, dtype=bool)
+    seen[indices] = True
+    if not seen.all():
+        raise ValueError("Packed leaf partition must cover every particle exactly once.")
+    if np.asarray(cache.near_positions_flat).size != 3 * n_particles:
+        raise ValueError("Near positions must contain three coordinates per particle.")
     return CuPyMLFMMPartitionData(
-        leaf_particle_offsets_host=np.asarray(cache.leaf_particle_offsets, dtype=np.int32),
-        leaf_particle_indices_host=np.asarray(cache.leaf_particle_indices, dtype=np.int32),
+        leaf_particle_offsets_host=offsets,
+        leaf_particle_indices_host=indices,
     )
 
 
@@ -927,7 +946,7 @@ def _build_mlfmm_cupy_host_cache(
     )
     partition = coupling.resolved_plan.partition
     leaf_offsets, leaf_indices = _pack_index_lists(
-        [leaf.particle_indices for leaf in partition.leaves]
+        [leaf.particle_indices for leaf in partition.leaves], n_particles=len(coupling.positions)
     )
     dst_leaf_indices, src_leaf_indices = _build_exact_near_leaf_pair_schedule(partition)
     plan = coupling.resolved_plan
@@ -1023,22 +1042,36 @@ def _upload_translation_tables(
 def _upload_leaf_groups(
     groups: tuple[MLFMMLeafApplyGroup, ...],
     *,
-    n_leaves: int,
+    partition: CuPyMLFMMPartitionData,
     cupy: Any,
 ) -> tuple[CuPyLeafApplyGroupData, ...]:
-    """Upload each leaf exactly once with its high-precision centre offsets."""
+    """Upload occupancy groups that match the packed canonical partition."""
+    offsets = partition.leaf_particle_offsets_host
+    particles = partition.leaf_particle_indices_host
+    n_leaves = offsets.size - 1
     seen = np.zeros(n_leaves, dtype=bool)
     result = []
     for group in groups:
         ids = _validated_host_indices(group.leaf_ids, n_rows=n_leaves, name="leaf group ids")
-        indices = np.ascontiguousarray(group.particle_indices, dtype=np.int32)
-        deltas = np.ascontiguousarray(group.pair_deltas, dtype=np.float64).reshape(-1, 3)
-        if indices.shape != (len(ids), group.occupancy) or deltas.shape[0] != indices.size:
+        if (
+            group.occupancy <= 0
+            or group.particle_indices.shape != (len(ids), group.occupancy)
+            or group.pair_deltas.shape != (len(ids), group.occupancy, 3)
+        ):
             raise ValueError("Leaf geometry schedule dimensions are inconsistent.")
+        indices = _validated_host_indices(
+            group.particle_indices, n_rows=particles.size, name="leaf group particle indices"
+        ).reshape(len(ids), group.occupancy)
+        deltas = np.ascontiguousarray(group.pair_deltas, dtype=np.float64).reshape(-1, 3)
         if len(ids) and np.any(ids[1:] <= ids[:-1]):
             raise ValueError("Leaf group ids must be strictly increasing.")
         if np.any(seen[ids]):
             raise ValueError("Leaf groups must cover every leaf exactly once.")
+        if np.any(offsets[ids + 1] - offsets[ids] != group.occupancy):
+            raise ValueError("Leaf group occupancy differs from the packed particle partition.")
+        rows = offsets[ids, None] + np.arange(group.occupancy, dtype=np.int32)
+        if not np.array_equal(indices, particles[rows]):
+            raise ValueError("Leaf group particles differ from the packed particle partition.")
         seen[ids] = True
         result.append(
             CuPyLeafApplyGroupData(
@@ -1079,7 +1112,7 @@ def _upload_single_level(
             directions=cupy.asarray(single.directions, dtype=cupy.float64, order="C"),
             k=complex(k),
         ),
-        leaf_groups=_upload_leaf_groups(single.leaf_groups, n_leaves=n_leaves, cupy=cupy),
+        leaf_groups=_upload_leaf_groups(single.leaf_groups, partition=partition, cupy=cupy),
         far_offset_batches=_upload_offset_batches(
             single.far_offset_batches,
             cupy=cupy,
@@ -1224,7 +1257,7 @@ def _upload_multilevel(
         hf_start_level=multilevel.hf_start_level,
         hf_end_level=multilevel.hf_end_level,
         n_leaves=n_leaves,
-        leaf_groups=_upload_leaf_groups(multilevel.leaf_groups, n_leaves=n_leaves, cupy=cupy),
+        leaf_groups=_upload_leaf_groups(multilevel.leaf_groups, partition=partition, cupy=cupy),
     )
 
 
@@ -1284,9 +1317,14 @@ def _resolve_exact_near_static_tables_from_host_cache(
 
 
 def _upload_exact_near_pair_data_from_host_cache(
-    cache: CuPyMLFMMHostCacheData, *, cupy: Any
+    cache: CuPyMLFMMHostCacheData, *, partition: CuPyMLFMMPartitionData, cupy: Any
 ) -> CuPyMLFMMNearPairData:
     """Upload exact-near leaf schedule and translation payload from host cache."""
+    n_leaves = partition.leaf_particle_offsets_host.size - 1
+    dst = _validated_host_indices(cache.near_dst_leaf_indices, n_rows=n_leaves, name="near dst")
+    src = _validated_host_indices(cache.near_src_leaf_indices, n_rows=n_leaves, name="near src")
+    if dst.size != src.size:
+        raise ValueError("Near leaf pair source/target batch size mismatch.")
 
     near_dtype = np.dtype(cache.near_dtype)
     if near_dtype == np.dtype(np.complex64):
@@ -1315,22 +1353,22 @@ def _upload_exact_near_pair_data_from_host_cache(
             blocking=True,
         ),
         leaf_particle_offsets=cupy.asarray(
-            np.ascontiguousarray(np.asarray(cache.leaf_particle_offsets, dtype=np.int32)),
+            partition.leaf_particle_offsets_host,
             dtype=cupy.int32,
             blocking=True,
         ),
         leaf_particle_indices=cupy.asarray(
-            np.ascontiguousarray(np.asarray(cache.leaf_particle_indices, dtype=np.int32)),
+            partition.leaf_particle_indices_host,
             dtype=cupy.int32,
             blocking=True,
         ),
         dst_leaf_indices=cupy.asarray(
-            np.ascontiguousarray(np.asarray(cache.near_dst_leaf_indices, dtype=np.int32)),
+            dst,
             dtype=cupy.int32,
             blocking=True,
         ),
         src_leaf_indices=cupy.asarray(
-            np.ascontiguousarray(np.asarray(cache.near_src_leaf_indices, dtype=np.int32)),
+            src,
             dtype=cupy.int32,
             blocking=True,
         ),
@@ -1802,19 +1840,15 @@ def _assign_at_complex128(
     values: Any,
     *,
     cupy: Any,
-    indices_validated: bool = False,
 ) -> None:
-    """Assign unique destination rows for complex128 batches on device.
+    """Assign unique destination rows from a prepared schedule on device."""
 
-    ``indices_validated`` is internal: only upload-validated schedules and their
-    compact restrictions may skip the device bounds reductions. Destination
-    indices must be unique in both paths (the raw kernel is non-atomic).
-    """
-
-    idx = cupy.asarray(indices, dtype=cupy.int32).reshape(-1)
+    idx = cupy.ascontiguousarray(indices, dtype=cupy.int32).reshape(-1)
     if int(idx.size) == 0:
         return
-    tgt = cupy.asarray(target, dtype=cupy.complex128)
+    tgt = cupy.asarray(target)
+    if tgt.dtype != cupy.complex128 or not tgt.flags.c_contiguous:
+        raise ValueError("Directional target must be C-contiguous complex128.")
     values_arr = cupy.asarray(values, dtype=cupy.complex128)
     if int(values_arr.shape[0]) != int(idx.size):
         raise ValueError(
@@ -1827,13 +1861,7 @@ def _assign_at_complex128(
     if width <= 0:
         raise ValueError("Scatter assignment trailing width must be positive.")
     values_flat = cupy.ascontiguousarray(values_arr.reshape(int(idx.size), width))
-    if not bool(tgt.flags.c_contiguous):
-        raise ValueError("Scatter assignment target must be C-contiguous.")
     out_flat = tgt.reshape(int(tgt.shape[0]), width)
-    if not indices_validated and (
-        int(cupy.max(idx)) >= int(tgt.shape[0]) or int(cupy.min(idx)) < 0
-    ):
-        raise ValueError("Scatter assignment index out of bounds for target tensor.")
 
     kernel = _assign_unique_complex128_raw_kernel()
     threads = 256
@@ -1859,19 +1887,17 @@ def _weighted_add_at_complex128(
     weights: Any,
     *,
     cupy: Any,
-    indices_validated: bool = False,
 ) -> None:
-    """Apply weighted `add.at` for unique destination rows.
+    """Apply weighted additions for unique rows from a prepared schedule."""
 
-    The internal validation contract is the same as in `_assign_at_complex128`.
-    """
-
-    idx = cupy.asarray(indices, dtype=cupy.int32).reshape(-1)
+    idx = cupy.ascontiguousarray(indices, dtype=cupy.int32).reshape(-1)
     if int(idx.size) == 0:
         return
-    tgt = cupy.asarray(target, dtype=cupy.complex128)
+    tgt = cupy.asarray(target)
+    if tgt.dtype != cupy.complex128 or not tgt.flags.c_contiguous:
+        raise ValueError("Directional target must be C-contiguous complex128.")
     vals = cupy.asarray(values, dtype=cupy.complex128)
-    w = cupy.asarray(weights, dtype=cupy.complex128).reshape(-1)
+    w = cupy.ascontiguousarray(weights, dtype=cupy.complex128).reshape(-1)
     if vals.ndim != 4 or int(vals.shape[0]) != int(idx.size):
         raise ValueError(
             "Weighted add-at expects values with shape (n_pairs, 2, ndir, nrhs). "
@@ -1897,10 +1923,6 @@ def _weighted_add_at_complex128(
             f"target={tuple(int(v) for v in tgt.shape[1:])}, "
             f"values={tuple(int(v) for v in vals.shape[1:])}."
         )
-    if not indices_validated and (
-        int(cupy.max(idx)) >= int(tgt.shape[0]) or int(cupy.min(idx)) < 0
-    ):
-        raise ValueError("Weighted add-at index out of bounds for target tensor.")
     vals_flat = cupy.ascontiguousarray(vals.reshape(int(idx.size), -1))
     out_flat = tgt.reshape(-1)
     threads = 256
@@ -1930,15 +1952,11 @@ def _weighted_gather_add_complex128(
     weights: Any,
     *,
     cupy: Any,
-    indices_validated: bool = False,
 ) -> None:
-    """Gather, weight and add directional rows with unique destination indices.
+    """Gather and add directional rows using a prepared index schedule."""
 
-    The internal validation contract is the same as in `_assign_at_complex128`.
-    """
-
-    src = cupy.asarray(src_indices, dtype=cupy.int32).reshape(-1)
-    dst = cupy.asarray(dst_indices, dtype=cupy.int32).reshape(-1)
+    src = cupy.ascontiguousarray(src_indices, dtype=cupy.int32).reshape(-1)
+    dst = cupy.ascontiguousarray(dst_indices, dtype=cupy.int32).reshape(-1)
     if int(src.size) == 0:
         return
     if int(src.size) != int(dst.size):
@@ -1947,11 +1965,15 @@ def _weighted_gather_add_complex128(
             f"{int(src.size)} vs {int(dst.size)}."
         )
     src_arr = cupy.asarray(source_values, dtype=cupy.complex128)
-    tgt = cupy.asarray(target, dtype=cupy.complex128)
-    w = cupy.asarray(weights, dtype=cupy.complex128).reshape(-1)
-    if src_arr.ndim != 4:
+    tgt = cupy.asarray(target)
+    if tgt.dtype != cupy.complex128 or not tgt.flags.c_contiguous:
+        raise ValueError("Directional target must be C-contiguous complex128.")
+    w = cupy.ascontiguousarray(weights, dtype=cupy.complex128).reshape(-1)
+    if not src_arr.flags.c_contiguous:
+        raise ValueError("Directional source must be C-contiguous.")
+    if src_arr.ndim != 4 or tgt.ndim != 4:
         raise ValueError(
-            f"Weighted gather-add expects source shape (nbox, {_SAMPLED_DIRECTIONAL_CHANNELS}, ndir, nrhs), got ndim={src_arr.ndim}."
+            f"Weighted gather-add expects source shape (nbox, {_SAMPLED_DIRECTIONAL_CHANNELS}, ndir, nrhs), got source ndim={src_arr.ndim}, target ndim={tgt.ndim}."
         )
     if (
         int(src_arr.shape[1]) != _SAMPLED_DIRECTIONAL_CHANNELS
@@ -1971,13 +1993,6 @@ def _weighted_gather_add_complex128(
             f"source={tuple(int(v) for v in src_arr.shape[1:])}, "
             f"target={tuple(int(v) for v in tgt.shape[1:])}."
         )
-    if not indices_validated and (
-        int(cupy.max(src)) >= int(src_arr.shape[0])
-        or int(cupy.min(src)) < 0
-        or int(cupy.max(dst)) >= int(tgt.shape[0])
-        or int(cupy.min(dst)) < 0
-    ):
-        raise ValueError("Weighted gather-add index out of bounds.")
 
     threads = 256
     total = int(src.size) * _SAMPLED_DIRECTIONAL_CHANNELS * int(w.size) * int(src_arr.shape[3])
@@ -2008,13 +2023,10 @@ def _transfer_up_unique_complex128(
     phase: Any,
     *,
     cupy: Any,
-    indices_validated: bool = False,
 ) -> None:
     """Apply the spectral upward map, then the origin-shift phase."""
     mapped = apply_directional_transfer(source_values[src_indices], map_data, cupy=cupy)
-    _weighted_add_at_complex128(
-        target, dst_indices, mapped, phase, cupy=cupy, indices_validated=indices_validated
-    )
+    _weighted_add_at_complex128(target, dst_indices, mapped, phase, cupy=cupy)
 
 
 def _transfer_down_assign_complex128(
@@ -2026,7 +2038,6 @@ def _transfer_down_assign_complex128(
     phase: Any,
     *,
     cupy: Any,
-    indices_validated: bool = False,
 ) -> None:
     """Assign child rows after the downward phase and transpose spectral map."""
     # Advanced indexing owns this chunk; phase it in place without retaining
@@ -2035,9 +2046,7 @@ def _transfer_down_assign_complex128(
     shifted *= phase[None, None, :, None]
     mapped = apply_directional_transfer(shifted, map_data, cupy=cupy)
     del shifted
-    _assign_at_complex128(
-        target, dst_indices, mapped, cupy=cupy, indices_validated=indices_validated
-    )
+    _assign_at_complex128(target, dst_indices, mapped, cupy=cupy)
 
 
 def _transfer_down_adjoint_unique_complex128(
@@ -2049,7 +2058,6 @@ def _transfer_down_adjoint_unique_complex128(
     phase: Any,
     *,
     cupy: Any,
-    indices_validated: bool = False,
 ) -> None:
     """Reverse one downward transfer using its paired upward map.
 
@@ -2067,7 +2075,6 @@ def _transfer_down_adjoint_unique_complex128(
         transfer.map_up,
         phase_adj,
         cupy=cupy,
-        indices_validated=indices_validated,
     )
 
 
@@ -2080,7 +2087,6 @@ def _transfer_up_adjoint_assign_complex128(
     phase: Any,
     *,
     cupy: Any,
-    indices_validated: bool = False,
 ) -> None:
     """Assign child adjoints using the Hermitian transpose of the upward map."""
 
@@ -2093,7 +2099,6 @@ def _transfer_up_adjoint_assign_complex128(
         transfer.map_down,
         phase_adj,
         cupy=cupy,
-        indices_validated=indices_validated,
     )
 
 
@@ -2686,7 +2691,6 @@ def _apply_single_level_far(
             if adjoint
             else single.offset_diagonals[offset],
             cupy=cupy,
-            indices_validated=True,
         )
     if receive is not None:
         receive(incoming, ids)
@@ -2832,19 +2836,13 @@ def _filter_batch_for_sorted_dst_ids(
         if start:
             local_rows -= start
         return src_all[matched_rows], local_rows
-    dst_ids = cupy.asarray(dst_ids_sorted, dtype=cupy.int32).reshape(-1)
-    if int(dst_ids.size) == 0:
-        return None
     # Restricting a unique batch to sorted unique destination ids preserves
-    # uniqueness and maps every retained destination into the local row range.
-    positions = cupy.searchsorted(dst_ids, dst_all)
-    max_index = int(dst_ids.size) - 1
-    clamped = cupy.minimum(positions, max_index)
-    valid = (positions < int(dst_ids.size)) & (dst_ids[clamped] == dst_all)
-    matched_rows = cupy.nonzero(valid)[0].astype(cupy.int32, copy=False)
-    if int(matched_rows.size) == 0:
+    # row order and uniqueness, and maps each destination to its compact row.
+    matched = _matched_sorted_rows(container_ids=dst_ids_sorted, selected_ids=dst_all, cupy=cupy)
+    if matched is None:
         return None
-    return src_all[matched_rows], positions[matched_rows].astype(cupy.int32, copy=False)
+    matched_rows, local_rows = matched
+    return src_all[matched_rows], local_rows
 
 
 def _partition_local_pairs_by_compact_unique_chunks(
@@ -2857,17 +2855,19 @@ def _partition_local_pairs_by_compact_unique_chunks(
 ) -> dict[int, tuple[Any, Any]]:
     """Bucket pairs into `(query_chunk_row, paired_row)` schedules.
 
-    The caller constructs the sorted unique superset from these queries. The
-    local mapping and chunk partition preserve the upload-validated uniqueness
-    and keep both row arrays within their respective directional chunks. Resolve the
-    paired rows while preparing the schedule, so traversal need not retain the
+    Query ids are a sorted subset of the upload-validated strictly increasing
+    schedule. The local mapping and chunk partition preserve uniqueness and
+    keep both row arrays within their respective directional chunks. Resolve
+    paired rows while preparing the schedule so traversal need not retain the
     original filtered ids or gather destination rows on every chunk apply.
     """
 
     if int(query_ids.size) == 0:
         return {}
-    unique_local_rows = cupy.searchsorted(unique_ids_sorted, query_ids).astype(
-        cupy.int32, copy=False
+    unique_local_rows = (
+        cupy.arange(query_ids.size, dtype=cupy.int32)
+        if query_ids is unique_ids_sorted
+        else cupy.searchsorted(unique_ids_sorted, query_ids).astype(cupy.int32, copy=False)
     )
     chunk_size = int(chunk_size)
     if int(unique_ids_sorted.size) <= chunk_size:
@@ -2875,14 +2875,21 @@ def _partition_local_pairs_by_compact_unique_chunks(
         # and read-only; there is no partition boundary to find on the host.
         return {0: (unique_local_rows, cupy.ascontiguousarray(paired_rows))}
     chunk_indices = unique_local_rows // chunk_size
-    order = cupy.argsort(chunk_indices)
-    chunk_indices_sorted = chunk_indices[order]
-    paired_rows_sorted = paired_rows[order]
-    unique_local_rows_sorted = unique_local_rows[order]
-    chunk_ids, start_rows, counts = cupy.unique(
-        chunk_indices_sorted,
-        return_index=True,
-        return_counts=True,
+    # Increasing query ids map to increasing compact rows, so chunk ids are
+    # already ordered. Find their run boundaries without a device sort/reduce.
+    start_rows = cupy.concatenate(
+        (
+            cupy.zeros(1, dtype=cupy.int32),
+            cupy.nonzero(chunk_indices[1:] != chunk_indices[:-1])[0].astype(cupy.int32, copy=False)
+            + 1,
+        )
+    )
+    chunk_ids = chunk_indices[start_rows]
+    stop_rows = cupy.concatenate(
+        (
+            start_rows[1:],
+            cupy.asarray([int(unique_local_rows.size)], dtype=cupy.int32),
+        )
     )
     partitions: dict[int, tuple[Any, Any]] = {}
     partition_triplets = np.asarray(
@@ -2891,19 +2898,19 @@ def _partition_local_pairs_by_compact_unique_chunks(
                 (
                     chunk_ids.astype(cupy.int32, copy=False),
                     start_rows.astype(cupy.int32, copy=False),
-                    counts.astype(cupy.int32, copy=False),
+                    stop_rows,
                 ),
                 axis=1,
             )
         ),
         dtype=np.int32,
     )
-    unique_local_rows_sorted %= chunk_size
-    for chunk_idx, start, count in partition_triplets.tolist():
-        row_slice = slice(int(start), int(start) + int(count))
-        partitions[int(chunk_idx)] = (
-            unique_local_rows_sorted[row_slice],
-            paired_rows_sorted[row_slice],
+    unique_local_rows %= chunk_size
+    for chunk_idx, start, stop in partition_triplets.tolist():
+        row_slice = slice(start, stop)
+        partitions[chunk_idx] = (
+            unique_local_rows[row_slice].copy(),
+            paired_rows[row_slice].copy(),
         )
     return partitions
 
@@ -2943,9 +2950,13 @@ def _build_compact_streamed_schedules(
         filtered_by_group.append(filtered_offsets)
     if not source_batches:
         return cupy.empty(0, dtype=cupy.int32), [[] for _ in filtered_by_group]
-    source_ids_unique = cupy.unique(
-        source_batches[0] if len(source_batches) == 1 else cupy.concatenate(source_batches, axis=0)
-    ).astype(cupy.int32, copy=False)
+    # One filtered offset batch is already a strictly increasing union. Only
+    # distinct batches can overlap and therefore require sorting and deduping.
+    source_ids_unique = (
+        source_batches[0]
+        if len(source_batches) == 1
+        else cupy.unique(cupy.concatenate(source_batches, axis=0)).astype(cupy.int32, copy=False)
+    )
     del source_batches
     matches_by_group: list[list[tuple[Any, dict[int, tuple[Any, Any]]]]] = []
     for filtered_offsets in filtered_by_group:
@@ -3298,7 +3309,6 @@ def _apply_same_level_far_streamed_chunk_group(
                     source_ids_all,
                     diagonal,
                     cupy=cupy,
-                    indices_validated=True,
                 )
                 del filtered, source_ids_all, dst_local_all
         _accumulate_stream_seconds(
@@ -3381,7 +3391,6 @@ def _apply_same_level_far_streamed_chunk_group(
                     source_local,
                     diagonal,
                     cupy=cupy,
-                    indices_validated=True,
                 )
         source_outgoing = None
 
@@ -3476,7 +3485,6 @@ def _build_child_incoming_chunk_streamed(
             transfer_down.map_down,
             transfer_down.phase_down_by_shift[shift],
             cupy=cupy,
-            indices_validated=True,
         )
     return child_incoming
 
@@ -3667,7 +3675,6 @@ def _build_outgoing_subset_streamed(
                 transfer.map_up,
                 transfer.phase_up_by_shift[shift],
                 cupy=cupy,
-                indices_validated=True,
             )
             del filtered, child_ids_all, parent_local_all
         _accumulate_stream_seconds(
@@ -3724,7 +3731,6 @@ def _build_outgoing_subset_streamed(
                 transfer.map_up,
                 transfer.phase_up_by_shift[shift],
                 cupy=cupy,
-                indices_validated=True,
             )
         child_outgoing = None
     _accumulate_stream_seconds(
@@ -3882,7 +3888,6 @@ def _build_incoming_adjoint_subset_streamed(
                 transfer,
                 transfer.phase_down_by_shift[shift],
                 cupy=cupy,
-                indices_validated=True,
             )
         child_adjoint = None
     return incoming_adjoint
@@ -3990,7 +3995,6 @@ def _scatter_outgoing_adjoint_subset_streamed(
                 transfer,
                 transfer.phase_up_by_shift[shift],
                 cupy=cupy,
-                indices_validated=True,
             )
         _scatter_outgoing_adjoint_subset_streamed(
             levels=levels,
@@ -4093,7 +4097,6 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
                     destination_local,
                     cupy.conjugate(diagonal),
                     cupy=cupy,
-                    indices_validated=True,
                 )
         incoming_adjoint = None
 
@@ -5368,9 +5371,11 @@ def prepare_mlfmm_cupy_data(
             f"Resolved stage is {stage!r}."
         )
 
-    cupy, _ = import_cupy()
     partition_data = _partition_from_host_cache(host_cache)
-    near_pairs = _upload_exact_near_pair_data_from_host_cache(host_cache, cupy=cupy)
+    cupy, _ = import_cupy()
+    near_pairs = _upload_exact_near_pair_data_from_host_cache(
+        host_cache, partition=partition_data, cupy=cupy
+    )
     single_level_data: CuPyMLFMMSingleLevelData | None = None
     multilevel_data: CuPyMLFMMMultilevelData | None = None
     if stage == "single_level":

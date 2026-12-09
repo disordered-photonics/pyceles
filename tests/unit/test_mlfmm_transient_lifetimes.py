@@ -38,9 +38,7 @@ def test_downward_phase_mutates_only_the_owned_gather(
         shifted_refs.append(weakref.ref(values))
         return np.einsum("ij,bcjr->bcir", matrix, values)
 
-    def accumulate(
-        output: Any, rows: Any, values: Any, *, cupy: Any, indices_validated: bool
-    ) -> None:
+    def accumulate(output: Any, rows: Any, values: Any, *, cupy: Any) -> None:
         assert shifted_refs[-1]() is None
         output[rows] = values
 
@@ -70,8 +68,16 @@ def test_compact_schedules_retain_only_final_pairs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     batches = [
-        ("a", np.array([6, 1, 4, 8], dtype=np.int32), np.array([0, 2, 5, 7], dtype=np.int32)),
-        ("b", np.array([3, 6, 9, 0], dtype=np.int32), np.array([2, 3, 7, 9], dtype=np.int32)),
+        (
+            "a",
+            np.array([1, 4, 6, 8], dtype=np.int32),
+            np.array([0, 2, 5, 7], dtype=np.int32),
+        ),
+        (
+            "b",
+            np.array([0, 3, 6, 9], dtype=np.int32),
+            np.array([2, 3, 7, 9], dtype=np.int32),
+        ),
     ]
     groups = [np.array(ids, dtype=np.int32) for ids in ([0, 2, 7], [3, 5], [42])]
     before = [(source.copy(), destination.copy()) for _tag, source, destination in batches]
@@ -94,7 +100,7 @@ def test_compact_schedules_retain_only_final_pairs(
     # Original filter arrays must not accompany the later directional recursion.
     assert filtered_refs and all(reference() is None for reference in filtered_refs)
     assert len(schedules) == len(groups)
-    np.testing.assert_array_equal(source_ids, [1, 3, 4, 6, 8, 9])
+    np.testing.assert_array_equal(source_ids, [0, 1, 3, 4, 6, 8])
     for group, schedule in zip(groups, schedules, strict=True):
         expected = {}
         local = {int(box): row for row, box in enumerate(group)}
@@ -132,11 +138,11 @@ def test_streamed_far_schedules_match_direct_pairs(
 ) -> None:
     batches = {
         (1, 0, 0): SimpleNamespace(
-            src_indices=np.array([6, 1, 4, 8], dtype=np.int32),
+            src_indices=np.array([1, 4, 6, 8], dtype=np.int32),
             dst_indices=np.array([0, 2, 5, 7], dtype=np.int32),
         ),
         (0, 1, 0): SimpleNamespace(
-            src_indices=np.array([3, 6, 9, 0], dtype=np.int32),
+            src_indices=np.array([0, 3, 6, 9], dtype=np.int32),
             dst_indices=np.array([2, 3, 7, 9], dtype=np.int32),
         ),
     }
@@ -217,11 +223,11 @@ def test_streamed_child_specs_preserve_parent_child_pairs(
 ) -> None:
     batches = {
         (1, 0, 0): SimpleNamespace(
-            src_indices=np.array([7, 1, 9], dtype=np.int32),
-            dst_indices=np.array([3, 0, 4], dtype=np.int32),
+            src_indices=np.array([1, 7, 9], dtype=np.int32),
+            dst_indices=np.array([0, 3, 4], dtype=np.int32),
         ),
         (0, 1, 0): SimpleNamespace(
-            src_indices=np.array([2, 8, 5], dtype=np.int32),
+            src_indices=np.array([2, 5, 8], dtype=np.int32),
             dst_indices=np.array([0, 3, 4], dtype=np.int32),
         ),
     }
@@ -252,10 +258,10 @@ def test_streamed_child_specs_preserve_parent_child_pairs(
             )
     if contiguous:
         assert child_groups == [[5, 7], [8, 9]]
-        expected = [((1, 0, 0), 7, 3), ((1, 0, 0), 9, 4), ((0, 1, 0), 8, 3), ((0, 1, 0), 5, 4)]
+        expected = [((1, 0, 0), 7, 3), ((1, 0, 0), 9, 4), ((0, 1, 0), 5, 3), ((0, 1, 0), 8, 4)]
     else:
-        assert child_groups == [[1, 2], [5, 9]]
-        expected = [((1, 0, 0), 1, 0), ((1, 0, 0), 9, 4), ((0, 1, 0), 2, 0), ((0, 1, 0), 5, 4)]
+        assert child_groups == [[1, 2], [8, 9]]
+        expected = [((1, 0, 0), 1, 0), ((1, 0, 0), 9, 4), ((0, 1, 0), 2, 0), ((0, 1, 0), 8, 4)]
     assert sorted(actual) == sorted(expected)
 
 

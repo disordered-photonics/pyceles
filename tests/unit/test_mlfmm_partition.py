@@ -10,8 +10,8 @@ from pyceles.core.operators.mlfmm import (
     select_mlfmm_stage,
 )
 from pyceles.core.operators.mlfmm_partition import (
+    build_leaf_near_pairs,
     build_uniform_mlfmm_partition,
-    classify_leaf_pairs,
     validate_leaf_size_floor,
 )
 from pyceles.core.particles import Sphere
@@ -99,7 +99,7 @@ def test_validate_leaf_size_floor_rejects_too_small_occupied_leaf() -> None:
         validate_leaf_size_floor(partition, leaf_size_radius_factor=4.0)
 
 
-def test_classify_leaf_pairs_omits_global_far_storage() -> None:
+def test_leaf_near_pairs_exclude_separated_leaves() -> None:
     positions = np.asarray(
         [
             [-4.0, -4.0, -4.0],
@@ -114,10 +114,9 @@ def test_classify_leaf_pairs_omits_global_far_storage() -> None:
         depth=2,
     )
 
-    near_pairs, far_pairs = classify_leaf_pairs(partition.leaves)
-    assert far_pairs == tuple()
-    assert (0, 0) in near_pairs
-    assert (1, 1) in near_pairs
+    assert build_leaf_near_pairs(partition.leaves) == partition.leaf_near_pairs
+    assert (0, 0) in partition.leaf_near_pairs
+    assert (1, 1) in partition.leaf_near_pairs
 
 
 @pytest.mark.parametrize("scale", [1e-3, 1e3])
