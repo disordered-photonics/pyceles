@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MLFMM emits and receives particle coefficients directly on leaf angular
   grids on NumPy and CuPy, including depth two, adjoints and higher-degree
   regular reception. Unused leaf modal translations and transforms are removed.
+- CuPy MLFMM streamed traversal avoids excessive frontier fragmentation in
+  deep hierarchies.
 - MLFMM angular transfers use compact real Fourier/polar factors with shared
   transpose storage. Removed `MLFMMOptions.interpolation_half_width`; spectral
   resampling no longer uses a local stencil.

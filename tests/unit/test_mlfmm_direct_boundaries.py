@@ -434,3 +434,48 @@ def test_native_kernels_preserve_strided_rhs_and_add_into_strided_output(
     cp.testing.assert_array_equal(output[..., 1::2], 1)
     cp.testing.assert_array_equal(output[[2, 3]], 1)
     cp.testing.assert_array_equal(states, cp.asarray(states_host[..., ::2]))
+
+
+@pytest.mark.gpu
+def test_forward_descendant_reservation_preserves_native_action_and_adjoint(
+    direct_hierarchy, cupy_runtime, monkeypatch
+):
+    from pyceles.core.operators import mlfmm_cupy as runtime
+
+    cp, _ = cupy_runtime
+    host = direct_hierarchy(4, 1.3 + 0.08j)
+    operator = runtime.prepare_mlfmm_cupy_coupling(host)
+    multi = operator.prepared_data.multilevel
+    assert multi is not None
+    # Force a budget near the sum of incoming ancestor states. The source
+    # budget remains sufficiently large for the small reference hierarchy.
+    budget = sum(
+        level.n_boxes * runtime._level_group_bytes_per_box(level=level, nrhs=2)
+        for level in multi.levels[multi.hf_start_level : multi.leaf_level]
+    ) + runtime._level_group_bytes_per_box(level=multi.levels[multi.leaf_level], nrhs=2)
+    rng = np.random.default_rng(20261209)
+    n = len(host.positions) * n_modes(1)
+    x = cp.asarray(rng.normal(size=(n, 2)) + 1j * rng.normal(size=(n, 2)))
+    y = cp.asarray(rng.normal(size=(n, 2)) + 1j * rng.normal(size=(n, 2)))
+    original_plan = runtime._resolve_multilevel_stream_runtime_plan
+
+    def limited_plan(*args, **kwargs):
+        snapshot, plan, chunk, frontier = original_plan(*args, **kwargs)
+        return snapshot, replace(plan, frontier_bytes_budget=budget), chunk, frontier
+
+    monkeypatch.setattr(runtime, "_resolve_multilevel_stream_runtime_plan", limited_plan)
+    actual = operator.apply(x)
+    adjoint = operator.apply_adjoint(y)
+
+    def greedy(**kwargs):
+        return runtime._level_group_box_cap(
+            level=kwargs["levels"][kwargs["level_idx"]],
+            nrhs=kwargs["nrhs"],
+            bytes_budget=kwargs["bytes_budget"],
+        )
+
+    monkeypatch.setattr(runtime, "_forward_frontier_box_cap", greedy)
+    reference = operator.apply(x)
+    assert float(cp.linalg.norm(actual - reference) / cp.linalg.norm(reference)) < 2e-11
+    scale = cp.linalg.norm(actual) * cp.linalg.norm(y)
+    assert float(cp.abs(cp.vdot(actual, y) - cp.vdot(x, adjoint)) / scale) < 2e-11

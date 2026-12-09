@@ -2941,6 +2941,33 @@ def _accumulate_stream_seconds(
     level_timings[str(key)] = float(level_timings.get(str(key), 0.0) + float(seconds))
 
 
+def _record_stream_size(
+    stream_stats: dict[str, object] | None,
+    *,
+    level_idx: int,
+    key: str,
+    size: int,
+) -> None:
+    """Record host-known work sizes without new device reductions or readbacks."""
+
+    if stream_stats is None:
+        return
+    by_level = cast(
+        dict[str, dict[str, dict[str, int]]], stream_stats.setdefault("work_sizes_by_level", {})
+    )
+    level = by_level.setdefault(str(level_idx), {})
+    value = int(size)
+    stats = level.get(key)
+    if stats is None:
+        level[key] = {"count": 1, "sum": value, "min": value, "max": value, "ones": int(value == 1)}
+        return
+    stats["count"] += 1
+    stats["sum"] += value
+    stats["min"] = min(stats["min"], value)
+    stats["max"] = max(stats["max"], value)
+    stats["ones"] += int(value == 1)
+
+
 def _record_leaf_receive_chunk_stats(
     stream_stats: dict[str, object] | None,
     *,
@@ -3017,6 +3044,35 @@ def _level_group_box_cap(
     if bytes_per_box <= 0:
         return 1
     return max(1, int(bytes_budget) // int(bytes_per_box))
+
+
+def _forward_frontier_box_cap(
+    *,
+    levels: tuple[CuPyMLFMMLevelData, ...],
+    level_idx: int,
+    leaf_level: int,
+    nrhs: int,
+    bytes_budget: int,
+) -> int:
+    """Leave room for descendant frontiers while ancestor buffers stay live.
+
+    ``bytes_budget`` is the remaining incoming-frontier budget, excluding
+    live ancestors. The greedy policy could fill it at an intermediate level,
+    leaving only a few rows per descendant frontier. Each such frontier then
+    rebuilt overlapping outgoing subsets. Reserve half the remaining room,
+    capped by the bytes needed for all descendant levels. At the leaf there is
+    no reservation. The existing one-box minimum remains the last-resort floor.
+    """
+
+    remaining = max(0, int(bytes_budget))
+    descendant_bytes = sum(
+        int(level.n_boxes) * _level_group_bytes_per_box(level=level, nrhs=nrhs)
+        for level in levels[level_idx + 1 : leaf_level + 1]
+    )
+    reserve = min(remaining // 2, descendant_bytes)
+    return _level_group_box_cap(
+        level=levels[level_idx], nrhs=nrhs, bytes_budget=remaining - reserve
+    )
 
 
 def _iter_zero_directional_frontiers_for_level(
@@ -3110,6 +3166,9 @@ def _apply_same_level_far_streamed_chunk_group(
     if stream_stats is not None:
         caps = cast(dict[str, int], stream_stats.setdefault("level_chunk_box_cap", {}))
         caps[str(level_idx)] = int(source_box_cap)
+    _record_stream_size(
+        stream_stats, level_idx=level_idx, key="same_level_source_cap", size=source_box_cap
+    )
     full_source_outgoing: Any | None = None
     if int(source_box_cap) >= int(level.n_boxes):
         full_source_started = time.perf_counter() if stream_stats is not None else 0.0
@@ -3142,6 +3201,9 @@ def _apply_same_level_far_streamed_chunk_group(
             )
             fast_counts[str(level_idx)] = int(fast_counts.get(str(level_idx), 0) + len(chunks))
     if full_source_outgoing is not None:
+        _record_stream_size(
+            stream_stats, level_idx=level_idx, key="same_level_source_boxes", size=level.n_boxes
+        )
         # A complete level is stored in global id order. Consume each filtered
         # offset immediately; neither a second id search nor retained schedules
         # are needed alongside the full directional array.
@@ -3186,6 +3248,12 @@ def _apply_same_level_far_streamed_chunk_group(
         destination_id_groups=destination_groups,
         chunk_size=int(source_box_cap),
         cupy=cupy,
+    )
+    _record_stream_size(
+        stream_stats,
+        level_idx=level_idx,
+        key="same_level_source_boxes",
+        size=source_ids_unique.size,
     )
     if int(source_ids_unique.size) == 0:
         _accumulate_stream_seconds(
@@ -3269,6 +3337,12 @@ def _iter_child_chunk_specs_streamed(
     )
     if chunk_box_cap_limit is not None:
         child_chunk_box_cap = min(int(child_chunk_box_cap), max(1, int(chunk_box_cap_limit)))
+    _record_stream_size(
+        stream_stats,
+        level_idx=child_level,
+        key="incoming_child_chunk_cap",
+        size=child_chunk_box_cap,
+    )
     child_ids_unique, child_matches_by_group = _build_compact_streamed_schedules(
         batches=(
             (shift, batch.src_indices, batch.dst_indices)
@@ -3365,7 +3439,16 @@ def _build_outgoing_subset_streamed(
         filter_ids = box_ids
     level = levels[int(level_idx)]
     n_boxes_sel = int(box_ids.size)
+    _record_stream_size(
+        stream_stats, level_idx=level_idx, key="outgoing_build_boxes", size=n_boxes_sel
+    )
     if stream_stats is not None:
+        _record_stream_size(
+            stream_stats,
+            level_idx=level_idx,
+            key=f"outgoing_build_boxes_{build_reason}",
+            size=n_boxes_sel,
+        )
         build_counts = cast(dict[str, int], stream_stats.setdefault("outgoing_build_count", {}))
         build_counts[str(level_idx)] = int(build_counts.get(str(level_idx), 0) + 1)
         build_reason_counts = cast(
@@ -3458,6 +3541,9 @@ def _build_outgoing_subset_streamed(
     if stream_stats is not None:
         caps = cast(dict[str, int], stream_stats.setdefault("level_chunk_box_cap", {}))
         caps[str(child_level)] = int(child_box_cap)
+    _record_stream_size(
+        stream_stats, level_idx=child_level, key="outgoing_child_chunk_cap", size=child_box_cap
+    )
     full_child_outgoing: Any | None = None
     if int(child_box_cap) >= int(levels[child_level].n_boxes):
         full_child_outgoing = _build_outgoing_subset_streamed(
@@ -3597,6 +3683,9 @@ def _build_incoming_adjoint_subset_streamed(
     box_ids = cupy.asarray(box_ids_sorted, dtype=cupy.int32).reshape(-1)
     level = levels[int(level_idx)]
     n_boxes_sel = int(box_ids.size)
+    _record_stream_size(
+        stream_stats, level_idx=level_idx, key="adjoint_incoming_build_boxes", size=n_boxes_sel
+    )
     if n_boxes_sel == 0:
         return cupy.zeros(
             (
@@ -3994,6 +4083,12 @@ def _apply_multilevel_far_adjoint_streamed(
         ):
             if stream_stats is not None:
                 frontier_boxes = sum(int(ids.shape[0]) for ids, _values in source_frontier)
+                _record_stream_size(
+                    stream_stats,
+                    level_idx=level_idx,
+                    key="adjoint_source_frontier_boxes",
+                    size=frontier_boxes,
+                )
                 frontier_bytes = int(frontier_boxes) * _level_group_bytes_per_box(
                     level=level,
                     nrhs=int(nrhs),
@@ -4084,8 +4179,14 @@ def _apply_multilevel_frontier_streamed(
 
     if not frontier_chunks:
         return
-    current_frontier_bytes = sum(int(box_ids.shape[0]) for box_ids, _incoming in frontier_chunks)
-    current_frontier_bytes *= _level_group_bytes_per_box(
+    current_frontier_boxes = sum(int(box_ids.shape[0]) for box_ids, _incoming in frontier_chunks)
+    _record_stream_size(
+        stream_stats,
+        level_idx=level_idx,
+        key="incoming_frontier_boxes",
+        size=current_frontier_boxes,
+    )
+    current_frontier_bytes = current_frontier_boxes * _level_group_bytes_per_box(
         level=levels[int(level_idx)],
         nrhs=int(nrhs),
     )
@@ -4140,8 +4241,23 @@ def _apply_multilevel_frontier_streamed(
                 )
         return
 
-    child_level: int | None = None
-    child_frontier_box_cap: int | None = None
+    transfer_down = transfer_by_parent.get(int(level_idx))
+    if transfer_down is None:
+        raise RuntimeError(
+            "Internal CuPy MLFMM error: missing multilevel transfer for streamed parent level "
+            f"{int(level_idx)}."
+        )
+    child_level = int(transfer_down.child_level)
+    child_frontier_box_cap = _forward_frontier_box_cap(
+        levels=levels,
+        level_idx=child_level,
+        leaf_level=int(leaf_level),
+        nrhs=int(nrhs),
+        bytes_budget=int(streamed_far_frontier_bytes_budget) - current_frontier_bytes_in_flight,
+    )
+    if stream_stats is not None:
+        caps = cast(dict[str, int], stream_stats.setdefault("level_frontier_box_cap", {}))
+        caps[str(child_level)] = child_frontier_box_cap
     child_frontier: list[tuple[Any, Any]] = []
     child_frontier_boxes = 0
     destination_groups: Iterable[Any] = (
@@ -4153,51 +4269,29 @@ def _apply_multilevel_frontier_streamed(
         frontier_chunks, destination_groups, strict=True
     ):
         current_incoming = cupy.asarray(incoming_chunk, dtype=cupy.complex128)
-        transfer_down = transfer_by_parent.get(int(level_idx))
-        if transfer_down is None:
-            raise RuntimeError(
-                "Internal CuPy MLFMM error: missing multilevel transfer for streamed parent level "
-                f"{int(level_idx)}."
-            )
-        next_child_level = int(transfer_down.child_level)
-        child_frontier_bytes_budget = max(
-            _level_group_bytes_per_box(level=levels[next_child_level], nrhs=int(nrhs)),
-            int(streamed_far_frontier_bytes_budget) - int(current_frontier_bytes_in_flight),
-        )
-        next_child_frontier_box_cap = _level_group_box_cap(
-            level=levels[next_child_level],
-            nrhs=int(nrhs),
-            bytes_budget=int(child_frontier_bytes_budget),
+        _record_stream_size(
+            stream_stats,
+            level_idx=child_level,
+            key="incoming_child_frontier_cap",
+            size=child_frontier_box_cap,
         )
         for next_child_level, child_chunk_ids, chunk_matches in _iter_child_chunk_specs_streamed(
             levels=levels,
             transfer_down=transfer_down,
             box_ids_sorted=destination_ids,
             streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
-            chunk_box_cap_limit=int(next_child_frontier_box_cap),
+            chunk_box_cap_limit=child_frontier_box_cap,
             nrhs=int(nrhs),
             cupy=cupy,
             stream_stats=stream_stats,
         ):
-            if child_level is None:
-                child_level = int(next_child_level)
-                child_frontier_box_cap = int(next_child_frontier_box_cap)
-                if stream_stats is not None:
-                    caps = cast(
-                        dict[str, int], stream_stats.setdefault("level_frontier_box_cap", {})
-                    )
-                    caps[str(child_level)] = int(child_frontier_box_cap)
-            elif int(next_child_level) != int(child_level):
+            if next_child_level != child_level:
                 raise RuntimeError(
                     "Internal CuPy MLFMM error: inconsistent streamed child frontier levels "
                     f"{int(child_level)} vs {int(next_child_level)}."
                 )
             child_boxes = int(child_chunk_ids.shape[0])
-            if (
-                child_frontier
-                and child_frontier_box_cap is not None
-                and child_frontier_boxes + child_boxes > int(child_frontier_box_cap)
-            ):
+            if child_frontier and child_frontier_boxes + child_boxes > child_frontier_box_cap:
                 _apply_multilevel_frontier_streamed(
                     levels=levels,
                     transfer_by_parent=transfer_by_parent,
@@ -4237,7 +4331,7 @@ def _apply_multilevel_frontier_streamed(
             _record_stream_pool_peak(cupy, stream_stats)
             child_frontier_boxes += int(child_boxes)
 
-    if child_level is None or not child_frontier:
+    if not child_frontier:
         return
     _apply_multilevel_frontier_streamed(
         levels=levels,
@@ -4308,8 +4402,10 @@ def _apply_multilevel_far(
         nrhs=int(nrhs),
         bytes_budget=int(streamed_far_chunk_bytes_budget),
     )
-    top_frontier_box_cap = _level_group_box_cap(
-        level=start_level,
+    top_frontier_box_cap = _forward_frontier_box_cap(
+        levels=levels,
+        level_idx=hf_start,
+        leaf_level=leaf_level,
         nrhs=int(nrhs),
         bytes_budget=int(streamed_far_frontier_bytes_budget),
     )
@@ -4630,13 +4726,13 @@ def _resolve_multilevel_stream_runtime_plan(
     multilevel: CuPyMLFMMMultilevelData,
     nrhs: int,
     explicit_source_budget: int | None,
+    adjoint: bool = False,
 ) -> tuple[CuPyAllocatorSnapshot, _StreamedFarMemoryPlan, int, int]:
     """Resolve the shared forward/reverse streamed hierarchy budgets.
 
-    The two directional traversals use the same transient-memory model: one
-    bounded hierarchy-building chunk plus one bounded resident frontier.  Keep
-    this allocator policy centralized so LSQR cannot silently use a different
-    device-residency contract for ``matvec`` and ``rmatvec``.
+    The two directional traversals use the same total byte budgets. Forward
+    grouping reserves room for live descendants, while reverse grouping visits
+    one source frontier at a time.
     """
 
     n_rhs = int(nrhs)
@@ -4668,10 +4764,20 @@ def _resolve_multilevel_stream_runtime_plan(
     )
     frontier_box_cap = min(
         int(hf_start_level.n_boxes),
-        _level_group_box_cap(
-            level=hf_start_level,
-            nrhs=n_rhs,
-            bytes_budget=int(plan.frontier_bytes_budget),
+        (
+            _level_group_box_cap(
+                level=hf_start_level,
+                nrhs=n_rhs,
+                bytes_budget=int(plan.frontier_bytes_budget),
+            )
+            if adjoint
+            else _forward_frontier_box_cap(
+                levels=multilevel.levels,
+                level_idx=int(multilevel.hf_start_level),
+                leaf_level=int(multilevel.leaf_level),
+                nrhs=n_rhs,
+                bytes_budget=int(plan.frontier_bytes_budget),
+            )
         ),
     )
     chunk_box_cap = min(
@@ -5037,6 +5143,7 @@ class CuPyMLFMMCouplingOperator:
                 multilevel=multi,
                 nrhs=nrhs,
                 explicit_source_budget=self.host_cache_policy.streamed_far_chunk_bytes_budget,
+                adjoint=adjoint,
             )
             self._last_stream_memory_plan = plan
             self._last_allocator_snapshot_before_stream_plan = snapshot

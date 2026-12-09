@@ -457,3 +457,142 @@ def test_selected_direct_receive_does_not_gather_unused_particle_indices(
         cupy=np,
     )
     assert calls == 1
+
+
+def test_stream_size_summary_is_host_only_and_tracks_small_caps() -> None:
+    stats: dict[str, object] = {}
+    for value in (8, 1, 1, 3):
+        runtime._record_stream_size(stats, level_idx=6, key="frontier", size=value)
+    runtime._record_stream_size(stats, level_idx=5, key="frontier", size=42)
+    runtime._record_stream_size(None, level_idx=6, key="frontier", size=0)
+    assert stats == {
+        "work_sizes_by_level": {
+            "6": {"frontier": {"count": 4, "sum": 13, "min": 1, "max": 8, "ones": 2}},
+            "5": {"frontier": {"count": 1, "sum": 42, "min": 42, "max": 42, "ones": 0}},
+        }
+    }
+
+
+@pytest.mark.parametrize("nrhs", [1, 3])
+def test_forward_frontier_reservation_preserves_complete_fit_and_leaf_budget(nrhs: int) -> None:
+    levels: Any = tuple(
+        SimpleNamespace(n_boxes=n, grid=SimpleNamespace(n_directions=d))
+        for n, d in ((8, 16), (64, 4), (512, 2))
+    )
+    sizes = [runtime._level_group_bytes_per_box(level=level, nrhs=nrhs) for level in levels]
+    full_bytes = [level.n_boxes * size for level, size in zip(levels, sizes, strict=True)]
+    total = sum(full_bytes)
+    for i, size in enumerate(sizes):
+        remaining = sum(full_bytes[i:])
+        cap = runtime._forward_frontier_box_cap(
+            levels=levels, level_idx=i, leaf_level=2, nrhs=nrhs, bytes_budget=remaining
+        )
+        assert cap >= levels[i].n_boxes
+        assert cap * size <= total
+    # At the leaf all remaining capacity is usable; under a tiny budget the
+    # pre-existing minimum of one box still applies.
+    for budget, expected in ((sizes[-1] * 7, 7), (0, 1)):
+        assert (
+            runtime._forward_frontier_box_cap(
+                levels=levels, level_idx=2, leaf_level=2, nrhs=nrhs, bytes_budget=budget
+            )
+            == expected
+        )
+
+
+def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The complete level-1 incoming state almost fills the available budget.
+    # Use the actual traversal/compact schedules with cheap synthetic linear
+    # directional operations; no CUDA or large allocations are needed.
+    levels: Any = tuple(
+        SimpleNamespace(
+            n_boxes=n, grid=SimpleNamespace(n_directions=1), transfer_scratch_directions=0
+        )
+        for n in (1, 8, 64)
+    )
+    transfers = []
+    for i in range(2):
+        parents = np.arange(levels[i].n_boxes, dtype=np.int32)
+        batches = {
+            (j, 0, 0): SimpleNamespace(src_indices=8 * parents + j, dst_indices=parents)
+            for j in range(8)
+        }
+        transfers.append(
+            SimpleNamespace(
+                child_level=i + 1,
+                parent_level=i,
+                batches_by_shift=batches,
+                map_down=None,
+                phase_down_by_shift=dict.fromkeys(batches, None),
+            )
+        )
+    prepared: Any = SimpleNamespace(
+        multilevel=SimpleNamespace(
+            levels=levels,
+            transfers=tuple(transfers),
+            hf_start_level=0,
+            leaf_level=2,
+            leaf_groups=(),
+            boundary=None,
+        )
+    )
+
+    def far(**kwargs: Any) -> None:
+        for ids, values in kwargs["chunks"]:
+            values += (ids + 1)[:, None, None, None]
+
+    def down(
+        target: Any, rows: Any, source: Any, source_rows: Any, *_args: Any, **_kwargs: Any
+    ) -> None:
+        target[rows] += source[source_rows]
+
+    monkeypatch.setattr(runtime, "_apply_same_level_far_streamed_chunk_group", far)
+    monkeypatch.setattr(runtime, "_transfer_down_unique_complex128", down)
+    monkeypatch.setattr(runtime, "_record_stream_pool_peak", lambda *_args, **_kwargs: None)
+    budget = 10 * runtime._level_group_bytes_per_box(level=levels[0], nrhs=1)
+
+    def apply() -> tuple[np.ndarray, dict[str, Any]]:
+        result = np.empty((64, 2, 1, 1), dtype=np.complex128)
+        visits = np.zeros(64, dtype=np.int32)
+        stats: dict[str, Any] = {}
+
+        def receive(values: Any, ids: Any) -> None:
+            result[ids] = values
+            visits[ids] += 1
+
+        runtime._apply_multilevel_far(
+            prepared,
+            np.zeros((64, 1, 1)),
+            leaf_chunk_leaves=None,
+            streamed_far_chunk_bytes_budget=100 * budget,
+            streamed_far_frontier_bytes_budget=budget,
+            workspace=None,
+            cupy=_NumpyDevice(),
+            stream_stats=stats,
+            receive=receive,
+        )
+        np.testing.assert_array_equal(visits, 1)
+        assert stats["frontier_in_flight_peak_bytes"] <= budget
+        return result, stats
+
+    actual, balanced = apply()
+
+    def greedy(**kwargs: Any) -> int:
+        return runtime._level_group_box_cap(
+            level=kwargs["levels"][kwargs["level_idx"]],
+            nrhs=kwargs["nrhs"],
+            bytes_budget=kwargs["bytes_budget"],
+        )
+
+    monkeypatch.setattr(runtime, "_forward_frontier_box_cap", greedy)
+    reference, old = apply()
+    np.testing.assert_array_equal(actual, reference)
+    expected = np.arange(64) + np.arange(64) // 8 + 3
+    np.testing.assert_array_equal(actual[:, 0, 0, 0], expected)
+    old_leaf = old["work_sizes_by_level"]["2"]["incoming_frontier_boxes"]
+    new_leaf = balanced["work_sizes_by_level"]["2"]["incoming_frontier_boxes"]
+    assert old_leaf["count"] == old_leaf["ones"] == 64
+    assert new_leaf["count"] < old_leaf["count"] // 2
+    assert old_leaf["sum"] == new_leaf["sum"] == 64
