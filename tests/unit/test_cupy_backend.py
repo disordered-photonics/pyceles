@@ -281,12 +281,16 @@ def test_cupy_mlfmm_upload_offset_batches_rejects_nonunique() -> None:
             {(0, 0, 0): (np.array([1, 1], dtype=np.int64), np.array([2, 3], dtype=np.int64))},
             cupy=cupy,
             name="test_batches",
+            n_source_rows=4,
+            n_destination_rows=4,
         )
     with pytest.raises(ValueError, match="violates grouped uniqueness contract"):
         _upload_offset_batches(
             {(0, 0, 0): (np.array([1, 2], dtype=np.int64), np.array([3, 3], dtype=np.int64))},
             cupy=cupy,
             name="test_batches",
+            n_source_rows=4,
+            n_destination_rows=4,
         )
 
 

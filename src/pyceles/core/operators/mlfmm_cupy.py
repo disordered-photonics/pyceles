@@ -218,8 +218,8 @@ class CuPyMLFMMPartitionData:
 class CuPyOffsetBatchData:
     """Device copy of grouped source/target index batches for one relative offset.
 
-    Grouped schedules are validated as unique during upload, so repeated apply
-    can run non-atomic unique-index accumulation kernels unconditionally.
+    Grouped schedules are validated for bounds and uniqueness during upload,
+    so repeated apply can run non-atomic unique-index accumulation kernels.
     """
 
     src_indices: Any
@@ -687,17 +687,33 @@ def _translation_blocks_rect_raw_kernel(full_order: int, dtype_name: str) -> Any
     return cupy.RawKernel(source, "mlfmm_translation_blocks_rect")
 
 
+def _validated_host_indices(indices: np.ndarray, *, n_rows: int, name: str) -> np.ndarray:
+    """Check the original integer values before narrowing to device int32."""
+    values = np.asarray(indices).reshape(-1)
+    if values.dtype.kind not in "iu":
+        raise ValueError(f"{name} must contain integer indices.")
+    if not 0 <= n_rows <= np.iinfo(np.int32).max + 1:
+        raise ValueError(f"{name} row count does not fit int32 indices.")
+    if values.size and (int(values.min()) < 0 or int(values.max()) >= n_rows):
+        raise ValueError(f"{name} index out of bounds for {n_rows} rows.")
+    return np.ascontiguousarray(values, dtype=np.int32)
+
+
 def _upload_unique_index_batch(
     source_indices: np.ndarray,
     destination_indices: np.ndarray,
     *,
     cupy: Any,
     name: str,
+    n_source_rows: int,
+    n_destination_rows: int,
 ) -> CuPyOffsetBatchData:
     """Upload one unique grouped source/destination schedule."""
 
-    src = _as_numpy_1d(source_indices, dtype=np.int32, name=f"{name}.src")
-    dst = _as_numpy_1d(destination_indices, dtype=np.int32, name=f"{name}.dst")
+    src = _validated_host_indices(source_indices, n_rows=n_source_rows, name=f"{name}.src")
+    dst = _validated_host_indices(
+        destination_indices, n_rows=n_destination_rows, name=f"{name}.dst"
+    )
     if src.size != dst.size:
         raise ValueError(f"{name} source/target batch size mismatch: {src.size} vs {dst.size}.")
     src_unique = bool(np.unique(src).size == src.size)
@@ -714,7 +730,12 @@ def _upload_unique_index_batch(
 
 
 def _upload_offset_batches(
-    batches: dict[Offset3, tuple[np.ndarray, np.ndarray]], *, cupy: Any, name: str
+    batches: dict[Offset3, tuple[np.ndarray, np.ndarray]],
+    *,
+    cupy: Any,
+    name: str,
+    n_source_rows: int,
+    n_destination_rows: int,
 ) -> dict[Offset3, CuPyOffsetBatchData]:
     """Upload grouped source/target batches and enforce uniqueness contract."""
 
@@ -724,6 +745,8 @@ def _upload_offset_batches(
             dst_idx,
             cupy=cupy,
             name=f"{name}[{offset}]",
+            n_source_rows=n_source_rows,
+            n_destination_rows=n_destination_rows,
         )
         for offset, (src_idx, dst_idx) in batches.items()
     }
@@ -741,13 +764,14 @@ def _partition_from_host_cache(cache: CuPyMLFMMHostCacheData) -> CuPyMLFMMPartit
 def _copy_batches_host(
     batches: dict[Offset3, tuple[np.ndarray, np.ndarray]],
 ) -> dict[Offset3, tuple[np.ndarray, np.ndarray]]:
-    """Return contiguous host copies of index batches for cache payloads."""
+    """Pack host batches without narrowing invalid ids into valid int32 rows."""
 
+    n_rows = int(np.iinfo(np.int32).max) + 1
     out: dict[Offset3, tuple[np.ndarray, np.ndarray]] = {}
     for key, (src, dst) in batches.items():
         out[key] = (
-            np.ascontiguousarray(np.asarray(src, dtype=np.int32).reshape(-1)),
-            np.ascontiguousarray(np.asarray(dst, dtype=np.int32).reshape(-1)),
+            _validated_host_indices(src, n_rows=n_rows, name=f"batch[{key}].src"),
+            _validated_host_indices(dst, n_rows=n_rows, name=f"batch[{key}].dst"),
         )
     return out
 
@@ -1006,7 +1030,7 @@ def _upload_leaf_groups(
     seen: set[int] = set()
     result = []
     for group in groups:
-        ids = np.ascontiguousarray(group.leaf_ids, dtype=np.int32)
+        ids = _validated_host_indices(group.leaf_ids, n_rows=n_leaves, name="leaf group ids")
         indices = np.ascontiguousarray(group.particle_indices, dtype=np.int32)
         deltas = np.ascontiguousarray(group.pair_deltas, dtype=np.float64).reshape(-1, 3)
         if indices.shape != (len(ids), group.occupancy) or deltas.shape[0] != indices.size:
@@ -1058,7 +1082,11 @@ def _upload_single_level(
         ),
         leaf_groups=_upload_leaf_groups(single.leaf_groups, n_leaves=n_leaves, cupy=cupy),
         far_offset_batches=_upload_offset_batches(
-            single.far_offset_batches, cupy=cupy, name="single_level.far_offset_batches"
+            single.far_offset_batches,
+            cupy=cupy,
+            name="single_level.far_offset_batches",
+            n_source_rows=n_leaves,
+            n_destination_rows=n_leaves,
         ),
         offset_diagonals=diagonals,
     )
@@ -1081,14 +1109,25 @@ def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
         grid_order=level.grid_order,
         grid=grid,
         far_offset_batches=_upload_offset_batches(
-            level.far_offset_batches, cupy=cupy, name=f"level[{level.level}].far_offset_batches"
+            level.far_offset_batches,
+            cupy=cupy,
+            name=f"level[{level.level}].far_offset_batches",
+            n_source_rows=level.n_boxes,
+            n_destination_rows=level.n_boxes,
         ),
         offset_diagonals=diagonals,
     )
 
 
-def _upload_transfer(transfer: CuPyHostTransferData, *, cupy: Any) -> CuPyMLFMMTransferData:
+def _upload_transfer(
+    transfer: CuPyHostTransferData, *, levels: tuple[CuPyMLFMMLevelData, ...], cupy: Any
+) -> CuPyMLFMMTransferData:
     """Upload physical spectral factors and preserve their exact transpose pairing."""
+    if not (
+        0 <= transfer.parent_level < len(levels) - 1
+        and transfer.child_level == transfer.parent_level + 1
+    ):
+        raise ValueError("MLFMM transfer must connect adjacent valid levels.")
     map_up = upload_directional_transfer(transfer.interpolation, cupy=cupy)
     return CuPyMLFMMTransferData(
         child_level=transfer.child_level,
@@ -1096,7 +1135,11 @@ def _upload_transfer(transfer: CuPyHostTransferData, *, cupy: Any) -> CuPyMLFMMT
         map_up=map_up,
         map_down=map_up.transpose(),
         batches_by_shift=_upload_offset_batches(
-            transfer.batches_by_shift, cupy=cupy, name=f"transfer[{transfer.child_level}].batches"
+            transfer.batches_by_shift,
+            cupy=cupy,
+            name=f"transfer[{transfer.child_level}].batches",
+            n_source_rows=levels[transfer.child_level].n_boxes,
+            n_destination_rows=levels[transfer.parent_level].n_boxes,
         ),
         phase_up_by_shift={
             key: cupy.asarray(value, dtype=cupy.complex128)
@@ -1116,8 +1159,27 @@ def _upload_multilevel(
     k: complex,
     cupy: Any,
 ) -> CuPyMLFMMMultilevelData:
+    if any(level.level != idx for idx, level in enumerate(multilevel.levels)):
+        raise ValueError("MLFMM levels must be indexed by their level ids.")
+    if not (
+        0
+        <= multilevel.hf_start_level
+        <= multilevel.hf_end_level
+        == multilevel.leaf_level
+        == len(multilevel.levels) - 1
+    ):
+        raise ValueError("MLFMM sampled hierarchy level bounds are inconsistent.")
+    expected_edges = set(range(multilevel.hf_start_level, multilevel.hf_end_level))
+    actual_edges = {transfer.parent_level for transfer in multilevel.transfers}
+    if actual_edges != expected_edges or len(multilevel.transfers) != len(expected_edges):
+        raise ValueError("MLFMM sampled hierarchy requires one transfer per adjacent level pair.")
+    n_leaves = int(partition.leaf_particle_offsets_host.size - 1)
+    if multilevel.levels[multilevel.leaf_level].n_boxes != n_leaves:
+        raise ValueError("MLFMM leaf level and partition row counts differ.")
     levels = tuple(_upload_level(level, cupy=cupy) for level in multilevel.levels)
-    transfers = tuple(_upload_transfer(transfer, cupy=cupy) for transfer in multilevel.transfers)
+    transfers = tuple(
+        _upload_transfer(transfer, levels=levels, cupy=cupy) for transfer in multilevel.transfers
+    )
     scratch_by_level: dict[int, int] = {}
     for transfer in transfers:
         scratch = max(transfer.map_up.scratch_size, transfer.map_down.scratch_size)
@@ -1127,7 +1189,6 @@ def _upload_multilevel(
         replace(level, transfer_scratch_directions=scratch_by_level.get(level.level, 0))
         for level in levels
     )
-    n_leaves = int(partition.leaf_particle_offsets_host.size - 1)
     return CuPyMLFMMMultilevelData(
         source_order=multilevel.source_order,
         boundary=CuPyLeafBoundaryData(
@@ -1720,8 +1781,14 @@ def _add_at_complex128(
     values: Any,
     *,
     cupy: Any,
+    indices_validated: bool = False,
 ) -> None:
-    """Apply unique-index indexed accumulation for complex128 batches on device."""
+    """Apply unique-index indexed accumulation for complex128 batches on device.
+
+    ``indices_validated`` is internal: only upload-validated schedules and their
+    compact restrictions may skip the device bounds reductions. Destination
+    indices must be unique in both paths (the raw kernel is non-atomic).
+    """
 
     idx = cupy.asarray(indices, dtype=cupy.int32).reshape(-1)
     if int(idx.size) == 0:
@@ -1740,7 +1807,9 @@ def _add_at_complex128(
     out_flat = tgt.reshape(int(tgt.shape[0]), width)
     if not bool(out_flat.flags.c_contiguous):
         raise ValueError("Scatter-add target view must be C-contiguous.")
-    if int(cupy.max(idx)) >= int(tgt.shape[0]) or int(cupy.min(idx)) < 0:
+    if not indices_validated and (
+        int(cupy.max(idx)) >= int(tgt.shape[0]) or int(cupy.min(idx)) < 0
+    ):
         raise ValueError("Scatter-add index out of bounds for target tensor.")
 
     kernel = _add_unique_complex128_raw_kernel()
@@ -1767,8 +1836,12 @@ def _weighted_add_at_complex128(
     weights: Any,
     *,
     cupy: Any,
+    indices_validated: bool = False,
 ) -> None:
-    """Apply weighted `add.at` accumulation for `(pair, 2, ndir, nrhs)` batches."""
+    """Apply weighted `add.at` for unique destination rows.
+
+    The internal validation contract is the same as in `_add_at_complex128`.
+    """
 
     idx = cupy.asarray(indices, dtype=cupy.int32).reshape(-1)
     if int(idx.size) == 0:
@@ -1801,7 +1874,9 @@ def _weighted_add_at_complex128(
             f"target={tuple(int(v) for v in tgt.shape[1:])}, "
             f"values={tuple(int(v) for v in vals.shape[1:])}."
         )
-    if int(cupy.max(idx)) >= int(tgt.shape[0]) or int(cupy.min(idx)) < 0:
+    if not indices_validated and (
+        int(cupy.max(idx)) >= int(tgt.shape[0]) or int(cupy.min(idx)) < 0
+    ):
         raise ValueError("Weighted add-at index out of bounds for target tensor.")
     vals_flat = cupy.ascontiguousarray(vals.reshape(int(idx.size), -1))
     out_flat = tgt.reshape(-1)
@@ -1832,8 +1907,12 @@ def _weighted_gather_add_complex128(
     weights: Any,
     *,
     cupy: Any,
+    indices_validated: bool = False,
 ) -> None:
-    """Gather directional rows from `source_values`, apply directional weights, and add into `target`."""
+    """Gather, weight and add directional rows with unique destination indices.
+
+    The internal validation contract is the same as in `_add_at_complex128`.
+    """
 
     src = cupy.asarray(src_indices, dtype=cupy.int32).reshape(-1)
     dst = cupy.asarray(dst_indices, dtype=cupy.int32).reshape(-1)
@@ -1869,7 +1948,7 @@ def _weighted_gather_add_complex128(
             f"source={tuple(int(v) for v in src_arr.shape[1:])}, "
             f"target={tuple(int(v) for v in tgt.shape[1:])}."
         )
-    if (
+    if not indices_validated and (
         int(cupy.max(src)) >= int(src_arr.shape[0])
         or int(cupy.min(src)) < 0
         or int(cupy.max(dst)) >= int(tgt.shape[0])
@@ -1906,10 +1985,13 @@ def _transfer_up_unique_complex128(
     phase: Any,
     *,
     cupy: Any,
+    indices_validated: bool = False,
 ) -> None:
     """Apply the spectral upward map, then the origin-shift phase."""
     mapped = apply_directional_transfer(source_values[src_indices], map_data, cupy=cupy)
-    _weighted_add_at_complex128(target, dst_indices, mapped, phase, cupy=cupy)
+    _weighted_add_at_complex128(
+        target, dst_indices, mapped, phase, cupy=cupy, indices_validated=indices_validated
+    )
 
 
 def _transfer_down_unique_complex128(
@@ -1921,6 +2003,7 @@ def _transfer_down_unique_complex128(
     phase: Any,
     *,
     cupy: Any,
+    indices_validated: bool = False,
 ) -> None:
     """Apply the downward phase before the exact transpose spectral map."""
     # Advanced indexing owns this chunk; phase it in place without retaining
@@ -1929,7 +2012,7 @@ def _transfer_down_unique_complex128(
     shifted *= phase[None, None, :, None]
     mapped = apply_directional_transfer(shifted, map_data, cupy=cupy)
     del shifted
-    _add_at_complex128(target, dst_indices, mapped, cupy=cupy)
+    _add_at_complex128(target, dst_indices, mapped, cupy=cupy, indices_validated=indices_validated)
 
 
 def _transfer_down_adjoint_unique_complex128(
@@ -1941,6 +2024,7 @@ def _transfer_down_adjoint_unique_complex128(
     phase: Any,
     *,
     cupy: Any,
+    indices_validated: bool = False,
 ) -> None:
     """Reverse one downward transfer using its paired upward map.
 
@@ -1951,7 +2035,14 @@ def _transfer_down_adjoint_unique_complex128(
 
     phase_adj = cupy.conjugate(cupy.asarray(phase, dtype=cupy.complex128))
     _transfer_up_unique_complex128(
-        target, dst_indices, source_values, src_indices, transfer.map_up, phase_adj, cupy=cupy
+        target,
+        dst_indices,
+        source_values,
+        src_indices,
+        transfer.map_up,
+        phase_adj,
+        cupy=cupy,
+        indices_validated=indices_validated,
     )
 
 
@@ -1964,12 +2055,20 @@ def _transfer_up_adjoint_unique_complex128(
     phase: Any,
     *,
     cupy: Any,
+    indices_validated: bool = False,
 ) -> None:
     """Reverse one upward transfer using its paired downward map."""
 
     phase_adj = cupy.conjugate(cupy.asarray(phase, dtype=cupy.complex128))
     _transfer_down_unique_complex128(
-        target, dst_indices, source_values, src_indices, transfer.map_down, phase_adj, cupy=cupy
+        target,
+        dst_indices,
+        source_values,
+        src_indices,
+        transfer.map_down,
+        phase_adj,
+        cupy=cupy,
+        indices_validated=indices_validated,
     )
 
 
@@ -2533,6 +2632,7 @@ def _apply_single_level_far(
             if adjoint
             else single.offset_diagonals[offset],
             cupy=cupy,
+            indices_validated=True,
         )
     if receive is not None:
         receive(incoming, ids)
@@ -2646,17 +2746,38 @@ def _filter_batch_for_sorted_dst_ids(
 ) -> tuple[Any, Any] | None:
     """Filter one `(src,dst)` batch to a sorted destination-id subset.
 
+    A host range with unit stride denotes known contiguous global ids. Its
+    bounds are available without device scalar extraction or binary search.
+
     Returns `(src_filtered_global, dst_filtered_local)` where destination rows
     are mapped into the local chunk order given by `dst_ids_sorted`.
     """
 
-    dst_ids = cupy.asarray(dst_ids_sorted, dtype=cupy.int32).reshape(-1)
-    if int(dst_ids.size) == 0:
-        return None
     dst_all = cupy.asarray(dst_indices, dtype=cupy.int32).reshape(-1)
     if int(dst_all.size) == 0:
         return None
     src_all = cupy.asarray(src_indices, dtype=cupy.int32).reshape(-1)
+    if isinstance(dst_ids_sorted, range):
+        if dst_ids_sorted.step != 1:
+            raise ValueError("Contiguous destination ranges must have unit stride.")
+        if not dst_ids_sorted:
+            return None
+        start, stop = dst_ids_sorted.start, dst_ids_sorted.stop
+        matched_rows = cupy.nonzero((dst_all >= start) & (dst_all < stop))[0].astype(
+            cupy.int32, copy=False
+        )
+        if int(matched_rows.size) == 0:
+            return None
+        # Retain original pair order, as in the arbitrary-subset path.
+        local_rows = dst_all[matched_rows]
+        if start:
+            local_rows -= start
+        return src_all[matched_rows], local_rows
+    dst_ids = cupy.asarray(dst_ids_sorted, dtype=cupy.int32).reshape(-1)
+    if int(dst_ids.size) == 0:
+        return None
+    # Restricting a unique batch to sorted unique destination ids preserves
+    # uniqueness and maps every retained destination into the local row range.
     positions = cupy.searchsorted(dst_ids, dst_all)
     max_index = int(dst_ids.size) - 1
     clamped = cupy.minimum(positions, max_index)
@@ -2677,7 +2798,9 @@ def _partition_local_pairs_by_compact_unique_chunks(
 ) -> dict[int, tuple[Any, Any]]:
     """Bucket pairs into `(query_chunk_row, paired_row)` schedules.
 
-    The caller constructs the sorted superset from these queries. Resolve the
+    The caller constructs the sorted unique superset from these queries. The
+    local mapping and chunk partition preserve the upload-validated uniqueness
+    and keep both row arrays within their respective directional chunks. Resolve the
     paired rows while preparing the schedule, so traversal need not retain the
     original filtered ids or gather destination rows on every chunk apply.
     """
@@ -2903,11 +3026,13 @@ def _iter_zero_directional_frontiers_for_level(
     frontier_box_cap: int,
     nrhs: int,
     cupy: Any,
-) -> Iterator[list[tuple[Any, Any]]]:
+) -> Iterator[tuple[list[tuple[Any, Any]], tuple[range, ...]]]:
     """Allocate one frontier after resolving its chunk ranges without payloads.
 
-    The yielded list is consumed before advancing this iterator. Clearing it
-    on resume releases the previous frontier before allocating the next one;
+    The yielded list is consumed before advancing this iterator. The paired
+    host ranges describe the existing device-id slices without readbacks.
+    Clearing the list on resume releases the previous frontier before allocating
+    the next one;
     no directional lookahead chunk remains live during recursive traversal.
     """
 
@@ -2937,7 +3062,7 @@ def _iter_zero_directional_frontiers_for_level(
             )
             for start, stop in ranges
         ]
-        yield frontier
+        yield frontier, tuple(range(start, stop) for start, stop in ranges)
         frontier.clear()
 
 
@@ -2965,12 +3090,18 @@ def _apply_same_level_far_streamed_chunk_group(
     nrhs: int,
     cupy: Any,
     stream_stats: dict[str, object] | None,
+    destination_ranges: tuple[range, ...] | None = None,
 ) -> None:
     """Accumulate same-level far contributions for one destination-chunk group."""
 
     if not chunks:
         return
     level = levels[int(level_idx)]
+    destination_groups: Iterable[Any] = (
+        (box_ids for box_ids, _incoming in chunks)
+        if destination_ranges is None
+        else destination_ranges
+    )
     source_box_cap = _level_chunk_box_cap(
         level=level,
         nrhs=int(nrhs),
@@ -2992,7 +3123,7 @@ def _apply_same_level_far_streamed_chunk_group(
             outgoing_bytes_in_flight=0,
             level_idx=int(level_idx),
             leaf_level=int(leaf_level),
-            box_ids_sorted=cupy.arange(int(level.n_boxes), dtype=cupy.int32),
+            box_ids_sorted=range(int(level.n_boxes)),
             x_states=x_states,
             nrhs=int(nrhs),
             build_reason="same_level_far",
@@ -3015,14 +3146,14 @@ def _apply_same_level_far_streamed_chunk_group(
         # offset immediately; neither a second id search nor retained schedules
         # are needed alongside the full directional array.
         subset_filter_seconds = 0.0
-        for box_ids, incoming in chunks:
+        for (_box_ids, incoming), destination_ids in zip(chunks, destination_groups, strict=True):
             current_incoming = cupy.asarray(incoming, dtype=cupy.complex128)
             for batch, diagonal in _iter_level_far_interactions(level):
                 filter_started = time.perf_counter() if stream_stats is not None else 0.0
                 filtered = _filter_batch_for_sorted_dst_ids(
                     src_indices=batch.src_indices,
                     dst_indices=batch.dst_indices,
-                    dst_ids_sorted=box_ids,
+                    dst_ids_sorted=destination_ids,
                     cupy=cupy,
                 )
                 if stream_stats is not None:
@@ -3037,6 +3168,7 @@ def _apply_same_level_far_streamed_chunk_group(
                     source_ids_all,
                     diagonal,
                     cupy=cupy,
+                    indices_validated=True,
                 )
         _accumulate_stream_seconds(
             stream_stats,
@@ -3051,7 +3183,7 @@ def _apply_same_level_far_streamed_chunk_group(
             (diagonal, batch.src_indices, batch.dst_indices)
             for batch, diagonal in _iter_level_far_interactions(level)
         ),
-        destination_id_groups=(box_ids for box_ids, _incoming in chunks),
+        destination_id_groups=destination_groups,
         chunk_size=int(source_box_cap),
         cupy=cupy,
     )
@@ -3111,6 +3243,7 @@ def _apply_same_level_far_streamed_chunk_group(
                     source_local,
                     diagonal,
                     cupy=cupy,
+                    indices_validated=True,
                 )
         source_outgoing = None
 
@@ -3128,7 +3261,6 @@ def _iter_child_chunk_specs_streamed(
 ) -> Iterator[tuple[int, Any, list[tuple[Offset3, Any, Any]]]]:
     """Yield child incoming chunk specs before allocating their payloads."""
 
-    box_ids = cupy.asarray(box_ids_sorted, dtype=cupy.int32).reshape(-1)
     child_level = int(transfer_down.child_level)
     child_chunk_box_cap = _level_chunk_box_cap(
         level=levels[child_level],
@@ -3142,7 +3274,7 @@ def _iter_child_chunk_specs_streamed(
             (shift, batch.src_indices, batch.dst_indices)
             for shift, batch in transfer_down.batches_by_shift.items()
         ),
-        destination_id_groups=(box_ids,),
+        destination_id_groups=(box_ids_sorted,),
         chunk_size=int(child_chunk_box_cap),
         cupy=cupy,
     )
@@ -3197,6 +3329,7 @@ def _build_child_incoming_chunk_streamed(
             transfer_down.map_down,
             transfer_down.phase_down_by_shift[shift],
             cupy=cupy,
+            indices_validated=True,
         )
     return child_incoming
 
@@ -3222,7 +3355,14 @@ def _build_outgoing_subset_streamed(
     """Build outgoing directional channels for one selected box subset."""
 
     build_started = time.perf_counter() if stream_stats is not None else 0.0
-    box_ids = cupy.asarray(box_ids_sorted, dtype=cupy.int32).reshape(-1)
+    if isinstance(box_ids_sorted, range):
+        if box_ids_sorted.step != 1:
+            raise ValueError("Contiguous box ranges must have unit stride.")
+        box_ids = cupy.arange(box_ids_sorted.start, box_ids_sorted.stop, dtype=cupy.int32)
+        filter_ids = box_ids_sorted
+    else:
+        box_ids = cupy.asarray(box_ids_sorted, dtype=cupy.int32).reshape(-1)
+        filter_ids = box_ids
     level = levels[int(level_idx)]
     n_boxes_sel = int(box_ids.size)
     if stream_stats is not None:
@@ -3330,7 +3470,7 @@ def _build_outgoing_subset_streamed(
             outgoing_bytes_in_flight=int(child_outgoing_bytes_in_flight),
             level_idx=child_level,
             leaf_level=int(leaf_level),
-            box_ids_sorted=cupy.arange(int(levels[child_level].n_boxes), dtype=cupy.int32),
+            box_ids_sorted=range(int(levels[child_level].n_boxes)),
             x_states=x_states,
             nrhs=int(nrhs),
             build_reason="parent_transfer",
@@ -3349,7 +3489,7 @@ def _build_outgoing_subset_streamed(
             filtered = _filter_batch_for_sorted_dst_ids(
                 src_indices=batch.src_indices,
                 dst_indices=batch.dst_indices,
-                dst_ids_sorted=box_ids,
+                dst_ids_sorted=filter_ids,
                 cupy=cupy,
             )
             if filtered is None:
@@ -3363,6 +3503,7 @@ def _build_outgoing_subset_streamed(
                 transfer.map_up,
                 transfer.phase_up_by_shift[shift],
                 cupy=cupy,
+                indices_validated=True,
             )
         _accumulate_stream_seconds(
             stream_stats,
@@ -3376,7 +3517,7 @@ def _build_outgoing_subset_streamed(
             (shift, batch.src_indices, batch.dst_indices)
             for shift, batch in transfer.batches_by_shift.items()
         ),
-        destination_id_groups=(box_ids,),
+        destination_id_groups=(filter_ids,),
         chunk_size=int(child_box_cap),
         cupy=cupy,
     )
@@ -3417,6 +3558,7 @@ def _build_outgoing_subset_streamed(
                 transfer.map_up,
                 transfer.phase_up_by_shift[shift],
                 cupy=cupy,
+                indices_validated=True,
             )
         child_outgoing = None
     _accumulate_stream_seconds(
@@ -3571,6 +3713,7 @@ def _build_incoming_adjoint_subset_streamed(
                 transfer,
                 transfer.phase_down_by_shift[shift],
                 cupy=cupy,
+                indices_validated=True,
             )
         child_adjoint = None
     return incoming_adjoint
@@ -3593,6 +3736,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
     y_out: Any,
     cupy: Any,
     stream_stats: dict[str, object] | None,
+    box_id_range: range | None = None,
 ) -> None:
     """Propagate selected outgoing adjoints to leaves and particle states."""
 
@@ -3646,7 +3790,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
     for next_child_level, child_chunk_ids, chunk_matches in _iter_child_chunk_specs_streamed(
         levels=levels,
         transfer_down=transfer,
-        box_ids_sorted=box_ids,
+        box_ids_sorted=box_ids if box_id_range is None else box_id_range,
         streamed_far_chunk_bytes_budget=int(child_bytes_budget),
         chunk_box_cap_limit=int(child_box_cap),
         nrhs=int(nrhs),
@@ -3676,6 +3820,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
                 transfer,
                 transfer.phase_up_by_shift[shift],
                 cupy=cupy,
+                indices_validated=True,
             )
         _scatter_outgoing_adjoint_subset_streamed(
             levels=levels,
@@ -3712,6 +3857,7 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
     nrhs: int,
     cupy: Any,
     stream_stats: dict[str, object] | None,
+    source_ranges: tuple[range, ...] | None = None,
 ) -> None:
     """Accumulate ``F^H`` into one bounded source-box reverse frontier."""
 
@@ -3730,7 +3876,11 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
             (diagonal, batch.dst_indices, batch.src_indices)
             for batch, diagonal in _iter_level_far_interactions(level)
         ),
-        destination_id_groups=(source_ids for source_ids, _values in source_chunks),
+        destination_id_groups=(
+            (source_ids for source_ids, _values in source_chunks)
+            if source_ranges is None
+            else source_ranges
+        ),
         chunk_size=int(destination_box_cap),
         cupy=cupy,
     )
@@ -3770,6 +3920,7 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
                     destination_local,
                     cupy.conjugate(diagonal),
                     cupy=cupy,
+                    indices_validated=True,
                 )
         incoming_adjoint = None
 
@@ -3834,7 +3985,7 @@ def _apply_multilevel_far_adjoint_streamed(
             chunk_caps[str(level_idx)] = int(source_chunk_cap)
             frontier_caps[str(level_idx)] = int(source_frontier_cap)
 
-        for source_frontier in _iter_zero_directional_frontiers_for_level(
+        for source_frontier, source_ranges in _iter_zero_directional_frontiers_for_level(
             level=level,
             chunk_box_cap=int(source_chunk_cap),
             frontier_box_cap=int(source_frontier_cap),
@@ -3874,12 +4025,15 @@ def _apply_multilevel_far_adjoint_streamed(
                 level_idx=int(level_idx),
                 leaf_level=int(leaf_level),
                 source_chunks=source_frontier,
+                source_ranges=source_ranges,
                 x_states=x_states,
                 nrhs=int(nrhs),
                 cupy=cupy,
                 stream_stats=stream_stats,
             )
-            for box_ids, outgoing_adjoint in source_frontier:
+            for (box_ids, outgoing_adjoint), box_id_range in zip(
+                source_frontier, source_ranges, strict=True
+            ):
                 _scatter_outgoing_adjoint_subset_streamed(
                     levels=levels,
                     transfer_by_parent=transfer_by_parent,
@@ -3891,6 +4045,7 @@ def _apply_multilevel_far_adjoint_streamed(
                     level_idx=int(level_idx),
                     leaf_level=int(leaf_level),
                     box_ids_sorted=box_ids,
+                    box_id_range=box_id_range,
                     outgoing_adjoint=outgoing_adjoint,
                     nrhs=int(nrhs),
                     y_out=y_far,
@@ -3923,6 +4078,7 @@ def _apply_multilevel_frontier_streamed(
     cupy: Any,
     stream_stats: dict[str, object] | None,
     receive: Callable[[Any, Any], None] | None = None,
+    frontier_ranges: tuple[range, ...] | None = None,
 ) -> None:
     """Apply one streamed multilevel frontier window recursively."""
 
@@ -3958,6 +4114,7 @@ def _apply_multilevel_frontier_streamed(
         level_idx=int(level_idx),
         leaf_level=int(leaf_level),
         chunks=frontier_chunks,
+        destination_ranges=frontier_ranges,
         x_states=x_states,
         nrhs=int(nrhs),
         cupy=cupy,
@@ -3987,7 +4144,14 @@ def _apply_multilevel_frontier_streamed(
     child_frontier_box_cap: int | None = None
     child_frontier: list[tuple[Any, Any]] = []
     child_frontier_boxes = 0
-    for box_ids, incoming_chunk in frontier_chunks:
+    destination_groups: Iterable[Any] = (
+        (box_ids for box_ids, _incoming in frontier_chunks)
+        if frontier_ranges is None
+        else frontier_ranges
+    )
+    for (_box_ids, incoming_chunk), destination_ids in zip(
+        frontier_chunks, destination_groups, strict=True
+    ):
         current_incoming = cupy.asarray(incoming_chunk, dtype=cupy.complex128)
         transfer_down = transfer_by_parent.get(int(level_idx))
         if transfer_down is None:
@@ -4008,7 +4172,7 @@ def _apply_multilevel_frontier_streamed(
         for next_child_level, child_chunk_ids, chunk_matches in _iter_child_chunk_specs_streamed(
             levels=levels,
             transfer_down=transfer_down,
-            box_ids_sorted=box_ids,
+            box_ids_sorted=destination_ids,
             streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
             chunk_box_cap_limit=int(next_child_frontier_box_cap),
             nrhs=int(nrhs),
@@ -4157,7 +4321,7 @@ def _apply_multilevel_far(
         frontier_caps[str(hf_start)] = int(top_frontier_box_cap)
     # Process the sampled hierarchy as frontiers so one source chunk can feed
     # more than one destination chunk before the traversal descends.
-    for top_frontier in _iter_zero_directional_frontiers_for_level(
+    for top_frontier, top_ranges in _iter_zero_directional_frontiers_for_level(
         level=start_level,
         chunk_box_cap=int(top_chunk_box_cap),
         frontier_box_cap=int(top_frontier_box_cap),
@@ -4176,6 +4340,7 @@ def _apply_multilevel_far(
             level_idx=int(hf_start),
             leaf_level=int(leaf_level),
             frontier_chunks=top_frontier,
+            frontier_ranges=top_ranges,
             x_states=x_states,
             y_out=y_far,
             nrhs=int(nrhs),

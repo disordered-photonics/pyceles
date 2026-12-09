@@ -38,7 +38,9 @@ def test_downward_phase_mutates_only_the_owned_gather(
         shifted_refs.append(weakref.ref(values))
         return np.einsum("ij,bcjr->bcir", matrix, values)
 
-    def accumulate(output: Any, rows: Any, values: Any, *, cupy: Any) -> None:
+    def accumulate(
+        output: Any, rows: Any, values: Any, *, cupy: Any, indices_validated: bool
+    ) -> None:
         assert shifted_refs[-1]() is None
         np.add.at(output, rows, values)
 
@@ -124,8 +126,9 @@ def test_compact_schedules_retain_only_final_pairs(
 
 @pytest.mark.parametrize("adjoint", [False, True])
 @pytest.mark.parametrize("source_cap", [2, 10])
+@pytest.mark.parametrize("contiguous", [False, True])
 def test_streamed_far_schedules_match_direct_pairs(
-    monkeypatch: pytest.MonkeyPatch, adjoint: bool, source_cap: int
+    monkeypatch: pytest.MonkeyPatch, adjoint: bool, source_cap: int, contiguous: bool
 ) -> None:
     batches = {
         (1, 0, 0): SimpleNamespace(
@@ -145,7 +148,10 @@ def test_streamed_far_schedules_match_direct_pairs(
     rng = np.random.default_rng(945)
     values = rng.normal(size=(10, 2, 2, 2)) + 1j * rng.normal(size=(10, 2, 2, 2))
     values.setflags(write=False)
-    id_groups = ([0, 1, 6], [3, 4, 8]) if adjoint else ([0, 2, 7], [3, 5])
+    id_groups: list[list[int]] = [[0, 1, 6], [3, 4, 8]] if adjoint else [[0, 2, 7], [3, 5]]
+    ranges = (range(1, 4), range(6, 9)) if contiguous else None
+    if ranges is not None:
+        id_groups = [list(ids) for ids in ranges]
     chunks = [
         (np.array(ids, dtype=np.int32), np.zeros((len(ids), 2, 2, 2), dtype=np.complex128))
         for ids in id_groups
@@ -193,15 +199,21 @@ def test_streamed_far_schedules_match_direct_pairs(
         stream_stats=None,
     )
     if adjoint:
-        runtime._apply_same_level_far_adjoint_streamed_chunk_group(source_chunks=chunks, **common)
+        runtime._apply_same_level_far_adjoint_streamed_chunk_group(
+            source_chunks=chunks, source_ranges=ranges, **common
+        )
     else:
-        runtime._apply_same_level_far_streamed_chunk_group(chunks=chunks, **common)
+        runtime._apply_same_level_far_streamed_chunk_group(
+            chunks=chunks, destination_ranges=ranges, **common
+        )
     for (_ids, actual), reference in zip(chunks, expected, strict=True):
         np.testing.assert_allclose(actual, reference, rtol=2e-15, atol=2e-15)
 
 
+@pytest.mark.parametrize("contiguous", [False, True])
 def test_streamed_child_specs_preserve_parent_child_pairs(
     monkeypatch: pytest.MonkeyPatch,
+    contiguous: bool,
 ) -> None:
     batches = {
         (1, 0, 0): SimpleNamespace(
@@ -215,12 +227,13 @@ def test_streamed_child_specs_preserve_parent_child_pairs(
     }
     transfer: Any = SimpleNamespace(child_level=1, batches_by_shift=batches)
     level_data: Any = SimpleNamespace(n_boxes=10, grid=SimpleNamespace(n_directions=3))
-    parents = np.array([0, 4], dtype=np.int32)
+    selection = range(3, 5) if contiguous else np.array([0, 4], dtype=np.int32)
+    parents = np.asarray(selection, dtype=np.int32)
     monkeypatch.setattr(runtime, "_level_chunk_box_cap", lambda **_kwargs: 2)
     specs = runtime._iter_child_chunk_specs_streamed(
         levels=(level_data, level_data),
         transfer_down=transfer,
-        box_ids_sorted=parents,
+        box_ids_sorted=selection,
         streamed_far_chunk_bytes_budget=1,
         chunk_box_cap_limit=None,
         nrhs=1,
@@ -237,10 +250,13 @@ def test_streamed_child_specs_preserve_parent_child_pairs(
                 (shift, int(child), int(parent))
                 for child, parent in zip(child_ids[child_rows], parents[parent_rows], strict=True)
             )
-    assert child_groups == [[1, 2], [5, 9]]
-    assert sorted(actual) == sorted(
-        [((1, 0, 0), 1, 0), ((1, 0, 0), 9, 4), ((0, 1, 0), 2, 0), ((0, 1, 0), 5, 4)]
-    )
+    if contiguous:
+        assert child_groups == [[5, 7], [8, 9]]
+        expected = [((1, 0, 0), 7, 3), ((1, 0, 0), 9, 4), ((0, 1, 0), 8, 3), ((0, 1, 0), 5, 4)]
+    else:
+        assert child_groups == [[1, 2], [5, 9]]
+        expected = [((1, 0, 0), 1, 0), ((1, 0, 0), 9, 4), ((0, 1, 0), 2, 0), ((0, 1, 0), 5, 4)]
+    assert sorted(actual) == sorted(expected)
 
 
 @pytest.mark.parametrize(
@@ -279,7 +295,10 @@ def test_zero_frontiers_have_no_payload_lookahead(
         nrhs=2,
         cupy=cupy,
     )
-    for group_index, frontier in enumerate(frontiers):
+    for group_index, (frontier, ranges) in enumerate(frontiers):
+        assert [ids.tolist() for ids, _values in frontier] == [
+            list(id_range) for id_range in ranges
+        ]
         sizes = [len(ids) for ids, _values in frontier]
         actual_sizes.append(sizes)
         assert max(sizes) <= chunk_cap
