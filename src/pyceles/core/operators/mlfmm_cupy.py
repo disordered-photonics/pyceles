@@ -1027,7 +1027,7 @@ def _upload_leaf_groups(
     cupy: Any,
 ) -> tuple[CuPyLeafApplyGroupData, ...]:
     """Upload each leaf exactly once with its high-precision centre offsets."""
-    seen: set[int] = set()
+    seen = np.zeros(n_leaves, dtype=bool)
     result = []
     for group in groups:
         ids = _validated_host_indices(group.leaf_ids, n_rows=n_leaves, name="leaf group ids")
@@ -1037,10 +1037,9 @@ def _upload_leaf_groups(
             raise ValueError("Leaf geometry schedule dimensions are inconsistent.")
         if len(ids) and np.any(ids[1:] <= ids[:-1]):
             raise ValueError("Leaf group ids must be strictly increasing.")
-        for leaf_id in ids.tolist():
-            if leaf_id in seen or leaf_id < 0 or leaf_id >= n_leaves:
-                raise ValueError("Leaf groups must cover every leaf exactly once.")
-            seen.add(leaf_id)
+        if np.any(seen[ids]):
+            raise ValueError("Leaf groups must cover every leaf exactly once.")
+        seen[ids] = True
         result.append(
             CuPyLeafApplyGroupData(
                 occupancy=group.occupancy,
@@ -1049,7 +1048,7 @@ def _upload_leaf_groups(
                 pair_deltas=cupy.asarray(deltas),
             )
         )
-    if len(seen) != n_leaves:
+    if not seen.all():
         raise ValueError("Leaf groups must cover every leaf exactly once.")
     return tuple(result)
 
@@ -2212,6 +2211,43 @@ def _matched_sorted_rows(
     return selected_rows, positions[selected_rows].astype(cupy.int32, copy=False)
 
 
+def _iter_selected_leaf_group_rows(
+    *,
+    selected_ids: Any,
+    leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
+    cupy: Any,
+) -> Iterator[tuple[CuPyLeafApplyGroupData, Any, Any]]:
+    """Yield selected and geometry rows from the validated leaf partition.
+
+    Traversal selections are sorted, unique global ids. Upload validates the
+    groups as a disjoint cover with strictly increasing ids. Consequently a
+    complete selection, or a partition with just one group, needs no search.
+    """
+
+    count = int(selected_ids.size)
+    if not count or not leaf_groups:
+        return
+    if count == sum(int(group.leaf_ids.size) for group in leaf_groups):
+        for group in leaf_groups:
+            if group.leaf_ids.size:
+                yield group, group.leaf_ids, cupy.arange(group.leaf_ids.size, dtype=cupy.int32)
+        return
+    if len(leaf_groups) == 1:
+        yield (
+            leaf_groups[0],
+            cupy.arange(count, dtype=cupy.int32),
+            cupy.ascontiguousarray(selected_ids),
+        )
+        return
+    for group in leaf_groups:
+        matched = _matched_sorted_rows(
+            container_ids=group.leaf_ids, selected_ids=selected_ids, cupy=cupy
+        )
+        if matched is not None:
+            selected_rows, group_rows = matched
+            yield group, selected_rows, group_rows
+
+
 def _emit_selected_leaves(
     x_states: Any,
     *,
@@ -2235,13 +2271,9 @@ def _emit_selected_leaves(
     if result.dtype != cupy.complex128 or result.shape != shape:
         raise ValueError("Direct leaf output shape or dtype mismatch.")
     k = leaf_boundary.k.conjugate() if conjugate_wavenumber else leaf_boundary.k
-    for group in leaf_groups:
-        matched = _matched_sorted_rows(
-            container_ids=group.leaf_ids, selected_ids=selected_ids, cupy=cupy
-        )
-        if matched is None:
-            continue
-        selected_rows, group_rows = matched
+    for group, selected_rows, group_rows in _iter_selected_leaf_group_rows(
+        selected_ids=selected_ids, leaf_groups=leaf_groups, cupy=cupy
+    ):
         count = int(group_rows.size)
         chunk = _leaf_chunk_count(n_group=count, chunk_leaves=leaf_chunk_leaves)
         for start in range(0, count, chunk):
@@ -2281,13 +2313,9 @@ def _receive_selected_leaves(
     if int(selected_ids.size) != int(incoming.shape[0]):
         raise ValueError("Selected leaf receive row count mismatch.")
     k = leaf_boundary.k.conjugate() if conjugate_wavenumber else leaf_boundary.k
-    for group in leaf_groups:
-        matched = _matched_sorted_rows(
-            container_ids=group.leaf_ids, selected_ids=selected_ids, cupy=cupy
-        )
-        if matched is None:
-            continue
-        incoming_rows, group_rows = matched
+    for group, incoming_rows, group_rows in _iter_selected_leaf_group_rows(
+        selected_ids=selected_ids, leaf_groups=leaf_groups, cupy=cupy
+    ):
         count = int(group_rows.size)
         chunk = _leaf_chunk_count(n_group=count, chunk_leaves=leaf_chunk_leaves)
         for start in range(0, count, chunk):

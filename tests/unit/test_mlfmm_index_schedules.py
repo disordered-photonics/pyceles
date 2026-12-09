@@ -274,3 +274,36 @@ def test_single_chunk_partition_skips_sort_and_readback(chunk_size: int) -> None
     np.testing.assert_array_equal(ids[local], queries)
     np.testing.assert_array_equal(paired, rows)
     assert local.flags.c_contiguous and paired.flags.c_contiguous
+
+
+@pytest.mark.parametrize("one_group", [False, True])
+def test_leaf_partition_fast_paths_do_not_search(one_group: bool) -> None:
+    class NoSearch:
+        def __getattr__(self, name: str) -> Any:
+            if name in ("searchsorted", "nonzero"):
+                raise AssertionError("Known leaf partition must not require a membership search")
+            return getattr(np, name)
+
+    ids_by_group = ([0, 1, 2, 3, 4],) if one_group else ([0, 2], [1, 3, 4])
+    groups = tuple(
+        runtime.CuPyLeafApplyGroupData(
+            occupancy=1,
+            leaf_ids=np.array(ids, dtype=np.int32),
+            particle_indices=None,
+            pair_deltas=None,
+        )
+        for ids in ids_by_group
+    )
+    selected = (
+        np.array([4, 7, 0, 7], dtype=np.int32)[::2][::-1]
+        if one_group
+        else np.arange(5, dtype=np.int32)
+    )
+    visits = np.zeros(selected.size, dtype=int)
+    for group, rows, group_rows in runtime._iter_selected_leaf_group_rows(
+        selected_ids=selected, leaf_groups=groups, cupy=NoSearch()
+    ):
+        np.testing.assert_array_equal(selected[rows], group.leaf_ids[group_rows])
+        assert rows.flags.c_contiguous and group_rows.flags.c_contiguous
+        visits[rows] += 1
+    np.testing.assert_array_equal(visits, 1)
