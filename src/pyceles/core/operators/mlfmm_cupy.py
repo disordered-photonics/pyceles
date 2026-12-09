@@ -2743,6 +2743,7 @@ def _filter_batch_for_sorted_dst_ids(
     dst_indices: Any,
     dst_ids_sorted: Any,
     cupy: Any,
+    n_destination_rows: int | None = None,
 ) -> tuple[Any, Any] | None:
     """Filter one `(src,dst)` batch to a sorted destination-id subset.
 
@@ -2750,7 +2751,9 @@ def _filter_batch_for_sorted_dst_ids(
     bounds are available without device scalar extraction or binary search.
 
     Returns `(src_filtered_global, dst_filtered_local)` where destination rows
-    are mapped into the local chunk order given by `dst_ids_sorted`.
+    are mapped into the local chunk order given by `dst_ids_sorted`. A known
+    full domain can borrow the upload-validated pair; callers must not mutate
+    either returned array.
     """
 
     dst_all = cupy.asarray(dst_indices, dtype=cupy.int32).reshape(-1)
@@ -2763,6 +2766,8 @@ def _filter_batch_for_sorted_dst_ids(
         if not dst_ids_sorted:
             return None
         start, stop = dst_ids_sorted.start, dst_ids_sorted.stop
+        if start == 0 and stop == n_destination_rows:
+            return src_all, dst_all
         matched_rows = cupy.nonzero((dst_all >= start) & (dst_all < stop))[0].astype(
             cupy.int32, copy=False
         )
@@ -2851,6 +2856,7 @@ def _build_compact_streamed_schedules(
     destination_id_groups: Iterable[Any],
     chunk_size: int,
     cupy: Any,
+    n_destination_rows: int | None = None,
 ) -> tuple[Any, list[list[tuple[Any, dict[int, tuple[Any, Any]]]]]]:
     """Resolve filtered `(tag, source, destination)` batches into local pairs.
 
@@ -2870,6 +2876,7 @@ def _build_compact_streamed_schedules(
                 dst_indices=destination_rows,
                 dst_ids_sorted=destination_ids,
                 cupy=cupy,
+                n_destination_rows=n_destination_rows,
             )
             if filtered is not None:
                 source_ids_all, destination_local = filtered
@@ -3153,6 +3160,8 @@ def _apply_same_level_far_streamed_chunk_group(
     if not chunks:
         return
     level = levels[int(level_idx)]
+    if not level.far_offset_batches:
+        return
     destination_groups: Iterable[Any] = (
         (box_ids for box_ids, _incoming in chunks)
         if destination_ranges is None
@@ -3217,6 +3226,7 @@ def _apply_same_level_far_streamed_chunk_group(
                     dst_indices=batch.dst_indices,
                     dst_ids_sorted=destination_ids,
                     cupy=cupy,
+                    n_destination_rows=level.n_boxes,
                 )
                 if stream_stats is not None:
                     subset_filter_seconds += time.perf_counter() - filter_started
@@ -3232,6 +3242,7 @@ def _apply_same_level_far_streamed_chunk_group(
                     cupy=cupy,
                     indices_validated=True,
                 )
+                del filtered, source_ids_all, dst_local_all
         _accumulate_stream_seconds(
             stream_stats,
             level_idx=int(level_idx),
@@ -3248,6 +3259,7 @@ def _apply_same_level_far_streamed_chunk_group(
         destination_id_groups=destination_groups,
         chunk_size=int(source_box_cap),
         cupy=cupy,
+        n_destination_rows=level.n_boxes,
     )
     _record_stream_size(
         stream_stats,
@@ -3351,6 +3363,7 @@ def _iter_child_chunk_specs_streamed(
         destination_id_groups=(box_ids_sorted,),
         chunk_size=int(child_chunk_box_cap),
         cupy=cupy,
+        n_destination_rows=levels[child_level - 1].n_boxes,
     )
     if int(child_ids_unique.size) == 0:
         return
@@ -3432,13 +3445,12 @@ def _build_outgoing_subset_streamed(
     if isinstance(box_ids_sorted, range):
         if box_ids_sorted.step != 1:
             raise ValueError("Contiguous box ranges must have unit stride.")
-        box_ids = cupy.arange(box_ids_sorted.start, box_ids_sorted.stop, dtype=cupy.int32)
         filter_ids = box_ids_sorted
+        n_boxes_sel = len(box_ids_sorted)
     else:
-        box_ids = cupy.asarray(box_ids_sorted, dtype=cupy.int32).reshape(-1)
-        filter_ids = box_ids
+        filter_ids = cupy.asarray(box_ids_sorted, dtype=cupy.int32).reshape(-1)
+        n_boxes_sel = int(filter_ids.size)
     level = levels[int(level_idx)]
-    n_boxes_sel = int(box_ids.size)
     _record_stream_size(
         stream_stats, level_idx=level_idx, key="outgoing_build_boxes", size=n_boxes_sel
     )
@@ -3495,7 +3507,12 @@ def _build_outgoing_subset_streamed(
         return outgoing
     if int(level_idx) == int(leaf_level):
         leaf_started = time.perf_counter() if stream_stats is not None else 0.0
-        outgoing_leaf = _emit_selected_leaves(
+        box_ids = (
+            cupy.arange(filter_ids.start, filter_ids.stop, dtype=cupy.int32)
+            if isinstance(filter_ids, range)
+            else filter_ids
+        )
+        _emit_selected_leaves(
             x_states,
             selected_leaf_ids=box_ids,
             leaf_groups=leaf_groups,
@@ -3517,7 +3534,7 @@ def _build_outgoing_subset_streamed(
             key="outgoing_build_total_inclusive",
             seconds=time.perf_counter() - build_started,
         )
-        return outgoing_leaf
+        return outgoing
 
     outgoing.fill(0)
     transfer = transfer_by_parent.get(int(level_idx))
@@ -3577,6 +3594,7 @@ def _build_outgoing_subset_streamed(
                 dst_indices=batch.dst_indices,
                 dst_ids_sorted=filter_ids,
                 cupy=cupy,
+                n_destination_rows=level.n_boxes,
             )
             if filtered is None:
                 continue
@@ -3591,6 +3609,7 @@ def _build_outgoing_subset_streamed(
                 cupy=cupy,
                 indices_validated=True,
             )
+            del filtered, child_ids_all, parent_local_all
         _accumulate_stream_seconds(
             stream_stats,
             level_idx=int(level_idx),
@@ -3606,6 +3625,7 @@ def _build_outgoing_subset_streamed(
         destination_id_groups=(filter_ids,),
         chunk_size=int(child_box_cap),
         cupy=cupy,
+        n_destination_rows=level.n_boxes,
     )
     child_matches_by_shift = child_matches_by_group[0]
     # Keep chunks aligned to this call's compact unique-id order. Global chunk
@@ -3953,6 +3973,8 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
     if not source_chunks:
         return
     level = levels[int(level_idx)]
+    if not level.far_offset_batches:
+        return
     destination_box_cap = _level_chunk_box_cap(
         level=level,
         nrhs=int(nrhs),
@@ -3972,6 +3994,7 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
         ),
         chunk_size=int(destination_box_cap),
         cupy=cupy,
+        n_destination_rows=level.n_boxes,
     )
 
     for destination_chunk_idx, destination_chunk_ids in enumerate(

@@ -140,12 +140,17 @@ def test_contiguous_filter_preserves_generic_pair_order(selection: range, adjoin
     dst = np.array([2, 1, 5, 3, 0], dtype=np.int32)
     if adjoint:
         src, dst = dst, src
-    kwargs = dict(src_indices=src, dst_indices=dst)
     expected = runtime._filter_batch_for_sorted_dst_ids(
-        **kwargs, dst_ids_sorted=np.array(selection, dtype=np.int32), cupy=np
+        src_indices=src,
+        dst_indices=dst,
+        dst_ids_sorted=np.array(selection, dtype=np.int32),
+        cupy=np,
     )
     actual = runtime._filter_batch_for_sorted_dst_ids(
-        **kwargs, dst_ids_sorted=selection, cupy=NoSearch()
+        src_indices=src,
+        dst_indices=dst,
+        dst_ids_sorted=selection,
+        cupy=NoSearch(),
     )
     if expected is None:
         assert actual is None
@@ -188,3 +193,59 @@ def test_upload_rejects_invalid_sampled_hierarchy(leaf: int, edges: list[int]) -
     partition: Any = None
     with pytest.raises(ValueError, match="sampled hierarchy"):
         runtime._upload_multilevel(hierarchy, partition=partition, k=1, cupy=np)
+
+
+def test_full_domain_filter_borrows_validated_pairs_without_device_work() -> None:
+    class NoFilter:
+        def __getattr__(self, name: str) -> Any:
+            if name in ("nonzero", "searchsorted", "minimum"):
+                raise AssertionError("Full-domain filter must not dispatch device work")
+            return getattr(np, name)
+
+    src = np.array([4, 1, 3], dtype=np.int32)
+    dst = np.array([2, 0, 1], dtype=np.int32)
+    src.setflags(write=False)
+    dst.setflags(write=False)
+    actual = runtime._filter_batch_for_sorted_dst_ids(
+        src_indices=src,
+        dst_indices=dst,
+        dst_ids_sorted=range(3),
+        n_destination_rows=3,
+        cupy=NoFilter(),
+    )
+    assert actual is not None
+    assert np.shares_memory(actual[0], src)
+    assert np.shares_memory(actual[1], dst)
+    np.testing.assert_array_equal(actual[0], src)
+    np.testing.assert_array_equal(actual[1], dst)
+
+
+def test_empty_same_level_far_does_not_build_outgoing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    def unexpected(**_kwargs: Any) -> Any:
+        raise AssertionError("Empty interaction level must not build directional states")
+
+    monkeypatch.setattr(runtime, "_build_outgoing_subset_streamed", unexpected)
+    monkeypatch.setattr(runtime, "_build_incoming_adjoint_subset_streamed", unexpected)
+    monkeypatch.setattr(runtime, "_level_chunk_box_cap", unexpected)
+    levels: Any = (SimpleNamespace(n_boxes=1, far_offset_batches={}),)
+    target = np.ones((1, 2, 1, 1), dtype=np.complex128)
+    chunks = [(np.array([0], dtype=np.int32), target)]
+    common: Any = dict(
+        levels=levels,
+        transfer_by_parent={},
+        leaf_groups=(),
+        leaf_boundary=None,
+        leaf_chunk_leaves=None,
+        streamed_far_chunk_bytes_budget=1024,
+        level_idx=0,
+        leaf_level=0,
+        x_states=target,
+        nrhs=1,
+        cupy=np,
+        stream_stats=None,
+    )
+    runtime._apply_same_level_far_streamed_chunk_group(chunks=chunks, **common)
+    runtime._apply_same_level_far_adjoint_streamed_chunk_group(source_chunks=chunks, **common)
+    np.testing.assert_array_equal(target, 1)
