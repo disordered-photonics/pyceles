@@ -54,3 +54,25 @@ def test_spectral_device_pair_matches_cpu_and_preserves_strided_inputs(
         assert left.dtype == cp.dtype(cp.float64)
         assert cp.shares_memory(left, right)
         cp.testing.assert_array_equal(right, left.T)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_spectral_device_parity_widens_before_summing(cupy_runtime, transpose):
+    cp, _ = cupy_runtime
+    host = directional_transfer(3, 7)
+    if transpose:
+        host = host.transpose()
+    device = upload_directional_transfer(host, cupy=cp)
+    scale = np.float32(0.75 * np.finfo(np.float32).max)
+    values = np.full((2, device.source_size, 6), complex(scale, scale), dtype=np.complex64)
+    # One channel overflows a narrow sum, the other a narrow difference.
+    values[1, device.source_size // 2 :] *= -1
+    storage = cp.asarray(values)
+    source = storage[..., ::2]
+    actual = apply_device_transfer(source, device, cupy=cp)
+    expected = apply_directional_transfer(values[..., ::2].astype(np.complex128), host)
+    assert bool(cp.isfinite(actual).all())
+    cp.testing.assert_allclose(
+        actual / float(scale), cp.asarray(expected) / float(scale), rtol=2e-12, atol=2e-12
+    )
+    cp.testing.assert_array_equal(storage, cp.asarray(values))

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import weakref
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -11,6 +12,289 @@ import pytest
 import pyceles.core.operators.mlfmm_cupy as runtime
 
 pytestmark = [pytest.mark.unit, pytest.mark.fake_gpu]
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_downward_phase_mutates_only_the_owned_gather(
+    monkeypatch: pytest.MonkeyPatch, dtype: Any
+) -> None:
+    rng = np.random.default_rng(763)
+    storage = (rng.normal(size=(5, 2, 6, 4)) + 1j * rng.normal(size=(5, 2, 6, 4))).astype(dtype)
+    before = storage.copy()
+    storage.setflags(write=False)
+    source = storage[..., ::2]
+    source_rows = np.array([4, 1, 3], dtype=np.int32)
+    target_rows = np.array([0, 2, 4], dtype=np.int32)
+    matrix = rng.normal(size=(4, 6))
+    phase = np.exp(0.1j * np.arange(6))
+    target = np.zeros((5, 2, 4, 2), dtype=np.complex128)
+    expected = target.copy()
+    selected = source[source_rows].astype(np.complex128) * phase[None, None, :, None]
+    np.add.at(expected, target_rows, np.einsum("ij,bcjr->bcir", matrix, selected))
+    shifted_refs: list[weakref.ReferenceType[np.ndarray]] = []
+
+    def transfer(values: Any, _map: Any, *, cupy: Any) -> Any:
+        assert values.dtype == np.dtype(np.complex128)
+        shifted_refs.append(weakref.ref(values))
+        return np.einsum("ij,bcjr->bcir", matrix, values)
+
+    def accumulate(output: Any, rows: Any, values: Any, *, cupy: Any) -> None:
+        assert shifted_refs[-1]() is None
+        np.add.at(output, rows, values)
+
+    monkeypatch.setattr(runtime, "apply_directional_transfer", transfer)
+    monkeypatch.setattr(runtime, "_add_at_complex128", accumulate)
+    runtime._transfer_down_unique_complex128(
+        target,
+        target_rows,
+        source,
+        source_rows,
+        cast(Any, None),
+        phase,
+        cupy=np,
+    )
+    np.testing.assert_allclose(target, expected, rtol=2e-15, atol=2e-15)
+    np.testing.assert_array_equal(storage, before)
+
+
+class _NumpyDevice:
+    asnumpy = staticmethod(np.asarray)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(np, name)
+
+
+def test_compact_schedules_retain_only_final_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    batches = [
+        ("a", np.array([6, 1, 4, 8], dtype=np.int32), np.array([0, 2, 5, 7], dtype=np.int32)),
+        ("b", np.array([3, 6, 9, 0], dtype=np.int32), np.array([2, 3, 7, 9], dtype=np.int32)),
+    ]
+    groups = [np.array(ids, dtype=np.int32) for ids in ([0, 2, 7], [3, 5], [42])]
+    before = [(source.copy(), destination.copy()) for _tag, source, destination in batches]
+    for _tag, source, destination in batches:
+        source.setflags(write=False)
+        destination.setflags(write=False)
+    filtered_refs: list[weakref.ReferenceType[Any]] = []
+    original_filter = runtime._filter_batch_for_sorted_dst_ids
+
+    def observe_filter(**kwargs: Any) -> Any:
+        result = original_filter(**kwargs)
+        if result is not None:
+            filtered_refs.extend(weakref.ref(array) for array in result)
+        return result
+
+    monkeypatch.setattr(runtime, "_filter_batch_for_sorted_dst_ids", observe_filter)
+    source_ids, schedules = runtime._build_compact_streamed_schedules(
+        batches=iter(batches), destination_id_groups=iter(groups), chunk_size=2, cupy=_NumpyDevice()
+    )
+    # Original filter arrays must not accompany the later directional recursion.
+    assert filtered_refs and all(reference() is None for reference in filtered_refs)
+    assert len(schedules) == len(groups)
+    np.testing.assert_array_equal(source_ids, [1, 3, 4, 6, 8, 9])
+    for group, schedule in zip(groups, schedules, strict=True):
+        expected = {}
+        local = {int(box): row for row, box in enumerate(group)}
+        for tag, sources, destinations in batches:
+            pairs = [
+                (int(src), local[int(dst)])
+                for src, dst in zip(sources, destinations, strict=True)
+                if int(dst) in local
+            ]
+            if pairs:
+                expected[tag] = sorted(pairs)
+        actual = {}
+        for tag, partitions in schedule:
+            pairs = []
+            for chunk, (source_local, destination_local) in partitions.items():
+                assert source_local.dtype == destination_local.dtype == np.dtype(np.int32)
+                chunk_ids = source_ids[2 * chunk : 2 * chunk + 2]
+                pairs.extend(
+                    zip(chunk_ids[source_local].tolist(), destination_local.tolist(), strict=True)
+                )
+            actual[tag] = sorted(pairs)
+        assert actual == expected
+    for (_tag, source, destination), (old_source, old_destination) in zip(
+        batches, before, strict=True
+    ):
+        np.testing.assert_array_equal(source, old_source)
+        np.testing.assert_array_equal(destination, old_destination)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("source_cap", [2, 10])
+def test_streamed_far_schedules_match_direct_pairs(
+    monkeypatch: pytest.MonkeyPatch, adjoint: bool, source_cap: int
+) -> None:
+    batches = {
+        (1, 0, 0): SimpleNamespace(
+            src_indices=np.array([6, 1, 4, 8], dtype=np.int32),
+            dst_indices=np.array([0, 2, 5, 7], dtype=np.int32),
+        ),
+        (0, 1, 0): SimpleNamespace(
+            src_indices=np.array([3, 6, 9, 0], dtype=np.int32),
+            dst_indices=np.array([2, 3, 7, 9], dtype=np.int32),
+        ),
+    }
+    diagonals = {
+        (1, 0, 0): np.array([1.2 + 0.3j, -0.5j]),
+        (0, 1, 0): np.array([0.4j, -1.1 + 0.2j]),
+    }
+    level: Any = SimpleNamespace(n_boxes=10, far_offset_batches=batches, offset_diagonals=diagonals)
+    rng = np.random.default_rng(945)
+    values = rng.normal(size=(10, 2, 2, 2)) + 1j * rng.normal(size=(10, 2, 2, 2))
+    values.setflags(write=False)
+    id_groups = ([0, 1, 6], [3, 4, 8]) if adjoint else ([0, 2, 7], [3, 5])
+    chunks = [
+        (np.array(ids, dtype=np.int32), np.zeros((len(ids), 2, 2, 2), dtype=np.complex128))
+        for ids in id_groups
+    ]
+    expected = [np.zeros_like(target) for _ids, target in chunks]
+    for (ids, _target), reference in zip(chunks, expected, strict=True):
+        local = {int(box): row for row, box in enumerate(ids)}
+        for offset, batch in batches.items():
+            diagonal = diagonals[offset].conj() if adjoint else diagonals[offset]
+            for src, dst in zip(batch.src_indices, batch.dst_indices, strict=True):
+                target_id, input_id = (int(src), int(dst)) if adjoint else (int(dst), int(src))
+                if target_id in local:
+                    reference[local[target_id]] += values[input_id] * diagonal[None, :, None]
+
+    monkeypatch.setattr(runtime, "_level_chunk_box_cap", lambda **_kwargs: source_cap)
+
+    def build(**kwargs: Any) -> Any:
+        return values[kwargs["box_ids_sorted"]]
+
+    def accumulate(
+        target: Any,
+        rows: Any,
+        source: Any,
+        source_rows: Any,
+        diagonal: Any,
+        **_kwargs: Any,
+    ) -> None:
+        target[rows] += source[source_rows] * diagonal[None, None, :, None]
+
+    monkeypatch.setattr(runtime, "_build_outgoing_subset_streamed", build)
+    monkeypatch.setattr(runtime, "_build_incoming_adjoint_subset_streamed", build)
+    monkeypatch.setattr(runtime, "_weighted_gather_add_complex128", accumulate)
+    common: dict[str, Any] = dict(
+        levels=(level,),
+        transfer_by_parent={},
+        leaf_groups=(),
+        leaf_boundary=None,
+        leaf_chunk_leaves=None,
+        streamed_far_chunk_bytes_budget=1,
+        level_idx=0,
+        leaf_level=0,
+        x_states=values,
+        nrhs=2,
+        cupy=_NumpyDevice(),
+        stream_stats=None,
+    )
+    if adjoint:
+        runtime._apply_same_level_far_adjoint_streamed_chunk_group(source_chunks=chunks, **common)
+    else:
+        runtime._apply_same_level_far_streamed_chunk_group(chunks=chunks, **common)
+    for (_ids, actual), reference in zip(chunks, expected, strict=True):
+        np.testing.assert_allclose(actual, reference, rtol=2e-15, atol=2e-15)
+
+
+def test_streamed_child_specs_preserve_parent_child_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    batches = {
+        (1, 0, 0): SimpleNamespace(
+            src_indices=np.array([7, 1, 9], dtype=np.int32),
+            dst_indices=np.array([3, 0, 4], dtype=np.int32),
+        ),
+        (0, 1, 0): SimpleNamespace(
+            src_indices=np.array([2, 8, 5], dtype=np.int32),
+            dst_indices=np.array([0, 3, 4], dtype=np.int32),
+        ),
+    }
+    transfer: Any = SimpleNamespace(child_level=1, batches_by_shift=batches)
+    level_data: Any = SimpleNamespace(n_boxes=10, grid=SimpleNamespace(n_directions=3))
+    parents = np.array([0, 4], dtype=np.int32)
+    monkeypatch.setattr(runtime, "_level_chunk_box_cap", lambda **_kwargs: 2)
+    specs = runtime._iter_child_chunk_specs_streamed(
+        levels=(level_data, level_data),
+        transfer_down=transfer,
+        box_ids_sorted=parents,
+        streamed_far_chunk_bytes_budget=1,
+        chunk_box_cap_limit=None,
+        nrhs=1,
+        cupy=_NumpyDevice(),
+        stream_stats=None,
+    )
+    actual: list[tuple[tuple[int, int, int], int, int]] = []
+    child_groups: list[list[int]] = []
+    for level, child_ids, matches in specs:
+        assert level == 1
+        child_groups.append(child_ids.tolist())
+        for shift, child_rows, parent_rows in matches:
+            actual.extend(
+                (shift, int(child), int(parent))
+                for child, parent in zip(child_ids[child_rows], parents[parent_rows], strict=True)
+            )
+    assert child_groups == [[1, 2], [5, 9]]
+    assert sorted(actual) == sorted(
+        [((1, 0, 0), 1, 0), ((1, 0, 0), 9, 4), ((0, 1, 0), 2, 0), ((0, 1, 0), 5, 4)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("n_boxes", "chunk_cap", "frontier_cap", "group_sizes"),
+    [
+        (10, 4, 6, [[4], [4, 2]]),
+        (13, 3, 7, [[3, 3], [3, 3, 1]]),
+        (8, 4, 3, [[4], [4]]),
+        (0, 4, 6, []),
+    ],
+)
+def test_zero_frontiers_have_no_payload_lookahead(
+    n_boxes: int, chunk_cap: int, frontier_cap: int, group_sizes: list[list[int]]
+) -> None:
+    refs: list[weakref.ReferenceType[Any]] = []
+    live_before: list[int] = []
+
+    def zeros(shape: tuple[int, ...], *, dtype: Any) -> np.ndarray:
+        live_before.append(
+            sum(array.nbytes for reference in refs if (array := reference()) is not None)
+        )
+        result = np.zeros(shape, dtype=dtype)
+        refs.append(weakref.ref(result))
+        return result
+
+    cupy: Any = SimpleNamespace(
+        arange=np.arange, int32=np.int32, complex128=np.complex128, zeros=zeros
+    )
+    level: Any = SimpleNamespace(n_boxes=n_boxes, grid=SimpleNamespace(n_directions=3))
+    actual_sizes: list[list[int]] = []
+    seen_ids: list[int] = []
+    frontiers = runtime._iter_zero_directional_frontiers_for_level(
+        level=level,
+        chunk_box_cap=chunk_cap,
+        frontier_box_cap=frontier_cap,
+        nrhs=2,
+        cupy=cupy,
+    )
+    for group_index, frontier in enumerate(frontiers):
+        sizes = [len(ids) for ids, _values in frontier]
+        actual_sizes.append(sizes)
+        assert max(sizes) <= chunk_cap
+        assert sum(sizes) <= frontier_cap or len(sizes) == 1
+        seen_ids.extend(int(box) for ids, _values in frontier for box in ids)
+        # A following frontier must not already have an allocated lookahead.
+        assert len(refs) == sum(len(group) for group in group_sizes[: group_index + 1])
+    assert actual_sizes == group_sizes
+    assert seen_ids == list(range(n_boxes))
+    assert all(reference() is None for reference in refs)
+    bytes_per_box = 2 * 3 * 2 * np.dtype(np.complex128).itemsize
+    expected_live = [
+        sum(group[:index]) * bytes_per_box for group in group_sizes for index in range(len(group))
+    ]
+    assert live_before == expected_live
 
 
 def test_selected_emission_overwrites_every_leaf_across_occupancy_groups(

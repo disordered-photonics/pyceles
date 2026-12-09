@@ -82,7 +82,7 @@ def upload_directional_transfer(
 
 def apply_directional_transfer(values: Any, transfer: CuPyDirectionalTransfer, *, cupy: Any) -> Any:
     """Apply a transfer to device arrays ending in (direction, RHS)."""
-    values = cupy.asarray(values, dtype=cupy.complex128)
+    values = cupy.asarray(values)
     n_alpha = transfer.azimuth_symmetric.shape[1]
     n_beta = transfer.polar_cosine.shape[1]
     if values.ndim < 2 or values.shape[-2] != transfer.source_size:
@@ -90,26 +90,30 @@ def apply_directional_transfer(values: Any, transfer: CuPyDirectionalTransfer, *
     view = values.reshape(*values.shape[:-2], 2 * n_alpha, n_beta, values.shape[-1])
     first, opposite = cupy.split(view, 2, axis=-3)
 
-    def along_axis(array: Any, matrix: Any, axis: int) -> Any:
-        rows = array.swapaxes(axis, -1)
-        mapped = rows.reshape(-1, rows.shape[-1]) @ matrix.T
-        return mapped.reshape(*rows.shape[:-1], matrix.shape[0]).swapaxes(axis, -1)
+    def contract(operation: Any, polar: Any, azimuth: Any) -> Any:
+        # Widen operands inside the parity ufunc, without a full input copy.
+        array = operation(first, opposite, dtype=cupy.complex128)
+        array *= 0.5
+        stages = ((polar, -2), (azimuth, -3))
+        if not transfer.polar_first:
+            stages = stages[::-1]
+        for matrix, axis in stages:
+            rows = array.swapaxes(axis, -1)
+            row_shape = rows.shape[:-1]
+            array = rows.reshape(-1, rows.shape[-1])
+            # A noncontiguous reshape may pack the input. Release its old
+            # views before GEMM so they do not retain another full buffer.
+            del rows
+            array = array @ matrix.T
+            array = array.reshape(*row_shape, matrix.shape[0]).swapaxes(axis, -1)
+        return array
 
-    def contract(array: Any, polar: Any, azimuth: Any) -> Any:
-        if transfer.polar_first:
-            return along_axis(along_axis(array, polar, -2), azimuth, -3)
-        return along_axis(along_axis(array, azimuth, -3), polar, -2)
-
-    symmetric = first + opposite
-    symmetric *= 0.5
-    symmetric = contract(symmetric, transfer.polar_sine, transfer.azimuth_symmetric)
-    antisymmetric = first - opposite
-    antisymmetric *= 0.5
-    antisymmetric = contract(antisymmetric, transfer.polar_cosine, transfer.azimuth_antisymmetric)
+    symmetric = contract(cupy.add, transfer.polar_sine, transfer.azimuth_symmetric)
+    antisymmetric = contract(cupy.subtract, transfer.polar_cosine, transfer.azimuth_antisymmetric)
     out_alpha = 2 * transfer.azimuth_symmetric.shape[0]
     out_beta = transfer.polar_cosine.shape[0]
     result = cupy.empty(
-        (*values.shape[:-2], out_alpha, out_beta, values.shape[-1]), dtype=values.dtype
+        (*values.shape[:-2], out_alpha, out_beta, values.shape[-1]), dtype=cupy.complex128
     )
     first_out, opposite_out = cupy.split(result, 2, axis=-3)
     cupy.add(symmetric, antisymmetric, out=first_out)
