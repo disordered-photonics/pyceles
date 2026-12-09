@@ -27,10 +27,10 @@ def test_downward_phase_mutates_only_the_owned_gather(
     target_rows = np.array([0, 2, 4], dtype=np.int32)
     matrix = rng.normal(size=(4, 6))
     phase = np.exp(0.1j * np.arange(6))
-    target = np.zeros((5, 2, 4, 2), dtype=np.complex128)
+    target = np.full((5, 2, 4, 2), 3 + 2j, dtype=np.complex128)
     expected = target.copy()
     selected = source[source_rows].astype(np.complex128) * phase[None, None, :, None]
-    np.add.at(expected, target_rows, np.einsum("ij,bcjr->bcir", matrix, selected))
+    expected[target_rows] = np.einsum("ij,bcjr->bcir", matrix, selected)
     shifted_refs: list[weakref.ReferenceType[np.ndarray]] = []
 
     def transfer(values: Any, _map: Any, *, cupy: Any) -> Any:
@@ -42,11 +42,11 @@ def test_downward_phase_mutates_only_the_owned_gather(
         output: Any, rows: Any, values: Any, *, cupy: Any, indices_validated: bool
     ) -> None:
         assert shifted_refs[-1]() is None
-        np.add.at(output, rows, values)
+        output[rows] = values
 
     monkeypatch.setattr(runtime, "apply_directional_transfer", transfer)
-    monkeypatch.setattr(runtime, "_add_at_complex128", accumulate)
-    runtime._transfer_down_unique_complex128(
+    monkeypatch.setattr(runtime, "_assign_at_complex128", accumulate)
+    runtime._transfer_down_assign_complex128(
         target,
         target_rows,
         source,
@@ -546,10 +546,10 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
     def down(
         target: Any, rows: Any, source: Any, source_rows: Any, *_args: Any, **_kwargs: Any
     ) -> None:
-        target[rows] += source[source_rows]
+        target[rows] = source[source_rows]
 
     monkeypatch.setattr(runtime, "_apply_same_level_far_streamed_chunk_group", far)
-    monkeypatch.setattr(runtime, "_transfer_down_unique_complex128", down)
+    monkeypatch.setattr(runtime, "_transfer_down_assign_complex128", down)
     monkeypatch.setattr(runtime, "_record_stream_pool_peak", lambda *_args, **_kwargs: None)
     budget = 10 * runtime._level_group_bytes_per_box(level=levels[0], nrhs=1)
 

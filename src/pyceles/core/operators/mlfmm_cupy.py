@@ -1118,6 +1118,25 @@ def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
     )
 
 
+def _validate_transfer_child_coverage(
+    batches: dict[Offset3, tuple[np.ndarray, np.ndarray]], *, n_children: int
+) -> None:
+    """Every occupied child has exactly one parent, across all shifts."""
+
+    if not 0 <= n_children <= np.iinfo(np.int32).max + 1:
+        raise ValueError("MLFMM child row count does not fit int32 indices.")
+    seen = np.zeros(n_children, dtype=bool)
+    count = 0
+    for shift, (children, _parents) in batches.items():
+        ids = _validated_host_indices(children, n_rows=n_children, name=f"transfer[{shift}].child")
+        if np.any(seen[ids]):
+            raise ValueError("MLFMM transfer must cover each child exactly once.")
+        seen[ids] = True
+        count += ids.size
+    if count != n_children or not seen.all():
+        raise ValueError("MLFMM transfer must cover each child exactly once.")
+
+
 def _upload_transfer(
     transfer: CuPyHostTransferData, *, levels: tuple[CuPyMLFMMLevelData, ...], cupy: Any
 ) -> CuPyMLFMMTransferData:
@@ -1127,6 +1146,9 @@ def _upload_transfer(
         and transfer.child_level == transfer.parent_level + 1
     ):
         raise ValueError("MLFMM transfer must connect adjacent valid levels.")
+    _validate_transfer_child_coverage(
+        transfer.batches_by_shift, n_children=levels[transfer.child_level].n_boxes
+    )
     map_up = upload_directional_transfer(transfer.interpolation, cupy=cupy)
     return CuPyMLFMMTransferData(
         child_level=transfer.child_level,
@@ -1678,11 +1700,11 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
 
 
 @cache
-def _add_unique_complex128_raw_kernel() -> Any:
+def _assign_unique_complex128_raw_kernel() -> Any:
     cupy, _ = import_cupy()
     source = r"""
     #include <cupy/complex.cuh>
-    extern "C" __global__ void add_unique_complex128(
+    extern "C" __global__ void assign_unique_complex128(
         const long long n_pairs,
         const long long width,
         const int* dst,
@@ -1696,11 +1718,11 @@ def _add_unique_complex128_raw_kernel() -> Any:
             const long long lane = i - pair_idx * width;
             const long long out_row = dst[pair_idx];
             const long long out_idx = out_row * width + lane;
-            out[out_idx] += values[i];
+            out[out_idx] = values[i];
         }
     }
     """
-    return cupy.RawKernel(source, "add_unique_complex128")
+    return cupy.RawKernel(source, "assign_unique_complex128")
 
 
 @cache
@@ -1774,7 +1796,7 @@ def _weighted_gather_add_unique_complex128_raw_kernel() -> Any:
     return cupy.RawKernel(source, "weighted_gather_add_unique_complex128")
 
 
-def _add_at_complex128(
+def _assign_at_complex128(
     target: Any,
     indices: Any,
     values: Any,
@@ -1782,7 +1804,7 @@ def _add_at_complex128(
     cupy: Any,
     indices_validated: bool = False,
 ) -> None:
-    """Apply unique-index indexed accumulation for complex128 batches on device.
+    """Assign unique destination rows for complex128 batches on device.
 
     ``indices_validated`` is internal: only upload-validated schedules and their
     compact restrictions may skip the device bounds reductions. Destination
@@ -1796,22 +1818,24 @@ def _add_at_complex128(
     values_arr = cupy.asarray(values, dtype=cupy.complex128)
     if int(values_arr.shape[0]) != int(idx.size):
         raise ValueError(
-            "Scatter-add value batch count must match index count. "
+            "Scatter assignment value batch count must match index count. "
             f"Got values={int(values_arr.shape[0])}, indices={int(idx.size)}."
         )
-    width = int(np.prod(values_arr.shape[1:], dtype=np.int64))
+    if tgt.shape[1:] != values_arr.shape[1:]:
+        raise ValueError("Scatter assignment target/value trailing-shape mismatch.")
+    width = int(math.prod(values_arr.shape[1:]))
     if width <= 0:
-        raise ValueError("Scatter-add trailing width must be positive.")
+        raise ValueError("Scatter assignment trailing width must be positive.")
     values_flat = cupy.ascontiguousarray(values_arr.reshape(int(idx.size), width))
+    if not bool(tgt.flags.c_contiguous):
+        raise ValueError("Scatter assignment target must be C-contiguous.")
     out_flat = tgt.reshape(int(tgt.shape[0]), width)
-    if not bool(out_flat.flags.c_contiguous):
-        raise ValueError("Scatter-add target view must be C-contiguous.")
     if not indices_validated and (
         int(cupy.max(idx)) >= int(tgt.shape[0]) or int(cupy.min(idx)) < 0
     ):
-        raise ValueError("Scatter-add index out of bounds for target tensor.")
+        raise ValueError("Scatter assignment index out of bounds for target tensor.")
 
-    kernel = _add_unique_complex128_raw_kernel()
+    kernel = _assign_unique_complex128_raw_kernel()
     threads = 256
     total = int(idx.size) * width
     blocks = max(1, (total + threads - 1) // threads)
@@ -1839,7 +1863,7 @@ def _weighted_add_at_complex128(
 ) -> None:
     """Apply weighted `add.at` for unique destination rows.
 
-    The internal validation contract is the same as in `_add_at_complex128`.
+    The internal validation contract is the same as in `_assign_at_complex128`.
     """
 
     idx = cupy.asarray(indices, dtype=cupy.int32).reshape(-1)
@@ -1910,7 +1934,7 @@ def _weighted_gather_add_complex128(
 ) -> None:
     """Gather, weight and add directional rows with unique destination indices.
 
-    The internal validation contract is the same as in `_add_at_complex128`.
+    The internal validation contract is the same as in `_assign_at_complex128`.
     """
 
     src = cupy.asarray(src_indices, dtype=cupy.int32).reshape(-1)
@@ -1993,7 +2017,7 @@ def _transfer_up_unique_complex128(
     )
 
 
-def _transfer_down_unique_complex128(
+def _transfer_down_assign_complex128(
     target: Any,
     dst_indices: Any,
     source_values: Any,
@@ -2004,14 +2028,16 @@ def _transfer_down_unique_complex128(
     cupy: Any,
     indices_validated: bool = False,
 ) -> None:
-    """Apply the downward phase before the exact transpose spectral map."""
+    """Assign child rows after the downward phase and transpose spectral map."""
     # Advanced indexing owns this chunk; phase it in place without retaining
     # both the gathered and shifted arrays. Native directional states are c128.
     shifted = cupy.asarray(source_values[src_indices], dtype=cupy.complex128)
     shifted *= phase[None, None, :, None]
     mapped = apply_directional_transfer(shifted, map_data, cupy=cupy)
     del shifted
-    _add_at_complex128(target, dst_indices, mapped, cupy=cupy, indices_validated=indices_validated)
+    _assign_at_complex128(
+        target, dst_indices, mapped, cupy=cupy, indices_validated=indices_validated
+    )
 
 
 def _transfer_down_adjoint_unique_complex128(
@@ -2045,7 +2071,7 @@ def _transfer_down_adjoint_unique_complex128(
     )
 
 
-def _transfer_up_adjoint_unique_complex128(
+def _transfer_up_adjoint_assign_complex128(
     target: Any,
     dst_indices: Any,
     source_values: Any,
@@ -2056,10 +2082,10 @@ def _transfer_up_adjoint_unique_complex128(
     cupy: Any,
     indices_validated: bool = False,
 ) -> None:
-    """Reverse one upward transfer using its paired downward map."""
+    """Assign child adjoints using the Hermitian transpose of the upward map."""
 
     phase_adj = cupy.conjugate(cupy.asarray(phase, dtype=cupy.complex128))
-    _transfer_down_unique_complex128(
+    _transfer_down_assign_complex128(
         target,
         dst_indices,
         source_values,
@@ -3428,9 +3454,11 @@ def _build_child_incoming_chunk_streamed(
     nrhs: int,
     cupy: Any,
 ) -> Any:
-    """Allocate and fill one child incoming chunk after frontier flushing."""
+    """Assign every child row once from its unique parent after frontier flushing."""
 
-    child_incoming = cupy.zeros(
+    # The upload-validated disjoint child cover is preserved by filtering and
+    # partitioning the compact union. No row needs a zero initial value.
+    child_incoming = cupy.empty(
         (
             int(child_chunk_ids.shape[0]),
             _SAMPLED_DIRECTIONAL_CHANNELS,
@@ -3440,7 +3468,7 @@ def _build_child_incoming_chunk_streamed(
         dtype=cupy.complex128,
     )
     for shift, child_local, parent_rows in chunk_matches:
-        _transfer_down_unique_complex128(
+        _transfer_down_assign_complex128(
             child_incoming,
             child_local,
             current_incoming,
@@ -3943,7 +3971,8 @@ def _scatter_outgoing_adjoint_subset_streamed(
                 "Internal CuPy MLFMM error: inconsistent reverse outgoing child level "
                 f"{int(next_child_level)} vs {int(child_level)}."
             )
-        child_adjoint = cupy.zeros(
+        # Each selected child has one selected parent and one shift.
+        child_adjoint = cupy.empty(
             (
                 int(child_chunk_ids.shape[0]),
                 _SAMPLED_DIRECTIONAL_CHANNELS,
@@ -3953,7 +3982,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
             dtype=cupy.complex128,
         )
         for shift, child_local, parent_rows in chunk_matches:
-            _transfer_up_adjoint_unique_complex128(
+            _transfer_up_adjoint_assign_complex128(
                 child_adjoint,
                 child_local,
                 values,

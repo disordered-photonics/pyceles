@@ -72,7 +72,7 @@ class _NoReductions:
         return getattr(np, name)
 
 
-@pytest.mark.parametrize("kind", ["add", "weighted", "gather"])
+@pytest.mark.parametrize("kind", ["assign", "weighted", "gather"])
 def test_validated_accumulation_skips_only_bounds_reductions(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -81,14 +81,14 @@ def test_validated_accumulation_skips_only_bounds_reductions(
     dst = np.array([2, 0], dtype=np.int32)
     weights = np.array([1j, 2, -3j], dtype=np.complex128)
     values = source[src]
-    target = np.zeros((3, 2, 3, 1), dtype=np.complex128)
+    target = np.full((3, 2, 3, 1), 2 + 3j, dtype=np.complex128)
     launches: list[Any] = []
 
     def launch(_grid: Any, _block: Any, args: Any) -> None:
         launches.append(args)
-        if kind == "add":
+        if kind == "assign":
             _, width, rows, data, out = args
-            out.reshape(-1, width)[rows] += data.reshape(-1, width)
+            out.reshape(-1, width)[rows] = data.reshape(-1, width)
         elif kind == "weighted":
             _, ndir, nrhs, rows, data, w, out = args
             out.reshape(-1, 2, ndir, nrhs)[rows] += (
@@ -102,15 +102,15 @@ def test_validated_accumulation_skips_only_bounds_reductions(
 
     def apply(output: Any, rows: Any, *, cupy: Any, trusted: bool = False) -> None:
         kwargs = dict(cupy=cupy, indices_validated=trusted)
-        if kind == "add":
-            runtime._add_at_complex128(output, rows, values, **kwargs)
+        if kind == "assign":
+            runtime._assign_at_complex128(output, rows, values, **kwargs)
         elif kind == "weighted":
             runtime._weighted_add_at_complex128(output, rows, values, weights, **kwargs)
         else:
             runtime._weighted_gather_add_complex128(output, rows, source, src, weights, **kwargs)
 
     factory = {
-        "add": "_add_unique_complex128_raw_kernel",
+        "assign": "_assign_unique_complex128_raw_kernel",
         "weighted": "_weighted_add_unique_complex128_raw_kernel",
         "gather": "_weighted_gather_add_unique_complex128_raw_kernel",
     }[kind]
@@ -307,3 +307,27 @@ def test_leaf_partition_fast_paths_do_not_search(one_group: bool) -> None:
         assert rows.flags.c_contiguous and group_rows.flags.c_contiguous
         visits[rows] += 1
     np.testing.assert_array_equal(visits, 1)
+
+
+@pytest.mark.parametrize(
+    "children", [([0, 1], [1, 2]), ([0, 1], [1]), ([0, 0], [1, 2]), ([0], [1])]
+)
+def test_transfer_rejects_nonpartition_child_schedule(
+    children: tuple[list[int], list[int]],
+) -> None:
+    batches = {
+        (i, 0, 0): (np.array(ids, dtype=np.int32), np.arange(len(ids), dtype=np.int32))
+        for i, ids in enumerate(children)
+    }
+    with pytest.raises(ValueError, match="each child exactly once"):
+        runtime._validate_transfer_child_coverage(batches, n_children=3)
+
+
+def test_transfer_accepts_complete_child_partition() -> None:
+    runtime._validate_transfer_child_coverage(
+        {
+            (0, 0, 0): (np.array([2, 0], dtype=np.int32), np.array([0, 1], dtype=np.int32)),
+            (1, 0, 0): (np.array([1], dtype=np.int32), np.array([1], dtype=np.int32)),
+        },
+        n_children=3,
+    )
