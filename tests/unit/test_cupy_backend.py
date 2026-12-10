@@ -508,6 +508,21 @@ def test_cupy_prepare_coupling_detaches_host_cache_by_default(
     assert isinstance(level_rows, list)
     assert level_rows
     assert all("translator_order" in row and "n_directions" in row for row in level_rows)
+    reference = coupling.hierarchy_diagnostics()
+    for key in ("stage", "source_order", "leaf_level", "hf_start_level"):
+        assert hierarchy[key] == reference[key]
+    reference_levels = reference["levels"]
+    assert isinstance(reference_levels, dict)
+    reference_rows = reference_levels["levels"]
+    assert isinstance(reference_rows, list)
+    for cpu_row, gpu_row in zip(reference_rows, level_rows, strict=True):
+        assert {key: gpu_row[key] for key in cpu_row} == cpu_row
+    edges = hierarchy["transfer_edges"]
+    reference_edges = reference["transfer_edges"]
+    assert isinstance(edges, list) and isinstance(reference_edges, list)
+    for cpu_edge, gpu_edge in zip(reference_edges, edges, strict=True):
+        assert {key: gpu_edge[key] for key in cpu_edge} == cpu_edge
+    assert runtime.host_cache_summary["plan_summary"] == coupling.plan_summary()
     if runtime.prepared_data.multilevel is not None:
         multilevel = runtime.prepared_data.multilevel
         assert multilevel.boundary.basis.shape[-1] == n_modes(coupling.lmax)
@@ -536,6 +551,9 @@ def test_cupy_prepare_coupling_can_drop_host_cache_summary_when_requested(
     )
     assert runtime.host_cache is None
     assert runtime.host_cache_summary is None
+    hierarchy = runtime.hierarchy_diagnostics()
+    assert hierarchy["leaf_level"] == coupling.resolved_plan.selected_depth
+    assert hierarchy["hf_start_level"] == coupling.hierarchy_diagnostics()["hf_start_level"]
 
 
 def test_cupy_prepare_coupling_rejects_nonpositive_leaf_chunk_leaves(

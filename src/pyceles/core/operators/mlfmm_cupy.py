@@ -945,18 +945,6 @@ def _build_mlfmm_cupy_host_cache(
         [leaf.particle_indices for leaf in partition.leaves], n_particles=len(coupling.positions)
     )
     dst_leaf_indices, src_leaf_indices = _build_exact_near_leaf_pair_schedule(partition)
-    plan = coupling.resolved_plan
-    plan_summary: dict[str, int | float | str] = {
-        "stage": str(plan.stage),
-        "selected_depth": int(plan.selected_depth),
-        "depth_from_occupancy": int(plan.depth_from_occupancy),
-        "depth_from_size_floor": int(plan.depth_from_size_floor),
-        "occupied_leaf_count": int(plan.occupied_leaf_count),
-        "max_particles_per_leaf": int(plan.max_particles_per_leaf),
-        "root_side_length": float(plan.root_side_length),
-        "leaf_side_length": float(plan.leaf_side_length),
-        "max_global_radius": float(plan.max_global_radius),
-    }
     return CuPyMLFMMHostCacheData(
         lmax=int(coupling.lmax),
         k=complex(coupling.k),
@@ -985,7 +973,7 @@ def _build_mlfmm_cupy_host_cache(
         multilevel=(
             _build_host_multilevel(coupling.multilevel) if coupling.multilevel is not None else None
         ),
-        plan_summary=plan_summary,
+        plan_summary=coupling.plan_summary(),
     )
 
 
@@ -4969,13 +4957,9 @@ class CuPyMLFMMCouplingOperator:
         data = self.prepared_data
         if data.single_level is not None:
             single = data.single_level
-            summary = (self.host_cache_summary or {}).get("plan_summary")
-            selected_depth = (
-                int(summary.get("selected_depth", 2)) if isinstance(summary, dict) else 2
-            )
             rows = [
                 {
-                    "level": selected_depth,
+                    "level": 2,
                     "n_boxes": single.n_leaves,
                     "translator_order": single.translator_order,
                     "grid_order": single.grid_order,
@@ -4983,7 +4967,12 @@ class CuPyMLFMMCouplingOperator:
                     "far_offset_count": len(single.far_offset_batches),
                 }
             ]
-            extra: dict[str, object] = {"source_order": single.source_order}
+            extra: dict[str, object] = {
+                "source_order": single.source_order,
+                "leaf_level": 2,
+                "hf_start_level": 2,
+                "transfer_edges": [],
+            }
         else:
             multi = data.multilevel
             if multi is None:

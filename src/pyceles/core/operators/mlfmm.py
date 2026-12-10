@@ -325,6 +325,7 @@ class MLFMMCouplingOperator:
             grid = self.single_level.grid
             return {
                 "stage": stage,
+                "source_order": self.single_level.source_order,
                 "leaf_level": int(self.resolved_plan.selected_depth),
                 "hf_start_level": int(self.resolved_plan.selected_depth),
                 "transfer_edges": [],
@@ -340,6 +341,7 @@ class MLFMMCouplingOperator:
                             "translator_order": int(self.single_level.translator_order),
                             "grid_order": int(self.single_level.grid_order),
                             "n_directions": int(grid.directions.shape[0]),
+                            "far_offset_count": len(self.single_level.far_offset_batches),
                         }
                     ],
                 },
@@ -350,6 +352,7 @@ class MLFMMCouplingOperator:
             levels = self.multilevel.levels
             return {
                 "stage": stage,
+                "source_order": self.multilevel.source_order,
                 "leaf_level": int(self.multilevel.leaf_level),
                 "hf_start_level": int(self.multilevel.hf_start_level),
                 "transfer_edges": [
@@ -373,6 +376,7 @@ class MLFMMCouplingOperator:
                             "translator_order": int(level.translator_order),
                             "grid_order": int(level.grid_order),
                             "n_directions": int(level.grid.directions.shape[0]),
+                            "far_offset_count": len(level.far_offset_batches),
                         }
                         for level in levels
                     ],
