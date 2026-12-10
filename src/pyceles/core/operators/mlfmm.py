@@ -12,7 +12,11 @@ from typing import Literal
 import numpy as np
 from tqdm.auto import tqdm
 
-from pyceles.core.geometry_bounds import conservative_set_diameter
+from pyceles.core.geometry_bounds import (
+    conservative_set_diameter,
+    finite_cartesian_positions,
+    snapshot_particle_positions,
+)
 from pyceles.core.indexing import n_modes
 from pyceles.core.radial import passive_wavenumber, sph_hankel1
 from pyceles.core.translation import (
@@ -250,6 +254,7 @@ class MLFMMCouplingOperator:
             raise ValueError("MLFMM sampled operators must share the resolved leaf partition.")
         if operators.source_order != self.lmax:
             raise ValueError("MLFMM sampled source order must match the coupling order.")
+        self.positions = snapshot_particle_positions(self.positions)
         _validate_near_radial_source(self.radial_lut, lmax=self.lmax, k=self.k)
         # The reference builds near translation blocks from double samples.
         # Certify the same guarded radial domain as the requested device
@@ -405,17 +410,15 @@ def _validate_positions_and_radii(
     positions: np.ndarray,
     particle_circumscribing_radii: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    pts = np.asarray(positions, dtype=float)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError(f"positions must have shape (N, 3). Got {pts.shape}.")
+    pts = finite_cartesian_positions(positions)
     radii = np.asarray(particle_circumscribing_radii, dtype=float).reshape(-1)
     if radii.size != pts.shape[0]:
         raise ValueError(
             "particle_circumscribing_radii must match positions.shape[0]. "
             f"Got {radii.size} vs {pts.shape[0]}."
         )
-    if np.any(radii < 0.0):
-        raise ValueError("particle_circumscribing_radii must be non-negative.")
+    if not np.all(np.isfinite(radii)) or np.any(radii < 0.0):
+        raise ValueError("particle_circumscribing_radii must be finite and non-negative.")
     return pts, radii
 
 

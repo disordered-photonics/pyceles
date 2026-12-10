@@ -5,6 +5,23 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
+from pyceles._arrays import owned_read_only_view
+
+
+def finite_cartesian_positions(positions: np.ndarray, *, name: str = "positions") -> np.ndarray:
+    """Normalize and validate Cartesian geometry before preparing an operator."""
+    pts = np.asarray(positions, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError(f"{name} must have shape (N, 3). Got {pts.shape}.")
+    if not np.all(np.isfinite(pts)):
+        raise ValueError(f"{name} must be finite.")
+    return pts
+
+
+def snapshot_particle_positions(positions: np.ndarray, *, name: str = "positions") -> np.ndarray:
+    """Own immutable geometry for reusable, geometry-dependent preparation."""
+    return owned_read_only_view(finite_cartesian_positions(positions, name=name))
+
 
 def conservative_set_diameter(points: np.ndarray) -> float:
     """Return O(N) AABB-diagonal bound on max in-set pair distance."""

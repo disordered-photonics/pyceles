@@ -24,6 +24,7 @@ import numpy as np
 
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, coerce_array, import_cupy, is_cupy_array
+from pyceles.core.geometry_bounds import snapshot_particle_positions
 from pyceles.core.indexing import n_modes
 from pyceles.core.translation import (
     RadialLUT,
@@ -361,6 +362,7 @@ class CuPyPairwiseCouplingOperator:
     _pair_pcount_gpu: Any | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        self.positions = snapshot_particle_positions(self.positions)
         self.dtype = np.dtype(self.dtype)
         if self.dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
             raise TypeError(

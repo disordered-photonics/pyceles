@@ -9,12 +9,12 @@ import numpy as np
 import numpy.typing as npt
 from scipy.spatial import cKDTree
 
-from pyceles._arrays import owned_read_only_view
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, import_cupy, is_cupy_array
 from pyceles.core.geometry_bounds import (
     conservative_cross_set_max_distance,
     conservative_set_diameter,
+    snapshot_particle_positions,
 )
 from pyceles.core.indexing import n_modes, n_scalar
 from pyceles.core.radial import passive_wavenumber
@@ -86,17 +86,10 @@ class PairwiseRegularReception:
             raise ValueError("reception orders must be positive")
         if not np.isfinite(lut_dr) or lut_dr < 0:
             raise ValueError("lut_dr must be finite and nonnegative")
-        source_positions = np.asarray(positions, dtype=float)
-        if source_positions.ndim != 2 or source_positions.shape[1] != 3:
-            raise ValueError("positions must have shape (N, 3)")
-        self.positions = owned_read_only_view(source_positions)
-        if points is None:
-            self.points = self.positions
-        else:
-            receiving_points = np.asarray(points, dtype=float)
-            if receiving_points.ndim != 2 or receiving_points.shape[1] != 3:
-                raise ValueError("points must have shape (N, 3)")
-            self.points = owned_read_only_view(receiving_points)
+        self.positions = snapshot_particle_positions(positions)
+        self.points = (
+            self.positions if points is None else snapshot_particle_positions(points, name="points")
+        )
         self._same_centres = points is None
         self.lmax_out, self.lmax_in = lmax_out, lmax_in
         self.k = passive_wavenumber(k)

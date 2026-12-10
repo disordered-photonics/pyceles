@@ -9,6 +9,7 @@ import numpy as np
 import numpy.typing as npt
 from tqdm.auto import tqdm
 
+from pyceles.core.geometry_bounds import snapshot_particle_positions
 from pyceles.core.translation import RadialLUT, translation_ab5_table, translation_block
 
 from .base import CouplingOperator, _particle_states
@@ -29,6 +30,9 @@ class PairwiseCouplingOperator:
     dtype: np.dtype = COMPLEX128_DTYPE
     cache_translation_blocks: bool = False
     _W_cache: dict[tuple[int, int], np.ndarray] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.positions = snapshot_particle_positions(self.positions)
 
     def apply_W(self, x: np.ndarray) -> np.ndarray:
         return apply_W_numpy(

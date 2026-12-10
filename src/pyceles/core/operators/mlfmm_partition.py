@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from pyceles.core.geometry_bounds import finite_cartesian_positions
+
 Array = np.ndarray
 
 
@@ -49,10 +51,7 @@ class MLFMMPartition:
 
 
 def _validate_positions(positions: Array) -> Array:
-    pts = np.asarray(positions, dtype=float)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError(f"positions must have shape (N, 3). Got {pts.shape}.")
-    return pts
+    return finite_cartesian_positions(positions)
 
 
 def _validate_radii(radii: Array, *, n_particles: int) -> Array:
@@ -62,15 +61,15 @@ def _validate_radii(radii: Array, *, n_particles: int) -> Array:
             "particle_circumscribing_radii must match positions.shape[0]. "
             f"Got {arr.size} vs {n_particles}."
         )
-    if np.any(arr < 0.0):
-        raise ValueError("particle_circumscribing_radii must be non-negative.")
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError("particle_circumscribing_radii must be finite and non-negative.")
     return arr
 
 
 def root_cube(positions: Array) -> tuple[Array, float]:
     """Return the cubic root bounding box that encloses all particle centers."""
 
-    pts = _validate_positions(positions)
+    pts = finite_cartesian_positions(positions)
     if pts.shape[0] == 0:
         return np.zeros((3,), dtype=float), 0.5
 

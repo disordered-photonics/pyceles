@@ -146,6 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reusable pairwise reception owns read-only snapshots of its source and target
   geometry, and empty-source reception returns zeros without preparing
   translation data.
+- Prepared finite pairwise and sampled MLFMM coupling own fixed coordinate
+  snapshots; malformed or non-finite Cartesian geometry is rejected at setup.
 - MLFMM radial lookup storage is cast from double-precision samples with a
   precision-specific guard, and exact-near radii outside the native lookup
   range are rejected during preparation on both NumPy and CuPy.
