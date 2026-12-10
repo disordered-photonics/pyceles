@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 from time import perf_counter
@@ -1093,6 +1094,42 @@ def _receive_leaf_directions(
     return result
 
 
+def _iter_exact_near_particle_pairs(partition: MLFMMPartition) -> Iterator[tuple[int, int]]:
+    """Yield directed (target, source) particle pairs in leaf-pair order."""
+    for a, b in partition.leaf_near_pairs:
+        for i in partition.leaves[a].particle_indices:
+            for j in partition.leaves[b].particle_indices:
+                if i == j:
+                    continue
+                yield int(i), int(j)
+                if a != b:
+                    yield int(j), int(i)
+
+
+def _exact_leaf_near_blocks(
+    *,
+    lmax: int,
+    k: complex,
+    positions: np.ndarray,
+    partition: MLFMMPartition,
+    radial_lut: RadialLUT | None,
+    block_cache: dict[tuple[int, int], np.ndarray] | None,
+) -> Iterator[tuple[int, int, np.ndarray]]:
+    """Share exact-near ownership and unrounded blocks between all CPU actions."""
+    ab5 = translation_ab5_table(int(lmax), dtype=np.complex128)
+    positions = np.asarray(positions, dtype=float)
+    for i, j in _iter_exact_near_particle_pairs(partition):
+        key = (i, j)
+        block = block_cache.get(key) if block_cache is not None else None
+        if block is None:
+            block = translation_block(
+                int(lmax), k, positions[i] - positions[j], ab5=ab5, radial_lut=radial_lut
+            )
+            if block_cache is not None:
+                block_cache[key] = block
+        yield i, j, block
+
+
 def _exact_leaf_near_apply(
     *,
     lmax: int,
@@ -1103,113 +1140,27 @@ def _exact_leaf_near_apply(
     radial_lut: RadialLUT | None,
     dtype: np.dtype,
     block_cache: dict[tuple[int, int], np.ndarray] | None = None,
+    adjoint: bool = False,
 ) -> np.ndarray:
-    """Apply exact interactions for leaf-near particle pairs only."""
-
-    arr = _particle_states(np.asarray(x, dtype=dtype), np.asarray(positions).shape[0], lmax)
+    """Apply the exact leaf-near operator or its Hermitian adjoint."""
+    arr = _particle_states(np.asarray(x, dtype=dtype), len(positions), lmax)
+    if adjoint:
+        arr = np.conjugate(arr)
     y = np.zeros_like(arr, dtype=dtype)
-    ab5 = translation_ab5_table(int(lmax), dtype=np.complex128)
-    for a, b in partition.leaf_near_pairs:
-        leaf_a = partition.leaves[a]
-        leaf_b = partition.leaves[b]
-        if a == b:
-            for i in leaf_a.particle_indices:
-                for j in leaf_a.particle_indices:
-                    if int(i) == int(j):
-                        continue
-                    key = (int(i), int(j))
-                    wij = block_cache.get(key) if block_cache is not None else None
-                    if wij is None:
-                        wij = translation_block(
-                            int(lmax),
-                            k,
-                            np.asarray(positions[int(i)] - positions[int(j)], dtype=float),
-                            ab5=ab5,
-                            radial_lut=radial_lut,
-                        )
-                        if block_cache is not None:
-                            block_cache[key] = wij
-                    y[int(i)] += np.asarray(wij, dtype=dtype) @ arr[int(j)]
-            continue
-        for i in leaf_a.particle_indices:
-            for j in leaf_b.particle_indices:
-                key_ij = (int(i), int(j))
-                wij = block_cache.get(key_ij) if block_cache is not None else None
-                if wij is None:
-                    wij = translation_block(
-                        int(lmax),
-                        k,
-                        np.asarray(positions[int(i)] - positions[int(j)], dtype=float),
-                        ab5=ab5,
-                        radial_lut=radial_lut,
-                    )
-                    if block_cache is not None:
-                        block_cache[key_ij] = wij
-                key_ji = (int(j), int(i))
-                wji = block_cache.get(key_ji) if block_cache is not None else None
-                if wji is None:
-                    wji = translation_block(
-                        int(lmax),
-                        k,
-                        np.asarray(positions[int(j)] - positions[int(i)], dtype=float),
-                        ab5=ab5,
-                        radial_lut=radial_lut,
-                    )
-                    if block_cache is not None:
-                        block_cache[key_ji] = wji
-                y[int(i)] += np.asarray(wij, dtype=dtype) @ arr[int(j)]
-                y[int(j)] += np.asarray(wji, dtype=dtype) @ arr[int(i)]
-    return _flatten_coupling_result(y, x)
-
-
-def _exact_leaf_near_adjoint_apply(
-    *,
-    lmax: int,
-    k: complex,
-    positions: np.ndarray,
-    x: np.ndarray,
-    partition: MLFMMPartition,
-    radial_lut: RadialLUT | None,
-    dtype: np.dtype,
-    block_cache: dict[tuple[int, int], np.ndarray] | None = None,
-) -> np.ndarray:
-    """Apply the Hermitian adjoint of the exact leaf-near interactions."""
-
-    arr = _particle_states(np.asarray(x, dtype=dtype), np.asarray(positions).shape[0], lmax)
-    arr_conj = np.conjugate(arr)
-    y = np.zeros_like(arr, dtype=dtype)
-    ab5 = translation_ab5_table(int(lmax), dtype=np.complex128)
-    positions_arr = np.asarray(positions, dtype=float)
-
-    def block(i: int, j: int) -> np.ndarray:
-        key = (int(i), int(j))
-        wij = block_cache.get(key) if block_cache is not None else None
-        if wij is None:
-            wij = translation_block(
-                int(lmax),
-                k,
-                np.asarray(positions_arr[int(i)] - positions_arr[int(j)], dtype=float),
-                ab5=ab5,
-                radial_lut=radial_lut,
-            )
-            if block_cache is not None:
-                block_cache[key] = wij
-        return np.asarray(wij, dtype=dtype)
-
-    for a, b in partition.leaf_near_pairs:
-        leaf_a = partition.leaves[int(a)]
-        leaf_b = partition.leaves[int(b)]
-        for i in leaf_a.particle_indices:
-            for j in leaf_b.particle_indices:
-                if int(i) == int(j):
-                    continue
-                wij = block(int(i), int(j))
-                # Forward contributes y[i] += W_ij x[j].  Its adjoint adds
-                # W_ij^H x[i] to the source particle j.
-                y[int(j)] += np.conjugate(wij.T @ arr_conj[int(i)])
-                if int(a) != int(b):
-                    wji = block(int(j), int(i))
-                    y[int(i)] += np.conjugate(wji.T @ arr_conj[int(j)])
+    for i, j, block in _exact_leaf_near_blocks(
+        lmax=lmax,
+        k=k,
+        positions=positions,
+        partition=partition,
+        radial_lut=radial_lut,
+        block_cache=block_cache,
+    ):
+        wij = np.asarray(block, dtype=dtype)
+        if adjoint:
+            # Conjugate the product, not the complete translation block.
+            y[j] += np.conjugate(wij.T @ arr[i])
+        else:
+            y[i] += wij @ arr[j]
     return _flatten_coupling_result(y, x)
 
 
@@ -1220,52 +1171,18 @@ def _populate_exact_leaf_near_cache(
     positions: np.ndarray,
     partition: MLFMMPartition,
     radial_lut: RadialLUT | None,
-    block_cache: dict[tuple[int, int], np.ndarray] | None,
+    block_cache: dict[tuple[int, int], np.ndarray],
 ) -> None:
     """Populate cached exact leaf-near translation blocks without a matvec pass."""
-
-    if block_cache is None:
-        return
-    ab5 = translation_ab5_table(int(lmax), dtype=np.complex128)
-    positions_arr = np.asarray(positions, dtype=float)
-    for a, b in partition.leaf_near_pairs:
-        leaf_a = partition.leaves[a]
-        leaf_b = partition.leaves[b]
-        if a == b:
-            for i in leaf_a.particle_indices:
-                for j in leaf_a.particle_indices:
-                    if int(i) == int(j):
-                        continue
-                    key_ij = (int(i), int(j))
-                    if key_ij not in block_cache:
-                        block_cache[key_ij] = translation_block(
-                            int(lmax),
-                            k,
-                            np.asarray(positions_arr[int(i)] - positions_arr[int(j)], dtype=float),
-                            ab5=ab5,
-                            radial_lut=radial_lut,
-                        )
-            continue
-        for i in leaf_a.particle_indices:
-            for j in leaf_b.particle_indices:
-                key_ij = (int(i), int(j))
-                if key_ij not in block_cache:
-                    block_cache[key_ij] = translation_block(
-                        int(lmax),
-                        k,
-                        np.asarray(positions_arr[int(i)] - positions_arr[int(j)], dtype=float),
-                        ab5=ab5,
-                        radial_lut=radial_lut,
-                    )
-                key_ji = (int(j), int(i))
-                if key_ji not in block_cache:
-                    block_cache[key_ji] = translation_block(
-                        int(lmax),
-                        k,
-                        np.asarray(positions_arr[int(j)] - positions_arr[int(i)], dtype=float),
-                        ab5=ab5,
-                        radial_lut=radial_lut,
-                    )
+    for _ in _exact_leaf_near_blocks(
+        lmax=lmax,
+        k=k,
+        positions=positions,
+        partition=partition,
+        radial_lut=radial_lut,
+        block_cache=block_cache,
+    ):
+        pass
 
 
 def build_single_level_mlfmm_operators(
@@ -1723,7 +1640,7 @@ def _apply_single_level_mlfmm_adjoint(
     near_dtype: np.dtype,
     block_cache: dict[tuple[int, int], np.ndarray] | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    y_near = _exact_leaf_near_adjoint_apply(
+    y_near = _exact_leaf_near_apply(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -1732,6 +1649,7 @@ def _apply_single_level_mlfmm_adjoint(
         radial_lut=radial_lut,
         dtype=near_dtype,
         block_cache=block_cache,
+        adjoint=True,
     )
     incoming_adjoint = _aggregate_leaf_directions(
         k=complex(k).conjugate(), x=x, operators=operators
@@ -1752,7 +1670,7 @@ def _apply_multilevel_mlfmm_adjoint(
     near_dtype: np.dtype,
     block_cache: dict[tuple[int, int], np.ndarray] | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    y_near = _exact_leaf_near_adjoint_apply(
+    y_near = _exact_leaf_near_apply(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -1761,6 +1679,7 @@ def _apply_multilevel_mlfmm_adjoint(
         radial_lut=radial_lut,
         dtype=near_dtype,
         block_cache=block_cache,
+        adjoint=True,
     )
     incoming_adjoint = _aggregate_leaf_directions(
         k=complex(k).conjugate(), x=x, operators=operators

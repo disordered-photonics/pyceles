@@ -1253,3 +1253,69 @@ def test_transfer_phases_do_not_depend_on_absolute_root_position() -> None:
             np.testing.assert_array_equal(
                 a.phase_down_by_shift[shift], b.phase_down_by_shift[shift]
             )
+
+
+def test_exact_near_blocks_share_pair_ownership_and_cache(monkeypatch) -> None:
+    from pyceles.core.operators import mlfmm
+
+    positions = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+    partition = build_uniform_mlfmm_partition(
+        positions, particle_circumscribing_radii=np.zeros(len(positions)), depth=2
+    )
+    owner = np.empty(len(positions), dtype=int)
+    for leaf in partition.leaves:
+        owner[leaf.particle_indices] = leaf.id
+    particle_coords = np.asarray([leaf.grid_index for leaf in partition.leaves])[owner]
+    expected = {
+        (i, j)
+        for i in range(len(positions))
+        for j in range(len(positions))
+        if i != j and np.max(np.abs(particle_coords[i] - particle_coords[j])) <= 1
+    }
+    pairs = list(mlfmm._iter_exact_near_particle_pairs(partition))
+    assert len(pairs) == len(expected)
+    assert set(pairs) == expected
+
+    # Non-Hermitian blocks distinguish direction reversal from conjugation.
+    rng = np.random.default_rng(42)
+    deltas = {
+        tuple(positions[i] - positions[j]): rng.normal(size=(6, 6)) + 1j * rng.normal(size=(6, 6))
+        for i, j in pairs
+    }
+    calls = []
+
+    def translation_block(lmax, k, delta, **kwargs):
+        calls.append(tuple(delta))
+        return deltas[tuple(delta)]
+
+    monkeypatch.setattr(mlfmm, "translation_block", translation_block)
+    cache: dict[tuple[int, int], np.ndarray] = {}
+    mlfmm._populate_exact_leaf_near_cache(
+        lmax=1,
+        k=1.0,
+        positions=positions,
+        partition=partition,
+        radial_lut=None,
+        block_cache=cache,
+    )
+    assert set(cache) == expected
+    assert len(calls) == len(expected)
+    x = rng.normal(size=(len(positions), 6, 2)) + 1j * rng.normal(size=(len(positions), 6, 2))
+    dense = np.zeros((len(positions) * 6, len(positions) * 6), dtype=np.complex128)
+    for i, j in expected:
+        dense[6 * i : 6 * (i + 1), 6 * j : 6 * (j + 1)] = deltas[tuple(positions[i] - positions[j])]
+    for adjoint in (False, True):
+        actual = mlfmm._exact_leaf_near_apply(
+            lmax=1,
+            k=1.0,
+            positions=positions,
+            partition=partition,
+            radial_lut=None,
+            block_cache=cache,
+            x=x,
+            dtype=np.dtype(np.complex128),
+            adjoint=adjoint,
+        )
+        reference = (dense.conj().T if adjoint else dense) @ x.reshape(-1, 2)
+        np.testing.assert_allclose(actual, reference.reshape(x.shape), atol=1e-12)
+    assert len(calls) == len(expected)
