@@ -665,6 +665,114 @@ def test_single_level_offset_batches_are_strictly_increasing() -> None:
         assert np.all(destination_ids[1:] > destination_ids[:-1])
 
 
+@pytest.mark.parametrize(
+    "builder", [build_single_level_mlfmm_operators, build_multilevel_mlfmm_operators]
+)
+@pytest.mark.parametrize("malformed", ["ids", "coordinates"])
+def test_sampled_builders_reject_noncanonical_leaf_order(builder, malformed):
+    from dataclasses import replace
+
+    positions = np.array([[-3.0, -3.0, -3.0], [3.0, 3.0, 3.0]])
+    partition = build_uniform_mlfmm_partition(
+        positions, particle_circumscribing_radii=np.full(2, 0.1), depth=3
+    )
+    first, second = partition.leaves
+    leaves = (
+        (second, first)
+        if malformed == "ids"
+        else (
+            replace(first, grid_index=second.grid_index),
+            replace(second, grid_index=first.grid_index),
+        )
+    )
+    with pytest.raises(ValueError, match="increasing coordinate order"):
+        builder(
+            lmax=1,
+            k=1.0,
+            positions=positions,
+            partition=replace(partition, leaves=leaves),
+            translator_order=2,
+        )
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("depth", [2, 4])
+def test_resident_propagation_matches_explicit_level_accumulation(adjoint, depth):
+    """Compare the compact recurrence to an explicit all-level construction."""
+    from pyceles.core.operators.mlfmm import _propagate_multilevel_directions
+
+    rng = np.random.default_rng(763)
+    positions = rng.uniform(-3, 3, (31, 3))
+    partition = build_uniform_mlfmm_partition(
+        positions, particle_circumscribing_radii=np.full(len(positions), 0.01), depth=depth
+    )
+    operators = build_multilevel_mlfmm_operators(
+        lmax=1, k=1.1 + 0.08j, positions=positions, partition=partition, translator_order=3
+    )
+    shapes = [(len(level.coords), 2, len(level.grid.directions), 2) for level in operators.levels]
+    leaf = rng.normal(size=shapes[-1]) + 1j * rng.normal(size=shapes[-1])
+    saved = leaf.copy()
+    leaf.setflags(write=False)
+    outgoing = [np.zeros(shape, dtype=np.complex128) for shape in shapes[:-1]] + [leaf]
+    incoming = [np.zeros(shape, dtype=np.complex128) for shape in shapes]
+    for transfer in reversed(operators.transfers):
+        mapping = transfer.anterpolation.transpose() if adjoint else transfer.interpolation
+        for shift, (children, parents) in transfer.batches_by_shift.items():
+            phase = (
+                transfer.phase_down_by_shift[shift].conj()
+                if adjoint
+                else transfer.phase_up_by_shift[shift]
+            )
+            mapped = apply_directional_transfer(outgoing[transfer.child_level][children], mapping)
+            np.add.at(outgoing[transfer.parent_level], parents, mapped * phase[None, None, :, None])
+    for level in operators.levels:
+        for offset, (source, target) in level.far_offset_batches.items():
+            diagonal = level.offset_diagonals[offset]
+            if adjoint:
+                source, target = target, source
+                diagonal = diagonal.conj()
+            np.add.at(
+                incoming[level.level],
+                target,
+                outgoing[level.level][source] * diagonal[None, None, :, None],
+            )
+    for transfer in operators.transfers:
+        mapping = transfer.interpolation.transpose() if adjoint else transfer.anterpolation
+        for shift, (children, parents) in transfer.batches_by_shift.items():
+            phase = (
+                transfer.phase_up_by_shift[shift].conj()
+                if adjoint
+                else transfer.phase_down_by_shift[shift]
+            )
+            shifted = incoming[transfer.parent_level][parents] * phase[None, None, :, None]
+            np.add.at(
+                incoming[transfer.child_level],
+                children,
+                apply_directional_transfer(shifted, mapping),
+            )
+    actual = _propagate_multilevel_directions(leaf, operators, adjoint=adjoint)
+    np.testing.assert_allclose(actual, incoming[-1], rtol=2e-12, atol=2e-12)
+    np.testing.assert_array_equal(leaf, saved)
+
+
+@pytest.mark.parametrize("out_dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("near_dtype", [np.complex64, np.complex128])
+def test_numpy_near_far_combination_owns_output_and_keeps_wide_sum(out_dtype, near_dtype):
+    from pyceles.core.operators.mlfmm import _combine_near_far_outputs
+
+    near = np.array([1e8 + 1e8j, -1e8 + 1e8j], dtype=near_dtype)
+    far = np.array([-1e8 + 1 - (1e8 + 2) * 1j, 1e8 + 3 - (1e8 - 4) * 1j])
+    actual = _combine_near_far_outputs(near, far, out_dtype=np.dtype(out_dtype))
+    expected = (near.astype(np.complex128) + far).astype(out_dtype)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == np.dtype(out_dtype)
+    assert not np.shares_memory(actual, near)
+    assert not np.shares_memory(actual, far)
+    near.fill(0)
+    far.fill(0)
+    np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize("depth", [2, 3])
 def test_unrepresentable_sampled_translator_is_rejected_before_particle_basis(monkeypatch, depth):
     from pyceles.core.operators import mlfmm

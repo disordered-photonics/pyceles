@@ -129,7 +129,6 @@ class MLFMMSingleLevelOperators:
     grid_order: int
     grid: MLFMMDirectionalGrid
     particle_basis: np.ndarray
-    leaf_cell_coords: dict[int, tuple[int, int, int]]
     far_offset_batches: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]
     offset_diagonals: dict[tuple[int, int, int], np.ndarray]
     leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
@@ -146,7 +145,6 @@ class MLFMMLevelOperators:
     coords: np.ndarray
     centers: np.ndarray
     parent_indices: np.ndarray
-    children: tuple[np.ndarray, ...]
     translator_order: int
     grid_order: int
     grid: MLFMMDirectionalGrid
@@ -246,9 +244,7 @@ class MLFMMCouplingOperator:
                 far_dtype=far_dtype,
                 block_cache=self._exact_block_cache,
             )
-            y_total = np.asarray(y_near, dtype=far_dtype) + np.asarray(y_far, dtype=far_dtype)
-            return np.asarray(y_total, dtype=self.dtype)
-        if self.resolved_plan.stage == "multilevel":
+        elif self.resolved_plan.stage == "multilevel":
             if self.multilevel is None:
                 raise RuntimeError("Internal error: multilevel operators are missing.")
             near_dtype = np.dtype(self.near_dtype)
@@ -264,9 +260,9 @@ class MLFMMCouplingOperator:
                 far_dtype=far_dtype,
                 block_cache=self._exact_block_cache,
             )
-            y_total = np.asarray(y_near, dtype=far_dtype) + np.asarray(y_far, dtype=far_dtype)
-            return np.asarray(y_total, dtype=self.dtype)
-        raise RuntimeError(f"Unsupported MLFMM stage {self.resolved_plan.stage!r}.")
+        else:
+            raise RuntimeError(f"Unsupported MLFMM stage {self.resolved_plan.stage!r}.")
+        return _combine_near_far_outputs(y_near, y_far, out_dtype=np.dtype(self.dtype))
 
     def apply_adjoint(self, x: np.ndarray) -> np.ndarray:
         """Apply the Hermitian adjoint of the prepared MLFMM coupling ``W``."""
@@ -303,10 +299,7 @@ class MLFMMCouplingOperator:
             )
         else:
             raise RuntimeError(f"Unsupported MLFMM stage {self.resolved_plan.stage!r}.")
-        return np.asarray(
-            np.asarray(y_near, dtype=far_dtype) + np.asarray(y_far, dtype=far_dtype),
-            dtype=self.dtype,
-        )
+        return _combine_near_far_outputs(y_near, y_far, out_dtype=np.dtype(self.dtype))
 
     def populate(self, *, show_progress: bool = False) -> None:
         """Optionally precompute exact near blocks used by the current partition."""
@@ -357,7 +350,7 @@ class MLFMMCouplingOperator:
                     "levels": [
                         {
                             "level": int(self.resolved_plan.selected_depth),
-                            "n_boxes": len(self.single_level.leaf_cell_coords),
+                            "n_boxes": len(self.single_level.partition.leaves),
                             "translator_order": int(self.single_level.translator_order),
                             "grid_order": int(self.single_level.grid_order),
                             "n_directions": int(grid.directions.shape[0]),
@@ -637,44 +630,19 @@ def translation_order_rokhlin_like(
     return int(max(int(particle_lmax), base))
 
 
-def _leaf_cell_coords(partition: MLFMMPartition) -> dict[int, tuple[int, int, int]]:
-    """Return integer leaf cell coordinates for one uniform occupied leaf level."""
+def _leaf_coordinates(partition: MLFMMPartition) -> np.ndarray:
+    """Return canonical integer leaf coordinates in leaf-id order."""
 
-    if not partition.leaves:
-        return {}
-    cell_size = 2.0 * float(partition.leaves[0].half_size)
-    mins = np.asarray(partition.root_center, dtype=float) - float(partition.root_half_size)
-    out: dict[int, tuple[int, int, int]] = {}
-    for leaf in partition.leaves:
-        scaled = np.rint((np.asarray(leaf.center) - mins) / cell_size - 0.5).astype(np.int64)
-        out[int(leaf.id)] = (int(scaled[0]), int(scaled[1]), int(scaled[2]))
-    return out
-
-
-def _leaf_offset_batches(
-    partition: MLFMMPartition,
-    cell_coords: dict[int, tuple[int, int, int]],
-) -> dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]:
-    """Group directed far leaf interactions by relative offset.
-
-    Partition construction intentionally omits explicit global far-pair storage
-    to avoid quadratic host memory. Single-level plans have at most 64 leaves,
-    so we rebuild far offsets locally from leaf coordinates here.
-    """
-
-    if not partition.leaves:
-        return {}
-
-    leaf_ids = np.asarray([int(leaf.id) for leaf in partition.leaves], dtype=np.int64)
-    coords = np.asarray([cell_coords[int(leaf_id)] for leaf_id in leaf_ids], dtype=np.int64)
-    local_batches = _coords_far_offset_batches(coords)
-    return {
-        offset: (
-            np.ascontiguousarray(leaf_ids[np.asarray(src_local, dtype=np.int64)], dtype=np.int64),
-            np.ascontiguousarray(leaf_ids[np.asarray(dst_local, dtype=np.int64)], dtype=np.int64),
-        )
-        for offset, (src_local, dst_local) in local_batches.items()
-    }
+    coords = []
+    previous = None
+    for expected_id, leaf in enumerate(partition.leaves):
+        if leaf.id != expected_id or (previous is not None and leaf.grid_index <= previous):
+            raise ValueError(
+                "MLFMM leaves must have contiguous ids in increasing coordinate order."
+            )
+        coords.append(leaf.grid_index)
+        previous = leaf.grid_index
+    return np.asarray(coords, dtype=np.int64).reshape(-1, 3)
 
 
 def _coords_to_centers(
@@ -1009,7 +977,7 @@ def _sampled_memory_diagnostics(
 def _group_leaves_by_occupancy(partition: MLFMMPartition) -> tuple[tuple[MLFMMBox, ...], ...]:
     """Return occupied leaves grouped by uniform particle occupancy."""
 
-    leaves = tuple(sorted(partition.leaves, key=lambda leaf: int(leaf.id)))
+    leaves = partition.leaves
     grouped: dict[int, list[MLFMMBox]] = {}
     for expected_id, leaf in enumerate(leaves):
         if int(leaf.id) != expected_id:
@@ -1065,6 +1033,15 @@ def _particle_states(x: np.ndarray, n_particles: int, source_order: int) -> np.n
     if values.size % (n_particles * nm):
         raise ValueError("Coefficient shape does not match the prepared particles and degree.")
     return values.reshape(n_particles, nm, -1)
+
+
+def _combine_near_far_outputs(
+    y_near: np.ndarray, y_far: np.ndarray, *, out_dtype: np.dtype
+) -> np.ndarray:
+    """Sum near and far values in complex128 into an independent result."""
+    result = np.empty(y_far.shape, dtype=out_dtype)
+    np.add(y_far, y_near, out=result, dtype=np.complex128)
+    return result
 
 
 def _flatten_coupling_result(values: np.ndarray, x: np.ndarray) -> np.ndarray:
@@ -1348,8 +1325,7 @@ def build_single_level_mlfmm_operators(
         order = max(order, minimum)
     grid_order = _angular_grid_order(max(lmax, order, minimum), angular_grid_factor)
     grid = directional_grid(grid_order)
-    leaf_coords = _leaf_cell_coords(partition)
-    batches = _leaf_offset_batches(partition, leaf_coords)
+    batches = _coords_far_offset_batches(_leaf_coordinates(partition))
     diagonals = {
         offset: _sampled_rokhlin_translator(
             _offset_delta_from_half_size(half_size, offset),
@@ -1369,24 +1345,34 @@ def build_single_level_mlfmm_operators(
         grid_order=grid_order,
         grid=grid,
         particle_basis=basis,
-        leaf_cell_coords=leaf_coords,
         far_offset_batches=batches,
         offset_diagonals=diagonals,
         leaf_groups=_build_leaf_apply_groups(positions=positions, partition=partition),
     )
 
 
-def _single_level_translate(
-    values: np.ndarray, operators: MLFMMSingleLevelOperators, *, adjoint: bool = False
-) -> np.ndarray:
-    result = np.zeros_like(values)
+def _accumulate_same_level_far(
+    incoming: np.ndarray,
+    outgoing: np.ndarray,
+    operators: MLFMMSingleLevelOperators | MLFMMLevelOperators,
+    *,
+    adjoint: bool,
+) -> None:
+    """Apply fixed-offset M2L batches into existing incoming rows."""
     for offset, (source, target) in operators.far_offset_batches.items():
         diagonal = operators.offset_diagonals[offset]
         if adjoint:
             source, target = target, source
             diagonal = diagonal.conj()
         # A fixed spatial offset maps each source to a unique target row.
-        result[target] += values[source] * diagonal[None, None, :, None]
+        incoming[target] += outgoing[source] * diagonal[None, None, :, None]
+
+
+def _single_level_translate(
+    values: np.ndarray, operators: MLFMMSingleLevelOperators, *, adjoint: bool = False
+) -> np.ndarray:
+    result = np.zeros_like(values)
+    _accumulate_same_level_far(result, values, operators, adjoint=adjoint)
     return result
 
 
@@ -1469,14 +1455,10 @@ def build_multilevel_mlfmm_operators(
     hf_end_level = int(leaf_level)
     # Root children cannot be far from one another; ownership starts at level 2.
     hf_start_level = min(2, leaf_level)
-    leaf_coords = _leaf_cell_coords(partition)
     coords_by_level: list[np.ndarray] = [
         np.zeros((0, 3), dtype=np.int64) for _ in range(leaf_level + 1)
     ]
-    coords_by_level[leaf_level] = np.asarray(
-        sorted({leaf_coords[int(leaf.id)] for leaf in partition.leaves}),
-        dtype=np.int64,
-    ).reshape(-1, 3)
+    coords_by_level[leaf_level] = _leaf_coordinates(partition)
     for level in range(leaf_level - 1, -1, -1):
         coords_by_level[level] = np.asarray(
             sorted({tuple((coord // 2).tolist()) for coord in coords_by_level[level + 1]}),
@@ -1512,32 +1494,6 @@ def build_multilevel_mlfmm_operators(
                 ],
                 dtype=np.int64,
             )
-        if level < leaf_level:
-            children_lists: list[list[int]] = [[] for _ in range(coords.shape[0])]
-            next_parent_lookup = {
-                tuple(int(v) for v in coords[idx]): idx for idx in range(coords.shape[0])
-            }
-            for child_idx, child_coord in enumerate(coords_by_level[level + 1]):
-                parent_idx = next_parent_lookup[
-                    (int(child_coord[0] // 2), int(child_coord[1] // 2), int(child_coord[2] // 2))
-                ]
-                children_lists[int(parent_idx)].append(int(child_idx))
-            children = tuple(np.asarray(items, dtype=np.int64) for items in children_lists)
-        else:
-            children = tuple(np.zeros((0,), dtype=np.int64) for _ in range(coords.shape[0]))
-
-        if level == 0:
-            children_by_parent_current = tuple(np.zeros((0,), dtype=np.int64) for _ in range(1))
-        else:
-            parent_count = int(coords_by_level[level - 1].shape[0])
-            current_children_lists: list[list[int]] = [[] for _ in range(parent_count)]
-            for child_idx, parent_idx_raw in enumerate(parent_indices):
-                parent_idx = int(parent_idx_raw)
-                current_children_lists[parent_idx].append(int(child_idx))
-            children_by_parent_current = tuple(
-                np.asarray(items, dtype=np.int64) for items in current_children_lists
-            )
-
         half_size = float(partition.root_half_size) / float(1 << level)
         active = hf_start_level <= level <= hf_end_level
         if active:
@@ -1561,9 +1517,15 @@ def build_multilevel_mlfmm_operators(
         else:
             level_order, level_grid_order = 0, 1
         grid = directional_grid(level_grid_order)
-        if level == 0:
-            far_offset_batches = {}
-        else:
+        far_offset_batches: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+        if active and level > 0:
+            parent_count = len(coords_by_level[level - 1])
+            children_lists: list[list[int]] = [[] for _ in range(parent_count)]
+            for child_idx, parent_idx in enumerate(parent_indices):
+                children_lists[int(parent_idx)].append(child_idx)
+            children_by_parent = tuple(
+                np.asarray(items, dtype=np.int64) for items in children_lists
+            )
             if level_progress is not None:
                 level_progress.set_postfix_str(f"L{level}: far schedule", refresh=True)
             far_offset_batches = _build_multilevel_far_offset_batches(
@@ -1571,7 +1533,7 @@ def build_multilevel_mlfmm_operators(
                 parent_indices=parent_indices,
                 near_neighbors=near_neighbors_by_level[level],
                 parent_near_neighbors=near_neighbors_by_level[level - 1],
-                children_by_parent=children_by_parent_current,
+                children_by_parent=children_by_parent,
             )
         offset_diagonals: dict[tuple[int, int, int], np.ndarray] = {}
         if hf_start_level <= level <= hf_end_level:
@@ -1604,13 +1566,10 @@ def build_multilevel_mlfmm_operators(
                     level=level,
                 ),
                 parent_indices=parent_indices,
-                children=children,
                 translator_order=int(level_order),
                 grid_order=level_grid_order,
                 grid=grid,
-                far_offset_batches=far_offset_batches
-                if hf_start_level <= level <= hf_end_level
-                else {},
+                far_offset_batches=far_offset_batches,
                 offset_diagonals=offset_diagonals,
             )
         )
@@ -1683,60 +1642,81 @@ def build_multilevel_mlfmm_operators(
     )
 
 
+def _aggregate_parent_directions(
+    child: np.ndarray,
+    parent_level: MLFMMLevelOperators,
+    transfer: MLFMMTransferOperators,
+    *,
+    adjoint: bool,
+) -> np.ndarray:
+    """Perform upward aggregation, or the adjoint of downward transfer."""
+    parent = np.zeros(
+        (len(parent_level.coords), 2, len(parent_level.grid.directions), child.shape[-1]),
+        dtype=np.complex128,
+    )
+    for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
+        phase = (
+            transfer.phase_down_by_shift[shift].conj()
+            if adjoint
+            else transfer.phase_up_by_shift[shift]
+        )
+        mapped = apply_directional_transfer(child[child_ids], transfer.interpolation)
+        mapped *= phase[None, None, :, None]
+        # A fixed child shift contributes at most once to each parent row.
+        parent[parent_ids] += mapped
+    return parent
+
+
+def _disaggregate_child_directions(
+    parent: np.ndarray,
+    child_level: MLFMMLevelOperators,
+    transfer: MLFMMTransferOperators,
+    *,
+    adjoint: bool,
+) -> np.ndarray:
+    """Perform downward propagation into a child level with exact coverage."""
+    child = np.empty(
+        (len(child_level.coords), 2, len(child_level.grid.directions), parent.shape[-1]),
+        dtype=np.complex128,
+    )
+    for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
+        phase = (
+            transfer.phase_up_by_shift[shift].conj()
+            if adjoint
+            else transfer.phase_down_by_shift[shift]
+        )
+        shifted = parent[parent_ids]
+        shifted *= phase[None, None, :, None]
+        child[child_ids] = apply_directional_transfer(shifted, transfer.anterpolation)
+    return child
+
+
 def _propagate_multilevel_directions(
     leaf_values: np.ndarray, operators: MLFMMMultilevelOperators, *, adjoint: bool = False
 ) -> np.ndarray:
-    """Apply the sampled hierarchy or its exact algebraic reverse."""
-    values = [
-        leaf_values
-        if level.level == operators.leaf_level
-        else np.zeros(
-            (len(level.coords), 2, len(level.grid.directions), leaf_values.shape[-1]),
-            dtype=np.complex128,
-        )
-        for level in operators.levels
-    ]
-    # For the reverse operator this is the adjoint of forward disaggregation.
+    """Apply the resident sampled hierarchy or its exact algebraic reverse."""
+    outgoing = [leaf_values]
     for transfer in reversed(operators.transfers):
-        child = values[transfer.child_level]
-        parent = values[transfer.parent_level]
-        mapping = transfer.anterpolation.transpose() if adjoint else transfer.interpolation
-        for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
-            phase = (
-                transfer.phase_down_by_shift[shift].conj()
-                if adjoint
-                else transfer.phase_up_by_shift[shift]
+        outgoing.append(
+            _aggregate_parent_directions(
+                outgoing[-1], operators.levels[transfer.parent_level], transfer, adjoint=adjoint
             )
-            mapped = apply_directional_transfer(child[child_ids], mapping)
-            mapped *= phase[None, None, :, None]
-            # Within one child shift, each parent receives at most one row.
-            parent[parent_ids] += mapped
-    incoming = [np.zeros_like(value) for value in values]
-    for level_idx in range(operators.hf_start_level, operators.hf_end_level + 1):
-        level = operators.levels[level_idx]
-        for offset, (source, target) in level.far_offset_batches.items():
-            diagonal = level.offset_diagonals[offset]
-            if adjoint:
-                source, target = target, source
-                diagonal = diagonal.conj()
-            # A fixed offset gives each target at most one contribution.
-            incoming[level_idx][target] += values[level_idx][source] * diagonal[None, None, :, None]
-    # For the reverse operator this is the adjoint of forward aggregation.
+        )
+
+    # Transfers begin at the first active high-frequency level. Its outgoing
+    # state is the root of this compact stack and has no incoming parent term.
+    incoming = np.zeros_like(outgoing[-1])
+    _accumulate_same_level_far(
+        incoming,
+        outgoing.pop(),
+        operators.levels[operators.hf_start_level],
+        adjoint=adjoint,
+    )
     for transfer in operators.transfers:
-        parent = incoming[transfer.parent_level]
-        child = incoming[transfer.child_level]
-        mapping = transfer.interpolation.transpose() if adjoint else transfer.anterpolation
-        for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
-            phase = (
-                transfer.phase_up_by_shift[shift].conj()
-                if adjoint
-                else transfer.phase_down_by_shift[shift]
-            )
-            shifted = parent[parent_ids] * phase[None, None, :, None]
-            # Each child row has one parent, while its existing M2L term must
-            # be retained, so accumulate into the disjoint child selection.
-            child[child_ids] += apply_directional_transfer(shifted, mapping)
-    return incoming[operators.leaf_level]
+        level = operators.levels[transfer.child_level]
+        incoming = _disaggregate_child_directions(incoming, level, transfer, adjoint=adjoint)
+        _accumulate_same_level_far(incoming, outgoing.pop(), level, adjoint=adjoint)
+    return incoming
 
 
 def _multilevel_incoming_directions(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -95,7 +95,7 @@ def build_directional_transfer(
 
 def apply_directional_transfer(values: np.ndarray, transfer: DirectionalTransfer) -> np.ndarray:
     """Apply factors to arrays ending in (direction, RHS)."""
-    values = np.asarray(values, dtype=np.complex128)
+    values = np.asarray(values)
     n_alpha = transfer.azimuth_symmetric.shape[1]
     n_beta = transfer.polar_cosine.shape[1]
     if values.ndim < 2 or values.shape[-2] != 2 * n_alpha * n_beta:
@@ -103,22 +103,24 @@ def apply_directional_transfer(values: np.ndarray, transfer: DirectionalTransfer
     view = values.reshape(*values.shape[:-2], 2 * n_alpha, n_beta, values.shape[-1])
     first, opposite = np.split(view, 2, axis=-3)
 
-    def along_axis(array: np.ndarray, matrix: np.ndarray, axis: int) -> np.ndarray:
-        rows = np.swapaxes(array, axis, -1)
-        mapped = rows.reshape(-1, rows.shape[-1]) @ matrix.T
-        return np.swapaxes(mapped.reshape(*rows.shape[:-1], matrix.shape[0]), axis, -1)
-
-    def contract(array: np.ndarray, polar: np.ndarray, azimuth: np.ndarray) -> np.ndarray:
-        # The parity sum/difference is owned; scale it without a second copy.
+    def contract(operation: np.ufunc, polar: np.ndarray, azimuth: np.ndarray) -> np.ndarray:
+        # Widen inside the parity arithmetic, as in the device implementation.
+        array = cast(np.ndarray, operation(first, opposite, dtype=np.complex128))
         array *= 0.5
-        if transfer.polar_first:
-            return along_axis(along_axis(array, polar, -2), azimuth, -3)
-        return along_axis(along_axis(array, azimuth, -3), polar, -2)
+        stages = ((polar, -2), (azimuth, -3))
+        if not transfer.polar_first:
+            stages = stages[::-1]
+        for matrix, axis in stages:
+            rows = array.swapaxes(axis, -1)
+            row_shape = rows.shape[:-1]
+            array = rows.reshape(-1, rows.shape[-1])
+            del rows
+            array = array @ matrix.T
+            array = array.reshape(*row_shape, matrix.shape[0]).swapaxes(axis, -1)
+        return array
 
-    symmetric = contract(first + opposite, transfer.polar_sine, transfer.azimuth_symmetric)
-    antisymmetric = contract(
-        first - opposite, transfer.polar_cosine, transfer.azimuth_antisymmetric
-    )
+    symmetric = contract(np.add, transfer.polar_sine, transfer.azimuth_symmetric)
+    antisymmetric = contract(np.subtract, transfer.polar_cosine, transfer.azimuth_antisymmetric)
     out_alpha = 2 * transfer.azimuth_symmetric.shape[0]
     out_beta = transfer.polar_cosine.shape[0]
     result = np.empty(

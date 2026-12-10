@@ -159,3 +159,24 @@ def test_cupy_transfer_matches_numpy_and_shares_transpose_factors(cupy_runtime, 
         cupy.asnumpy(reverse_actual), reverse_expected, atol=2e-12, rtol=2e-12
     )
     cupy.testing.assert_array_equal(storage, saved)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_numpy_transfer_widens_before_parity_arithmetic(transpose):
+    mapping = _transfer(3, 7)
+    if transpose:
+        mapping = mapping.transpose()
+    ndir = 2 * mapping.azimuth_symmetric.shape[1] * mapping.polar_cosine.shape[1]
+    scale = np.float32(0.75 * np.finfo(np.float32).max)
+    storage = np.full((2, ndir, 6), complex(scale, scale), dtype=np.complex64)
+    storage[1, ndir // 2 :] *= -1
+    saved = storage.copy()
+    with np.errstate(over="raise", invalid="raise"):
+        actual = apply_directional_transfer(storage[..., ::2], mapping)
+    expected = apply_directional_transfer(saved[..., ::2].astype(np.complex128), mapping)
+    assert actual.dtype == np.complex128
+    assert np.isfinite(actual).all()
+    np.testing.assert_allclose(
+        actual / float(scale), expected / float(scale), rtol=2e-12, atol=2e-12
+    )
+    np.testing.assert_array_equal(storage, saved)
