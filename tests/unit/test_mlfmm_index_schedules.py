@@ -202,14 +202,15 @@ def test_upload_rejects_nonadjacent_transfer(parent: int, child: int) -> None:
         runtime._upload_transfer(transfer, levels=levels, cupy=np)
 
 
-@pytest.mark.parametrize("leaf,edges", [(3, [0, 1]), (-1, [0, 1]), (2, [0, 0]), (2, [0])])
+@pytest.mark.parametrize(
+    "leaf,edges", [(3, [0, 1]), (-1, [0, 1]), (2, [0, 0]), (2, [0]), (2, [1, 0])]
+)
 def test_upload_rejects_invalid_sampled_hierarchy(leaf: int, edges: list[int]) -> None:
     from types import SimpleNamespace
 
     hierarchy: Any = SimpleNamespace(
         levels=tuple(SimpleNamespace(level=i) for i in range(3)),
         hf_start_level=0,
-        hf_end_level=leaf,
         leaf_level=leaf,
         transfers=tuple(SimpleNamespace(parent_level=i) for i in edges),
     )

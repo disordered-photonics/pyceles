@@ -173,7 +173,6 @@ class CuPyHostMultilevelData:
     transfers: tuple[CuPyHostTransferData, ...]
     leaf_level: int
     hf_start_level: int
-    hf_end_level: int
     leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
 
 
@@ -338,7 +337,6 @@ class CuPyMLFMMMultilevelData:
     transfers: tuple[CuPyMLFMMTransferData, ...]
     leaf_level: int
     hf_start_level: int
-    hf_end_level: int
     n_leaves: int
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...]
 
@@ -847,7 +845,6 @@ def _build_host_multilevel(multilevel: MLFMMMultilevelOperators) -> CuPyHostMult
         ),
         leaf_level=multilevel.leaf_level,
         hf_start_level=multilevel.hf_start_level,
-        hf_end_level=multilevel.hf_end_level,
         leaf_groups=multilevel.leaf_groups,
     )
 
@@ -1215,17 +1212,11 @@ def _upload_multilevel(
 ) -> CuPyMLFMMMultilevelData:
     if any(level.level != idx for idx, level in enumerate(multilevel.levels)):
         raise ValueError("MLFMM levels must be indexed by their level ids.")
-    if not (
-        0
-        <= multilevel.hf_start_level
-        <= multilevel.hf_end_level
-        == multilevel.leaf_level
-        == len(multilevel.levels) - 1
-    ):
+    if not (0 <= multilevel.hf_start_level <= multilevel.leaf_level == len(multilevel.levels) - 1):
         raise ValueError("MLFMM sampled hierarchy level bounds are inconsistent.")
-    expected_edges = set(range(multilevel.hf_start_level, multilevel.hf_end_level))
-    actual_edges = {transfer.parent_level for transfer in multilevel.transfers}
-    if actual_edges != expected_edges or len(multilevel.transfers) != len(expected_edges):
+    expected_edges = tuple(range(multilevel.hf_start_level, multilevel.leaf_level))
+    actual_edges = tuple(transfer.parent_level for transfer in multilevel.transfers)
+    if actual_edges != expected_edges:
         raise ValueError("MLFMM sampled hierarchy requires one transfer per adjacent level pair.")
     n_leaves = int(partition.leaf_particle_offsets_host.size - 1)
     if multilevel.levels[multilevel.leaf_level].n_boxes != n_leaves:
@@ -1255,7 +1246,6 @@ def _upload_multilevel(
         transfers=transfers,
         leaf_level=multilevel.leaf_level,
         hf_start_level=multilevel.hf_start_level,
-        hf_end_level=multilevel.hf_end_level,
         n_leaves=n_leaves,
         leaf_groups=_upload_leaf_groups(multilevel.leaf_groups, partition=partition, cupy=cupy),
     )
@@ -4136,7 +4126,7 @@ def _apply_multilevel_far_adjoint_streamed(
         transfer_by_parent[parent_level] = transfer
 
     leaf_level = int(multilevel.leaf_level)
-    for level_idx in range(int(multilevel.hf_end_level), int(multilevel.hf_start_level) - 1, -1):
+    for level_idx in range(int(multilevel.leaf_level), int(multilevel.hf_start_level) - 1, -1):
         level = levels[level_idx]
         if not level.far_offset_batches:
             continue
@@ -4660,7 +4650,7 @@ def _largest_streamed_directional_allocation_bytes(
     """Return the largest individual directional or transfer allocation."""
 
     largest = 0
-    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1):
+    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
         level = multilevel.levels[level_idx]
         box_cap = min(
             int(level.n_boxes),
@@ -4699,7 +4689,7 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
             _level_single_allocation_bytes_per_box(
                 level=multilevel.levels[level_idx], nrhs=int(nrhs)
             )
-            for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1)
+            for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1)
         )
         if fresh_bytes < int(minimum_fresh_bytes):
             raise MemoryError(
@@ -4708,7 +4698,7 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
                 "smaller problem/box order."
             )
         safe_budgets = []
-        for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1):
+        for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
             level = multilevel.levels[level_idx]
             allocation_bytes = _level_single_allocation_bytes_per_box(level=level, nrhs=int(nrhs))
             allocation_box_cap = max(1, int(fresh_bytes) // max(1, int(allocation_bytes)))
@@ -4832,7 +4822,7 @@ def _resolve_multilevel_stream_runtime_plan(
         nrhs=n_rhs,
     )
     hf_start_level = multilevel.levels[int(multilevel.hf_start_level)]
-    hf_end_level = multilevel.levels[int(multilevel.hf_end_level)]
+    leaf = multilevel.levels[int(multilevel.leaf_level)]
     hf_start_incoming_bytes = (
         int(hf_start_level.n_boxes)
         * _SAMPLED_DIRECTIONAL_CHANNELS
@@ -4868,9 +4858,9 @@ def _resolve_multilevel_stream_runtime_plan(
         ),
     )
     chunk_box_cap = min(
-        int(hf_end_level.n_boxes),
+        int(leaf.n_boxes),
         _level_chunk_box_cap(
-            level=hf_end_level,
+            level=leaf,
             nrhs=n_rhs,
             bytes_budget=int(plan.source_outgoing_bytes_budget),
         ),
@@ -4886,7 +4876,7 @@ def _multilevel_stream_full_level_incoming_bytes_theoretical(
     """Return bytes needed to keep one full sampled incoming level resident."""
 
     peak = 0
-    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1):
+    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
         level = multilevel.levels[level_idx]
         incoming_bytes = (
             int(level.n_boxes)
@@ -4907,7 +4897,7 @@ def _multilevel_stream_full_level_live_bytes_theoretical(
     """Return bytes needed to stream one full sampled level as a single chunk."""
 
     peak = 0
-    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.hf_end_level) + 1):
+    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
         level = multilevel.levels[level_idx]
         live_bytes = int(level.n_boxes) * _level_chunk_bytes_per_box(level=level, nrhs=int(nrhs))
         peak = max(int(peak), int(live_bytes))
@@ -5017,7 +5007,6 @@ class CuPyMLFMMCouplingOperator:
                 "source_order": multi.source_order,
                 "leaf_level": multi.leaf_level,
                 "hf_start_level": multi.hf_start_level,
-                "hf_end_level": multi.hf_end_level,
                 "transfer_edges": [
                     {
                         "child_level": transfer.child_level,

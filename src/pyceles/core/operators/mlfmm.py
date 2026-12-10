@@ -58,8 +58,8 @@ class MLFMMOptions:
 
     Occupancy and depth determine the boxes; their actual size is constrained
     by particle support. ``accuracy_level`` and ``order_additive`` select one
-    translation cutoff from face size and the small-box order floor. They are
-    not independent error certificates. ``angular_grid_factor`` refines the
+    translation cutoff from the face diagonal and the small-box order floor.
+    They are not independent error certificates. ``angular_grid_factor`` refines the
     sampled spectrum. Adjacent levels use global Fourier/polar resampling.
     Every far-ownership level from two through the leaves is included.
     """
@@ -179,7 +179,6 @@ class MLFMMMultilevelOperators:
     transfers: tuple[MLFMMTransferOperators, ...]
     leaf_level: int
     hf_start_level: int
-    hf_end_level: int
     leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
 
 
@@ -339,7 +338,6 @@ class MLFMMCouplingOperator:
                 "stage": stage,
                 "leaf_level": int(self.resolved_plan.selected_depth),
                 "hf_start_level": int(self.resolved_plan.selected_depth),
-                "hf_end_level": int(self.resolved_plan.selected_depth),
                 "transfer_edges": [],
                 "levels": {
                     "n_levels": 1,
@@ -353,7 +351,6 @@ class MLFMMCouplingOperator:
                             "translator_order": int(self.single_level.translator_order),
                             "grid_order": int(self.single_level.grid_order),
                             "n_directions": int(grid.directions.shape[0]),
-                            "parity_from_hf_start": 0,
                         }
                     ],
                 },
@@ -362,12 +359,10 @@ class MLFMMCouplingOperator:
             if self.multilevel is None:
                 raise RuntimeError("Internal error: multilevel operators are missing.")
             levels = self.multilevel.levels
-            hf_start_level = int(self.multilevel.hf_start_level)
             return {
                 "stage": stage,
                 "leaf_level": int(self.multilevel.leaf_level),
                 "hf_start_level": int(self.multilevel.hf_start_level),
-                "hf_end_level": int(self.multilevel.hf_end_level),
                 "transfer_edges": [
                     {
                         "child_level": int(transfer.child_level),
@@ -389,7 +384,6 @@ class MLFMMCouplingOperator:
                             "translator_order": int(level.translator_order),
                             "grid_order": int(level.grid_order),
                             "n_directions": int(level.grid.directions.shape[0]),
-                            "parity_from_hf_start": int((int(level.level) - hf_start_level) % 2),
                         }
                         for level in levels
                     ],
@@ -617,15 +611,15 @@ def translation_order_rokhlin_like(
     accuracy: int = 3,
     additive: int = 2,
 ) -> int:
-    """Estimate the cutoff using the same face size at every active level.
+    """Estimate the cutoff using the face diagonal at every active level.
 
-    The face is an effective size for this accuracy policy, not a bound on all
-    three-dimensional offsets. Partitioning, physical phases and radial table
+    The face diagonal is an effective size for this accuracy policy, not a
+    bound on all three-dimensional offsets. Partitioning, physical phases and radial table
     support retain their actual geometric lengths.
     """
 
-    face_length = math.sqrt(2.0) * 2.0 * float(box_half_size)
-    base = estimate_rokhlin_order(abs(k) * face_length, accuracy=int(accuracy)) + int(additive)
+    face_diagonal = math.sqrt(2.0) * 2.0 * float(box_half_size)
+    base = estimate_rokhlin_order(abs(k) * face_diagonal, accuracy=int(accuracy)) + int(additive)
     return int(max(int(particle_lmax), base))
 
 
@@ -1452,7 +1446,6 @@ def build_multilevel_mlfmm_operators(
         raise ValueError("multilevel MLFMM requires at least one occupied leaf.")
     out_dtype = np.dtype(dtype)
     leaf_level = int(partition.depth)
-    hf_end_level = int(leaf_level)
     # Root children cannot be far from one another; ownership starts at level 2.
     hf_start_level = min(2, leaf_level)
     coords_by_level: list[np.ndarray] = [
@@ -1484,7 +1477,7 @@ def build_multilevel_mlfmm_operators(
         coords = coords_by_level[level]
         parent_indices = parents_by_level[level]
         half_size = float(partition.root_half_size) / float(1 << level)
-        active = hf_start_level <= level <= hf_end_level
+        active = hf_start_level <= level
         if active:
             level_order = (
                 translation_order_rokhlin_like(
@@ -1525,7 +1518,7 @@ def build_multilevel_mlfmm_operators(
                 children_by_parent=children_by_parent,
             )
         offset_diagonals: dict[tuple[int, int, int], np.ndarray] = {}
-        if hf_start_level <= level <= hf_end_level:
+        if active:
             if level_progress is not None:
                 level_progress.set_postfix_str(
                     f"L{level}: translators order={level_order} offsets={len(far_offset_batches)}",
@@ -1557,7 +1550,7 @@ def build_multilevel_mlfmm_operators(
         )
 
     transfers: list[MLFMMTransferOperators] = []
-    for child_level in range(max(1, hf_start_level + 1), hf_end_level + 1):
+    for child_level in range(max(1, hf_start_level + 1), leaf_level + 1):
         parent_level = child_level - 1
         child = levels[child_level]
         parent = levels[parent_level]
@@ -1619,7 +1612,6 @@ def build_multilevel_mlfmm_operators(
         transfers=tuple(transfers),
         leaf_level=leaf_level,
         hf_start_level=hf_start_level,
-        hf_end_level=hf_end_level,
         leaf_groups=_build_leaf_apply_groups(positions=positions, partition=partition),
     )
 

@@ -566,7 +566,6 @@ def test_multilevel_build_produces_sensible_levels_and_offset_batches() -> None:
 
     assert operators.leaf_level == 3
     assert operators.hf_start_level == 2
-    assert operators.hf_end_level == 3
     assert [level.coords.shape[0] for level in operators.levels] == [1, 8, 8, 8]
     assert len(operators.transfers) == 1
     assert all(
@@ -592,7 +591,7 @@ def test_multilevel_retains_coarse_far_ownership_for_short_wavelength() -> None:
     )
 
     assert operators.hf_start_level == 2
-    assert operators.hf_end_level == 4
+    assert operators.leaf_level == 4
     assert any(len(level.far_offset_batches) > 0 for level in operators.levels[2:])
 
 
@@ -617,7 +616,7 @@ def test_multilevel_owns_each_directed_particle_pair_exactly_once(
         translator_order=4,
     )
     assert operators.hf_start_level == 2
-    assert operators.hf_end_level == depth
+    assert operators.leaf_level == depth
 
     counts = np.zeros((len(positions), len(positions)), dtype=int)
     for left, right in partition.leaf_near_pairs:
@@ -1034,7 +1033,6 @@ def test_mlfmm_coupling_hierarchy_diagnostics_align_with_cupy_vocabulary() -> No
     assert hierarchy["stage"] == "multilevel"
     assert hierarchy["leaf_level"] == int(multilevel.leaf_level)
     assert hierarchy["hf_start_level"] == int(multilevel.hf_start_level)
-    assert hierarchy["hf_end_level"] == int(multilevel.hf_end_level)
 
     transfer_edges = hierarchy["transfer_edges"]
     assert isinstance(transfer_edges, list)
