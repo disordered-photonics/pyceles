@@ -139,6 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   translation tables must be extended explicitly before repeated use.
 - NumPy's direct MLFMM fallback accepts vector and multiple-RHS inputs using
   the same linear-system shape contract as sampled MLFMM.
+- Breaking (low-level): `CuPyPairwiseCouplingOperator` no longer accepts an
+  unused host `ab5` argument; its native angular tables are prepared internally.
 
 ### Fixed
 - Reusable pairwise reception owns read-only snapshots of its source and target

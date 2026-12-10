@@ -42,7 +42,7 @@ from pyceles.simulation import Simulation, SimulationConfig
     ],
 )
 def test_reception_targets_are_validated_before_gpu_index_narrowing(targets, error):
-    operator = CuPyPairwiseCouplingOperator(1, 1, np.zeros((2, 3)), None, None)
+    operator = CuPyPairwiseCouplingOperator(1, 1, np.zeros((2, 3)), None)
     with pytest.raises(error):
         operator.apply_rows(np.zeros(12), targets)
 

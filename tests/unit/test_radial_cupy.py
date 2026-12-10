@@ -64,9 +64,7 @@ def test_pairwise_device_boundary_rejects_nearest_before_importing_cupy(
     else:
         host = PairwiseCouplingOperator(1, 1.3, positions, None, table)
     with pytest.raises(ValueError, match="requires linear radial-table interpolation"):
-        CuPyPairwiseCouplingOperator(
-            host.lmax, host.k, host.positions, host.ab5, host.radial_lut, host.dtype
-        )
+        CuPyPairwiseCouplingOperator(host.lmax, host.k, host.positions, host.radial_lut, host.dtype)
 
 
 @pytest.mark.parametrize(
@@ -115,10 +113,10 @@ def test_pairwise_device_requires_guarded_native_storage_before_packing():
         pack_linear_radial_lut(table, lmax=6, real_dtype=np.float32)
     positions = np.array([[0.0, 0.0, 0.0], [0.3, 0.0, 0.0]])
     with pytest.raises(ValueError, match="guarded radial storage"):
-        CuPyPairwiseCouplingOperator(6, 1.3, positions, None, table, np.dtype(np.complex64))
+        CuPyPairwiseCouplingOperator(6, 1.3, positions, table, np.dtype(np.complex64))
     native = table.with_storage(lmax=6, dtype=np.complex64)
     native.validate_interval(0.3, 0.3)
-    operator = CuPyPairwiseCouplingOperator(6, 1.3, positions, None, native, np.dtype(np.complex64))
+    operator = CuPyPairwiseCouplingOperator(6, 1.3, positions, native, np.dtype(np.complex64))
     assert operator.radial_lut is native
     assert native.minimum_hankel_radius > table.minimum_hankel_radius
     assert native.dtype == np.dtype(np.complex64)

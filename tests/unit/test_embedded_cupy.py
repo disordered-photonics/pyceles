@@ -163,7 +163,7 @@ def test_selected_reception_matches_independent_blocks_and_preserves_inputs(cupy
     )
     targets = np.resize(np.array([12, 0, 8, 1], dtype=np.int32), 37)
     lut = RadialLUT(lmax=lmax, k=k, r_max=2000, dr=0.25, dtype=dtype)
-    operator = CuPyPairwiseCouplingOperator(lmax, k, positions, None, lut, np.dtype(dtype))
+    operator = CuPyPairwiseCouplingOperator(lmax, k, positions, lut, np.dtype(dtype))
     device_x = cupy.asarray(x.reshape(-1, 3))
     expected = np.zeros((len(targets), n_modes(lmax), 3), dtype=np.complex128)
     ab5 = translation_ab5_table(lmax, dtype=dtype)

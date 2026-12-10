@@ -264,7 +264,6 @@ def test_gpu_coupling_with_higher_order_lut_matches_numpy_actions(cupy_runtime, 
             lmax=1,
             k=k,
             positions=positions,
-            ab5=None,
             radial_lut=lut.with_storage(lmax=1, dtype=dtype),
             dtype=np.dtype(dtype),
         )

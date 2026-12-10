@@ -448,14 +448,12 @@ def prepare_matvec(
             )
         elif coupling_name == "pairwise":
             lut = make_radial_lut() if len(part) > 1 else None
-            ab5 = translation_ab5_table(int(lmax), dtype=op_dtype) if len(part) > 1 else None
             coupling = cast(
                 CouplingOperator,
                 CuPyPairwiseCouplingOperator(
                     lmax=int(lmax),
                     k=k_value,
                     positions=positions,
-                    ab5=ab5,
                     radial_lut=lut,
                     dtype=op_dtype,
                 ),
@@ -482,7 +480,6 @@ def prepare_matvec(
                         lmax=int(lmax),
                         k=k_value,
                         positions=positions,
-                        ab5=cpu_mlfmm.ab5,
                         radial_lut=cpu_mlfmm.radial_lut,
                         dtype=op_dtype,
                     ),

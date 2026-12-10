@@ -175,7 +175,7 @@ class PairwiseRegularReception:
             full_order = max(self.lmax_out, self.lmax_in)
             if self._coupling is None:
                 self._coupling = CuPyPairwiseCouplingOperator(
-                    full_order, self.k, self.positions, None, self._lut, self.compute_dtype
+                    full_order, self.k, self.positions, self._lut, self.compute_dtype
                 )
             if self.lmax_in < full_order:
                 padded = xp.zeros(

@@ -1670,7 +1670,7 @@ def test_pairwise_prepares_only_the_requested_kernel(cupy_runtime, monkeypatch, 
     cupy, _ = cupy_runtime
     positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     lut = RadialLUT(1, 1.3, 2.0, 0.01, dtype=np.complex64)
-    operator = CuPyPairwiseCouplingOperator(1, 1.3, positions, None, lut, np.dtype(np.complex64))
+    operator = CuPyPairwiseCouplingOperator(1, 1.3, positions, lut, np.dtype(np.complex64))
     values = cupy.ones((2 * n_modes(1), 2), dtype=cupy.complex64)
     original = device._source_parallel_kernel
     calls = []
@@ -1696,3 +1696,21 @@ def test_pairwise_prepares_only_the_requested_kernel(cupy_runtime, monkeypatch, 
     assert len(calls) == 1
     assert result.shape == values.shape
     assert bool(cupy.all(cupy.isfinite(result)))
+
+
+def test_pairwise_preparation_does_not_request_unused_host_ab5(monkeypatch, cupy_runtime):
+    from pyceles.core.operators import prepare as preparation
+
+    def unexpected_ab5(*args, **kwargs):
+        raise AssertionError("CuPy pairwise preparation does not consume a dense host table.")
+
+    monkeypatch.setattr(preparation, "translation_ab5_table", unexpected_ab5)
+    prepared = preparation.prepare_matvec(
+        lmax=1,
+        k=1.3 / 100,
+        particles=_small_cluster_particles(),
+        radial_lut_dr=0.0,
+        backend="cupy",
+        coupling_backend="pairwise",
+    )
+    assert isinstance(prepared.coupling, CuPyPairwiseCouplingOperator)

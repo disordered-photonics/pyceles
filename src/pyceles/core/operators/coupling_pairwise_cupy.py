@@ -347,7 +347,6 @@ class CuPyPairwiseCouplingOperator:
     lmax: int
     k: complex
     positions: np.ndarray
-    ab5: np.ndarray | None
     radial_lut: RadialLUT | None
     dtype: np.dtype = COMPLEX128_DTYPE
     _positions_gpu: Any | None = field(default=None, init=False, repr=False)
@@ -392,8 +391,11 @@ class CuPyPairwiseCouplingOperator:
     def real_dtype(self) -> np.dtype:
         return np.dtype(np.float32 if self.dtype == np.dtype(np.complex64) else np.float64)
 
-    def _raw_kernel_table_args(self, radial_lut: RadialLUT) -> tuple[Any, ...]:
-        """Prepare geometry and tables in the shared native argument order."""
+    def _raw_kernel_table_args(self) -> tuple[Any, ...]:
+        """Prepare this operator's geometry and tables in native argument order."""
+        radial_lut = self.radial_lut
+        if radial_lut is None:
+            raise ValueError("CuPy pairwise translation requires a radial LUT.")
         cupy, _ = import_cupy()
         real_dtype = self.real_dtype
         if self._positions_gpu is None:
@@ -495,10 +497,7 @@ class CuPyPairwiseCouplingOperator:
         # resources needed for either the forward or adjoint action.
         output = cupy.zeros((n_targets, self.n_modes, nrhs), dtype=output_dtype)
         if self.n_particles > 1 and nrhs and n_targets:
-            radial_lut = self.radial_lut
-            if radial_lut is None:
-                raise ValueError("Multi-particle CuPy coupling requires a radial LUT.")
-            table_args = self._raw_kernel_table_args(radial_lut)
+            table_args = self._raw_kernel_table_args()
             kernel = (
                 _source_parallel_kernel(self.lmax, self.dtype.str, adjoint, rhs_tile)
                 if targets is None and output_dtype == self.dtype
@@ -561,9 +560,7 @@ class CuPyPairwiseCouplingOperator:
         )
         output = cupy.zeros((len(points), self.n_modes, nrhs), dtype=output_dtype)
         if self.n_particles and len(points) and nrhs:
-            if self.radial_lut is None:
-                raise ValueError("Point reception requires a radial LUT")
-            table_args = self._raw_kernel_table_args(self.radial_lut)
+            table_args = self._raw_kernel_table_args()
             rhs_tile = 1 if nrhs == 1 else min(4, nrhs)
             kernel = _source_parallel_kernel(
                 self.lmax,
