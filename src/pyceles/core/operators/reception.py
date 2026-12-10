@@ -9,6 +9,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy.spatial import cKDTree
 
+from pyceles._arrays import owned_read_only_view
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, import_cupy, is_cupy_array
 from pyceles.core.geometry_bounds import (
@@ -60,8 +61,8 @@ class PairwiseRegularReception:
     """Reusable outgoing-to-regular reception at selected particle centres.
 
     Sources remain global; each selected target excludes only its own index.
-    Target order and repeats are preserved. Only geometry and translation data
-    are cached; caller-owned coefficients are neither retained nor modified.
+    Target order and repeats are preserved. Geometry is snapshotted at
+    construction; caller-owned coefficients are neither retained nor modified.
     With separate ``points``, target indices refer to that array and no source
     origin is omitted; such points must be distinct from the source centres.
     """
@@ -85,12 +86,17 @@ class PairwiseRegularReception:
             raise ValueError("reception orders must be positive")
         if not np.isfinite(lut_dr) or lut_dr < 0:
             raise ValueError("lut_dr must be finite and nonnegative")
-        self.positions = np.asarray(positions, dtype=float)
-        if self.positions.ndim != 2 or self.positions.shape[1] != 3:
+        source_positions = np.asarray(positions, dtype=float)
+        if source_positions.ndim != 2 or source_positions.shape[1] != 3:
             raise ValueError("positions must have shape (N, 3)")
-        self.points = (
-            self.positions if points is None else np.asarray(points, dtype=float).reshape(-1, 3)
-        )
+        self.positions = owned_read_only_view(source_positions)
+        if points is None:
+            self.points = self.positions
+        else:
+            receiving_points = np.asarray(points, dtype=float)
+            if receiving_points.ndim != 2 or receiving_points.shape[1] != 3:
+                raise ValueError("points must have shape (N, 3)")
+            self.points = owned_read_only_view(receiving_points)
         self._same_centres = points is None
         self.lmax_out, self.lmax_in = lmax_out, lmax_in
         self.k = passive_wavenumber(k)
@@ -154,9 +160,9 @@ class PairwiseRegularReception:
             coeffs if self.backend == "cupy" else asnumpy(coeffs), dtype=self.compute_dtype
         )
         values = values.reshape(len(self.positions), n_modes(self.lmax_in))
-        # A single source at the same receiving centre has no nonself pairs.
+        # No sources, or just the excluded self source, means no queries.
         # Do not prepare angular tables or a device operator for a zero action.
-        if self._same_centres and len(self.positions) == 1:
+        if not len(self.positions) or (self._same_centres and len(self.positions) == 1):
             for start in range(0, len(targets), batch_size):
                 rows = slice(start, min(start + batch_size, len(targets)))
                 received = xp.zeros(
@@ -164,8 +170,7 @@ class PairwiseRegularReception:
                 )
                 yield rows, received if device_output else asnumpy(received)
             return
-        if len(self.positions) > 1 or (len(self.positions) and not self._same_centres):
-            self._prepare(targets)
+        self._prepare(targets)
         if self.backend == "cupy":
             full_order = max(self.lmax_out, self.lmax_in)
             if self._coupling is None:
