@@ -37,6 +37,7 @@ from .groups import (
 )
 from .mlfmm import MLFMMCouplingOperator, MLFMMOptions, prepare_mlfmm_coupling
 from .mlfmm_cupy import CuPyMLFMMHostCachePolicy, prepare_mlfmm_cupy_coupling
+from .radial_policy import NativeRadialInterval
 from .reception import RegularReception
 from .single_body import CompositeParticleTOperator, ParticleTOperator, build_T_mode_diagonal
 from .single_body_cupy import wrap_particle_t_groups_cupy
@@ -333,8 +334,12 @@ def prepare_matvec(
         if coupling_name == "pairwise" and periodic_spec is None and len(positions) > 1:
             # Resolve the closest physical query at setup without an N-by-N
             # distance array. Per-row lookup stays unchecked in the hot path.
-            distances, _ = cKDTree(positions).query(positions, k=2)
-            lut.validate_interval(float(distances[:, 1].min()), r_max)
+            distances, _ = cKDTree(positions).query(positions, k=[2])
+            lower = float(distances.min())
+            if backend_name == "cupy":
+                NativeRadialInterval.from_lut(lut).validate(lower, r_max, context="Pairwise")
+            else:
+                lut.validate_interval(lower, r_max)
         return lut
 
     particle_t: ParticleTOperator

@@ -261,7 +261,12 @@ def test_gpu_coupling_with_higher_order_lut_matches_numpy_actions(cupy_runtime, 
             dtype=np.dtype(dtype),
         )
         device_coupling = CuPyPairwiseCouplingOperator(
-            lmax=1, k=k, positions=positions, ab5=None, radial_lut=lut, dtype=np.dtype(dtype)
+            lmax=1,
+            k=k,
+            positions=positions,
+            ab5=None,
+            radial_lut=lut.with_storage(lmax=1, dtype=dtype),
+            dtype=np.dtype(dtype),
         )
     rng = np.random.default_rng(21)
     values = (
@@ -1435,7 +1440,7 @@ def test_sampled_apply_requires_linear_system_shape(depth):
     values = rng.normal(size=(size, 2)) + 1j * rng.normal(size=(size, 2))
     for action in (coupling.apply, coupling.apply_adjoint):
         for invalid in (values.ravel(), values.T, values.reshape(len(positions), 6, 2)):
-            with pytest.raises(ValueError, match="MLFMM apply expects"):
+            with pytest.raises(ValueError, match="Coupling apply expects"):
                 action(invalid)
         actual = action(values)
         assert actual.shape == values.shape

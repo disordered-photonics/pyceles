@@ -9,10 +9,9 @@ import numpy as np
 import numpy.typing as npt
 from tqdm.auto import tqdm
 
-from pyceles.core.indexing import n_modes
 from pyceles.core.translation import RadialLUT, translation_ab5_table, translation_block
 
-from .base import CouplingOperator
+from .base import CouplingOperator, _particle_states
 from .single_body import build_T_mode_diagonal
 
 COMPLEX128_DTYPE = np.dtype(np.complex128)
@@ -92,6 +91,46 @@ def require_pairwise_coupling(coupling: CouplingOperator) -> PairwiseCouplingOpe
     return coupling
 
 
+def _apply_pairwise_numpy(
+    lmax: int,
+    k: complex,
+    positions: np.ndarray,
+    x: np.ndarray,
+    ab5: np.ndarray | None,
+    *,
+    dtype: npt.DTypeLike,
+    radial_lut: RadialLUT | None,
+    block_cache: dict[tuple[int, int], np.ndarray] | None,
+    adjoint: bool,
+) -> np.ndarray:
+    """Share pair ownership and block lookup for forward and adjoint actions."""
+    values = np.asarray(x, dtype=dtype)
+    arr = _particle_states(values, len(positions), lmax)
+    y = np.zeros_like(arr)
+    if len(positions) < 2 or arr.shape[2] == 0:
+        return y.reshape(values.shape)
+    assert ab5 is not None
+    if adjoint:
+        arr = np.conjugate(arr)
+    for i in range(len(positions)):
+        for j in range(len(positions)):
+            if i == j:
+                continue
+            key = (i, j)
+            wij = block_cache.get(key) if block_cache is not None else None
+            if wij is None:
+                wij = translation_block(
+                    lmax, k, positions[i] - positions[j], ab5=ab5, radial_lut=radial_lut
+                )
+                if block_cache is not None:
+                    block_cache[key] = wij
+            if adjoint:
+                y[j] += np.conjugate(wij.T @ arr[i])
+            else:
+                y[i] += wij @ arr[j]
+    return y.reshape(values.shape)
+
+
 def apply_W_numpy(
     lmax: int,
     k: complex,
@@ -103,30 +142,18 @@ def apply_W_numpy(
     radial_lut: RadialLUT | None,
     block_cache: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Compute y = W x (NumPy), excluding self-interaction."""
-    out_dtype = np.dtype(dtype)
-    ns = positions.shape[0]
-    nm = n_modes(lmax)
-    arr = np.asarray(x, dtype=out_dtype).reshape(ns, nm)
-    y = np.zeros_like(arr, dtype=out_dtype)
-    if ns < 2:
-        return y.reshape(ns * nm)
-    assert ab5 is not None
-
-    for i in range(ns):
-        for j in range(ns):
-            if i == j:
-                continue
-            key = (i, j)
-            wij = block_cache.get(key) if block_cache is not None else None
-            if wij is None:
-                rvec = positions[i] - positions[j]
-                wij = translation_block(lmax, k, rvec, ab5=ab5, radial_lut=radial_lut)
-                if block_cache is not None:
-                    block_cache[key] = wij
-            y[i] += wij @ arr[j]
-
-    return y.reshape(ns * nm)
+    """Compute y = W x for a vector or RHS matrix, excluding self interactions."""
+    return _apply_pairwise_numpy(
+        lmax,
+        k,
+        positions,
+        x,
+        ab5,
+        dtype=dtype,
+        radial_lut=radial_lut,
+        block_cache=block_cache,
+        adjoint=False,
+    )
 
 
 def apply_W_adjoint_numpy(
@@ -140,29 +167,18 @@ def apply_W_adjoint_numpy(
     radial_lut: RadialLUT | None,
     block_cache: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Compute ``y = Wᴴ x`` for the free-space pairwise coupling."""
-    out_dtype = np.dtype(dtype)
-    ns = positions.shape[0]
-    nm = n_modes(lmax)
-    arr = np.asarray(x, dtype=out_dtype).reshape(ns, nm)
-    arr_conj = np.conjugate(arr)
-    y = np.zeros_like(arr, dtype=out_dtype)
-    if ns < 2:
-        return y.reshape(ns * nm)
-    assert ab5 is not None
-    for i in range(ns):
-        for j in range(ns):
-            if i == j:
-                continue
-            key = (i, j)
-            wij = block_cache.get(key) if block_cache is not None else None
-            if wij is None:
-                rvec = positions[i] - positions[j]
-                wij = translation_block(lmax, k, rvec, ab5=ab5, radial_lut=radial_lut)
-                if block_cache is not None:
-                    block_cache[key] = wij
-            y[j] += np.conjugate(wij.T @ arr_conj[i])
-    return y.reshape(ns * nm)
+    """Compute the Hermitian adjoint on a vector or RHS matrix."""
+    return _apply_pairwise_numpy(
+        lmax,
+        k,
+        positions,
+        x,
+        ab5,
+        dtype=dtype,
+        radial_lut=radial_lut,
+        block_cache=block_cache,
+        adjoint=True,
+    )
 
 
 def apply_A_numpy(
@@ -182,7 +198,8 @@ def apply_A_numpy(
     """Compute y = (I - T W) x with precomputed diagonal T entries."""
     out_dtype = np.dtype(dtype)
     ns = positions.shape[0]
-    nm = n_modes(lmax)
+    values = np.asarray(x, dtype=out_dtype)
+    y = _particle_states(values, ns, lmax).copy()
     if ab5 is None:
         ab5 = translation_ab5_table(lmax)
 
@@ -195,16 +212,14 @@ def apply_A_numpy(
         dtype=out_dtype,
         radial_lut=radial_lut,
         block_cache=block_cache,
-    ).reshape(ns, nm)
-
-    y = np.asarray(x, dtype=out_dtype).reshape(ns, nm).copy()
+    ).reshape(y.shape)
     diag = (
         build_T_mode_diagonal(lmax, T_M, T_N)
         if T_diag is None
         else np.asarray(T_diag, dtype=out_dtype)
     )
-    y -= diag * wx
-    return y.reshape(ns * nm)
+    y -= diag[..., None] * wx
+    return y.reshape(values.shape)
 
 
 __all__ = [

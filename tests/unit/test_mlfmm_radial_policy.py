@@ -15,10 +15,10 @@ from pyceles.core.operators.mlfmm_cupy import (
 )
 from pyceles.core.operators.mlfmm_partition import MLFMMBox, MLFMMPartition
 from pyceles.core.operators.mlfmm_radial import (
-    NativeRadialInterval,
     _near_distance_batches,
     validate_near_radial_queries,
 )
+from pyceles.core.operators.radial_policy import NativeRadialInterval
 from pyceles.core.translation import RadialLUT
 
 
@@ -86,9 +86,9 @@ def test_native_lookup_domain_respects_physical_endpoints_and_squared_norm_range
     lut = RadialLUT(1, 1.3, 1.0, 0.125, dtype=np.complex64)
     domain = NativeRadialInterval.from_lut(lut)
     domain.validate(lut.minimum_hankel_radius, float(lut.r_grid[-1]))
-    with pytest.raises(ValueError, match="exact-near radial query interval"):
+    with pytest.raises(ValueError, match="Native radial query interval"):
         domain.validate(lut.minimum_hankel_radius / 2, 1.0)
-    with pytest.raises(ValueError, match="exact-near radial query interval"):
+    with pytest.raises(ValueError, match="Native radial query interval"):
         domain.validate(0.5, float(lut.r_grid[-1]) + 0.01)
     # The LUT can represent k*r while the native float32 Cartesian squared
     # norm cannot represent this dimensional radius.

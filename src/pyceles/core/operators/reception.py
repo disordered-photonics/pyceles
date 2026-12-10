@@ -20,6 +20,7 @@ from pyceles.core.radial import passive_wavenumber
 from pyceles.core.translation import RadialLUT, translation_ab5_table, translation_block_rect
 
 from .coupling_pairwise_cupy import CuPyPairwiseCouplingOperator
+from .radial_policy import NativeRadialInterval
 
 ReceivingCallback = Callable[[slice | np.ndarray, Any], None]
 
@@ -100,31 +101,39 @@ class PairwiseRegularReception:
         self.backend = backend
         self._lut: RadialLUT | None = None
         self._tree: cKDTree | None = None
+        self._native_domain: NativeRadialInterval | None = None
         self._ab5: np.ndarray | None = None
         self._coupling: CuPyPairwiseCouplingOperator | None = None
 
     def _prepare(self, targets: np.ndarray) -> None:
-        r_max = (
-            conservative_set_diameter(self.positions)
-            if self._same_centres
-            else conservative_cross_set_max_distance(self.points, self.positions)
-        )
         if self._lut is None:
-            self._lut = RadialLUT(
+            r_max = (
+                conservative_set_diameter(self.positions)
+                if self._same_centres
+                else conservative_cross_set_max_distance(self.points, self.positions)
+            )
+            lut = RadialLUT(
                 max(self.lmax_out, self.lmax_in),
                 self.k,
                 r_max,
                 self.dr,
                 dtype=self.compute_dtype,
             )
-            self._tree = cKDTree(self.positions)
+            domain = NativeRadialInterval.from_lut(lut) if self.backend == "cupy" else None
+            tree = cKDTree(self.positions)
+            # Publish the prepared lookup only after all setup checks succeed.
+            self._lut, self._tree, self._native_domain = lut, tree, domain
         assert self._tree is not None
         # Validate only queried rows: unrelated source-source distances must
         # not reject a selected action because of the LUT's singular prefix.
-        distances, _ = self._tree.query(self.points[targets], k=2 if self._same_centres else 1)
-        self._lut.validate_interval(
-            float(np.min(distances[:, 1] if self._same_centres else distances)), r_max
-        )
+        points = self.points[targets]
+        distances, _ = self._tree.query(points, k=[2] if self._same_centres else [1])
+        lower = float(distances.min())
+        upper = conservative_cross_set_max_distance(points, self.positions)
+        if self._native_domain is not None:
+            self._native_domain.validate(lower, upper, context="Pairwise reception")
+        else:
+            self._lut.validate_interval(lower, upper)
 
     def iter_apply(
         self, coeffs: Any, targets: np.ndarray, *, batch_size: int = 128

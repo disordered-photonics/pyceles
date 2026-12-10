@@ -343,7 +343,6 @@ def clear_caches() -> None:
     _translation_ab5_compact_tables_cached.cache_clear()
     _translation_plm_coeff_table_cached.cache_clear()
     _translation_mode_pair_tables.cache_clear()
-    _rectangular_radial_lut_from_base.cache_clear()
     _rectangular_translation_entries.cache_clear()
 
 
@@ -407,27 +406,6 @@ def _translation_ab5_compact_tables_cached(
 def _translation_ab5_compact_tables(lmax: int, dtype=np.complex64) -> tuple[np.ndarray, np.ndarray]:
     """Return real/imag `ab5` tables packed over parity-admissible orders."""
     return _translation_ab5_compact_tables_cached(int(lmax), np.dtype(dtype).str)
-
-
-@cache
-def _rectangular_radial_lut_from_base(
-    lmax: int,
-    k: complex,
-    r_max: float,
-    dr: float,
-    dtype_str: str,
-    interpolation: str,
-) -> RadialLUT:
-    """Return a higher-order radial LUT compatible with a base LUT."""
-
-    return RadialLUT(
-        lmax=int(lmax),
-        k=k,
-        r_max=float(r_max),
-        dr=float(dr),
-        interpolation=interpolation,
-        dtype=np.dtype(dtype_str),
-    )
 
 
 def _translation_radial_values(
@@ -628,20 +606,17 @@ def translation_block_rect(
     Source and receiving degrees may differ without padding the source
     coefficients. The requested family selects outgoing-to-regular or
     regular-to-regular radial functions in the same CELES mode convention.
+    A supplied radial table must already cover both orders; prepare any
+    extension with ``RadialLUT.with_storage`` before repeated translations.
     """
 
     out_order = int(lmax_out)
     in_order = int(lmax_in)
     full_order = max(out_order, in_order)
-    lut = radial_lut
     if radial_lut is not None and radial_lut.lmax < full_order:
-        lut = _rectangular_radial_lut_from_base(
-            full_order,
-            radial_lut.k,
-            float(radial_lut.r_grid[-1]),
-            radial_lut.dr,
-            radial_lut.dtype.str,
-            radial_lut.interpolation,
+        raise ValueError(
+            "Rectangular translation requires a radial table covering both orders; "
+            "prepare it once with RadialLUT.with_storage."
         )
     full_block = _translation_block_family(
         full_order,
@@ -652,7 +627,7 @@ def translation_block_rect(
             if ab5 is not None
             else translation_ab5_table(full_order, dtype=np.complex128)
         ),
-        radial_lut=lut,
+        radial_lut=radial_lut,
         family=family,
     )
     row_idx = np.asarray(_mode_indices_within_larger_lmax(out_order, full_order), dtype=np.int64)

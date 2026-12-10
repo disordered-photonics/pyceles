@@ -109,22 +109,28 @@ def test_rectangular_translation_preserves_complex_k_when_expanding_table():
     k = 1.3 + 0.5j
     lut = RadialLUT(1, k, 2.0, 0.001)
     displacement = np.array([0.4, -0.3, 0.7])
-    actual = translation_block_rect(2, 2, k, displacement, radial_lut=lut)
+    actual = translation_block_rect(
+        2, 2, k, displacement, radial_lut=lut.with_storage(lmax=2, dtype=lut.dtype)
+    )
     expected = translation_block(2, k, displacement, ab5=translation_ab5_table(2))
     np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=1e-10)
 
 
 @pytest.mark.parametrize("family", ["outgoing_to_regular", "regular_to_regular"])
-def test_rectangular_radial_extension_preserves_interpolation_and_cache_identity(family):
+def test_rectangular_radial_extension_preserves_interpolation_and_grid(family):
     k = 1.3 + 0.2j
     displacement = np.array([1.1, 0.2, -0.4])
     references = {}
-    # Use both policies with identical degree/grid/dtype: the extension cache
-    # must distinguish them, including when a policy is requested again.
+    # Prepare the extension explicitly; a per-pair operation must not create
+    # another grid or silently add it to a process-global cache.
     for interpolation in ("nearest", "linear", "nearest"):
         small = RadialLUT(1, k, 3.0, 0.5, interpolation=interpolation)
         full = RadialLUT(3, k, 3.0, 0.5, interpolation=interpolation)
-        actual = translation_block_rect(3, 1, k, displacement, radial_lut=small, family=family)
+        with pytest.raises(ValueError, match="covering both orders"):
+            translation_block_rect(3, 1, k, displacement, radial_lut=small, family=family)
+        extended = small.with_storage(lmax=3, dtype=small.dtype)
+        np.testing.assert_array_equal(extended.r_grid, small.r_grid)
+        actual = translation_block_rect(3, 1, k, displacement, radial_lut=extended, family=family)
         expected = translation_block_rect(3, 1, k, displacement, radial_lut=full, family=family)
         np.testing.assert_array_equal(actual, expected)
         references[interpolation] = expected

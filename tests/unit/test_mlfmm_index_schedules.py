@@ -604,52 +604,6 @@ def test_device_runtime_and_near_workspace_use_prepared_metadata() -> None:
     assert workspace.y_states.dtype == np.dtype(np.complex64)
 
 
-@pytest.mark.parametrize(
-    "changes,message",
-    [
-        ({"near_last_index": 0}, "positive integer"),
-        ({"near_last_index": 2.5}, "positive integer"),
-        ({"near_last_index": 2**31}, "int32 indexing"),
-        ({"near_lut_re": np.zeros(8)}, "packed radial stride"),
-        ({"near_lut_im": np.zeros((3, 3))}, "packed radial stride"),
-        ({"near_lut_re": np.full(9, np.inf, dtype=np.float32)}, "finite in the native"),
-        ({"near_lut_re": np.zeros(9, dtype=np.float64)}, "finite in the native"),
-        ({"near_inv_dr": float("inf")}, "representable"),
-        ({"near_inv_dr": 0.0}, "representable"),
-        ({"near_inv_dr": 1e40}, "representable"),
-        ({"near_inv_dr": 1e-100}, "underflows"),
-    ],
-)
-def test_native_near_radial_layout_rejects_malformed_cache(changes, message):
-    from types import SimpleNamespace
-
-    fields = dict(
-        lmax=1,
-        near_dtype=np.dtype(np.complex64),
-        near_last_index=2,
-        near_lut_re=np.zeros(9, dtype=np.float32),
-        near_lut_im=np.zeros(9, dtype=np.float32),
-        near_inv_dr=1.0,
-    )
-    cache: Any = SimpleNamespace(**(fields | changes))
-    with pytest.raises(ValueError, match=message):
-        runtime._validate_exact_near_radial_layout(cache)
-
-
-def test_native_near_radial_layout_accepts_radius_major_vectors():
-    from types import SimpleNamespace
-
-    cache: Any = SimpleNamespace(
-        lmax=2,
-        near_dtype=np.dtype(np.complex128),
-        near_last_index=2,
-        near_lut_re=np.zeros(15),
-        near_lut_im=np.ones(15),
-        near_inv_dr=0.25,
-    )
-    runtime._validate_exact_near_radial_layout(cache)
-
-
 def test_host_partition_requires_flat_native_positions():
     from types import SimpleNamespace
 

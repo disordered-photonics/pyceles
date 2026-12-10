@@ -479,3 +479,47 @@ def test_forward_descendant_reservation_preserves_native_action_and_adjoint(
     assert float(cp.linalg.norm(actual - reference) / cp.linalg.norm(reference)) < 2e-11
     scale = cp.linalg.norm(actual) * cp.linalg.norm(y)
     assert float(cp.abs(cp.vdot(actual, y) - cp.vdot(x, adjoint)) / scale) < 2e-11
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("depth", [2, 3])
+def test_sampled_empty_rhs_needs_no_traversal(
+    direct_hierarchy, request, monkeypatch, backend, depth
+):
+    from pyceles.core.operators import mlfmm, mlfmm_cupy
+
+    host = direct_hierarchy(depth, 1.3)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("An empty RHS matrix must not enter the numerical traversal")
+
+    if backend == "cupy":
+        xp, _ = request.getfixturevalue("cupy_runtime")
+        operator = mlfmm_cupy.prepare_mlfmm_cupy_coupling(host)
+        warm_state = xp.ones((len(host.positions) * n_modes(host.lmax), 1), dtype=host.dtype)
+        operator.apply(warm_state)
+        workspaces = dict(operator._near_workspace_cache)
+        assert workspaces
+        # A previous action's diagnostic payload must not describe the empty action.
+        operator._last_stream_stats = {"action": "forward"}
+        operator._last_apply_timing_seconds = {"total": 1.0}
+        operator._last_resolved_streamed_far_chunk_box_cap = 1
+        monkeypatch.setattr(mlfmm_cupy, "_ensure_exact_near_workspace", unexpected)
+    else:
+        xp, operator = np, host
+        monkeypatch.setattr(mlfmm, "_exact_leaf_near_apply", unexpected)
+        monkeypatch.setattr(mlfmm, "_sampled_incoming_directions", unexpected)
+    state = xp.empty((len(host.positions) * n_modes(host.lmax), 0), dtype=host.dtype)
+    for action in (operator.apply, operator.apply_adjoint):
+        result = action(state)
+        assert result.shape == state.shape
+        assert result.dtype == host.dtype
+        assert result is not state
+        if backend == "cupy":
+            assert operator._last_stream_stats is None
+            assert operator._last_apply_timing_seconds is None
+            assert operator._last_resolved_streamed_far_chunk_box_cap is None
+            assert operator._near_workspace_cache.keys() == workspaces.keys()
+            assert all(
+                operator._near_workspace_cache[key] is value for key, value in workspaces.items()
+            )

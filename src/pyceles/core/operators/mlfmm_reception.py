@@ -18,7 +18,7 @@ from .mlfmm import (
 )
 from .mlfmm_directional import receive_particle_directions, sampled_particle_basis
 from .mlfmm_partition import leaf_reception_schedule
-from .mlfmm_radial import NativeRadialInterval
+from .radial_policy import NativeRadialInterval
 from .reception import ReceivingCallback, _receiving_targets
 
 
@@ -100,7 +100,7 @@ class MLFMMRegularReception:
                         continue
                     delta = positions[target] - positions[source]
                     distance = float(np.linalg.norm(delta))
-                    self._near_query_domain.validate(distance, distance)
+                    self._near_query_domain.validate(distance, distance, context="MLFMM exact-near")
                     block = translation_block_rect(
                         self.lmax_out,
                         coupling.lmax,

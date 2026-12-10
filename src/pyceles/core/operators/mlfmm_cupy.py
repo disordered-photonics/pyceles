@@ -59,7 +59,7 @@ from .mode_metadata import (
     mode_m_table,
     mode_pair_p_range_tables,
 )
-from .radial_cupy import pack_linear_radial_lut
+from .radial_cupy import pack_linear_radial_lut, validate_packed_radial_layout
 
 COMPLEX128_DTYPE = np.dtype(np.complex128)
 _MIB = 1024**2
@@ -985,6 +985,14 @@ def _upload_translation_tables(
 ) -> CuPyTranslationTablesData:
     """Upload compact rectangular translation ingredients to device memory."""
 
+    validate_packed_radial_layout(
+        tables.re_radial,
+        tables.im_radial,
+        lmax=tables.full_order,
+        real_dtype=np.empty((), dtype=dtype).real.dtype,
+        inv_dr=tables.inv_dr,
+        last_index=tables.last_index,
+    )
     real_dtype = cupy.float32 if np.dtype(dtype) == np.dtype(np.complex64) else cupy.float64
     return CuPyTranslationTablesData(
         full_order=int(tables.full_order),
@@ -1358,33 +1366,6 @@ def _resolve_exact_near_static_tables_from_host_cache(
     )
 
 
-def _validate_exact_near_radial_layout(cache: CuPyMLFMMHostCacheData) -> None:
-    """Check the radius-major stride and endpoint used by the native kernel."""
-    last_index = cache.near_last_index
-    if not isinstance(last_index, (int, np.integer)) or last_index < 1:
-        raise ValueError("Near radial last index must be a positive integer.")
-    n_orders = 2 * cache.lmax + 1
-    count = (int(last_index) + 1) * n_orders
-    if cache.lmax < 1 or count > int(np.iinfo(np.int32).max) + 1:
-        raise ValueError("Near radial table does not fit native int32 indexing.")
-    real_dtype = np.empty((), dtype=cache.near_dtype).real.dtype
-    for component in (cache.near_lut_re, cache.near_lut_im):
-        if np.shape(component) != (count,):
-            raise ValueError(
-                "Near radial components must match the packed radial stride and endpoint."
-            )
-        if np.asarray(component).dtype != real_dtype or not np.all(np.isfinite(component)):
-            raise ValueError("Near radial components must be finite in the native real dtype.")
-    inv_dr = cache.near_inv_dr
-    max_finite = float(np.finfo(real_dtype).max)
-    if not (np.isfinite(inv_dr) and 0 < inv_dr <= max_finite):
-        raise ValueError("Near radial inverse spacing must be positive and representable.")
-    with np.errstate(under="ignore"):
-        stored_inv_dr = real_dtype.type(inv_dr)
-    if stored_inv_dr == 0:
-        raise ValueError("Near radial inverse spacing underflows the native real dtype.")
-
-
 def _upload_exact_near_pair_data_from_host_cache(
     cache: CuPyMLFMMHostCacheData, *, partition: CuPyMLFMMPartitionData, cupy: Any
 ) -> CuPyMLFMMNearPairData:
@@ -1405,7 +1386,14 @@ def _upload_exact_near_pair_data_from_host_cache(
             "CuPy MLFMM near path supports only complex64/complex128 near dtypes. "
             f"Got {near_dtype!r}."
         )
-    _validate_exact_near_radial_layout(cache)
+    validate_packed_radial_layout(
+        cache.near_lut_re,
+        cache.near_lut_im,
+        lmax=cache.lmax,
+        real_dtype=np.empty((), dtype=near_dtype).real.dtype,
+        inv_dr=cache.near_inv_dr,
+        last_index=cache.near_last_index,
+    )
     (
         plm_coeffs,
         compact_re_ab,
@@ -5240,6 +5228,18 @@ class CuPyMLFMMCouplingOperator:
             cupy=cupy,
         )
         nrhs = int(states.shape[2])
+        self._last_stream_memory_plan = None
+        self._last_allocator_snapshot_before_stream_plan = None
+        self._last_resolved_streamed_far_chunk_box_cap = None
+        self._last_resolved_streamed_far_frontier_box_cap = None
+        self._last_resolved_streamed_far_chunk_bytes_budget = None
+        self._last_resolved_streamed_far_frontier_bytes_budget = None
+        self._last_stream_stats = None
+        self._last_apply_timing_seconds = None
+        if nrhs == 0:
+            # There is no numerical work or runtime memory plan to resolve.
+            # Keep existing nonempty workspaces available for later actions.
+            return cupy.empty((n_particles * nm, 0), dtype=out_dtype)
         setup_started = start_timer()
         near_ws = _ensure_exact_near_workspace(
             self.prepared_data,
@@ -5255,12 +5255,6 @@ class CuPyMLFMMCouplingOperator:
             self.prepared_data, states, workspace=near_ws, cupy=cupy, adjoint=adjoint
         )
         near_seconds = elapsed(near_started)
-        self._last_stream_memory_plan = None
-        self._last_allocator_snapshot_before_stream_plan = None
-        self._last_resolved_streamed_far_chunk_box_cap = None
-        self._last_resolved_streamed_far_frontier_box_cap = None
-        self._last_resolved_streamed_far_chunk_bytes_budget = None
-        self._last_resolved_streamed_far_frontier_bytes_budget = None
         stats: dict[str, object] | None = None
         setup_started = start_timer()
         if self.prepared_data.stage == "single_level":

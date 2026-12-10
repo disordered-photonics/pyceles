@@ -134,6 +134,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses the source degree independently of the particle truncation order.
 - Breaking: removed `center_pixel_policy` from finite/periodic slice helpers
   and near-field showcase plotting. Particle-centre fields use analytic limits.
+- CuPy pairwise radial queries now validate native representability at setup,
+  radial packing requires guarded native-precision storage, and rectangular
+  translation tables must be extended explicitly before repeated use.
+- NumPy's direct MLFMM fallback accepts vector and multiple-RHS inputs using
+  the same linear-system shape contract as sampled MLFMM.
 
 ### Fixed
 - MLFMM radial lookup storage is cast from double-precision samples with a

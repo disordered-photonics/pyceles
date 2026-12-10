@@ -337,7 +337,12 @@ extern "C" __global__ void {name}(
 
 @dataclass
 class CuPyPairwiseCouplingOperator:
-    """Direct GPU pairwise coupling with linear radial lookup and exact adjoints."""
+    """Direct GPU pairwise coupling with linear radial lookup and exact adjoints.
+
+    Supplied radial storage must already match the compute precision. The
+    preparing caller certifies the physical interval for its actual queries
+    (full, selected particle centres, or separate receiving points).
+    """
 
     lmax: int
     k: complex
@@ -357,14 +362,23 @@ class CuPyPairwiseCouplingOperator:
     _pair_pcount_gpu: Any | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.radial_lut is not None:
-            require_linear_radial_lut(self.radial_lut)
         self.dtype = np.dtype(self.dtype)
         if self.dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
             raise TypeError(
                 "CuPy pairwise coupling supports only complex64 and complex128. "
                 f"Got {self.dtype!r}."
             )
+        if self.radial_lut is not None:
+            require_linear_radial_lut(self.radial_lut)
+            if self.radial_lut.lmax < self.lmax:
+                raise ValueError("CuPy radial table must cover the requested order.")
+            if self.radial_lut.k != complex(self.k):
+                raise ValueError("CuPy radial table wavenumber must match the coupling wavenumber.")
+            if self.radial_lut.dtype != self.dtype:
+                raise ValueError(
+                    "Prepare guarded radial storage in the requested native precision "
+                    "and certify its query interval before constructing the CuPy operator."
+                )
 
     @property
     def n_modes(self) -> int:

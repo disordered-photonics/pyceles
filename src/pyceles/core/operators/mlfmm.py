@@ -21,7 +21,7 @@ from pyceles.core.translation import (
     translation_block,
 )
 
-from .base import CouplingOperator
+from .base import CouplingOperator, _particle_states
 from .coupling_pairwise import PairwiseCouplingOperator
 from .mlfmm_directional import (
     MLFMMDirectionalGrid,
@@ -980,18 +980,6 @@ def _build_leaf_apply_groups(
     return tuple(groups)
 
 
-def _particle_states(x: np.ndarray, n_particles: int, source_order: int) -> np.ndarray:
-    """Normalize the linear-system vector or RHS matrix at the apply boundary."""
-    nm = n_modes(source_order)
-    values = np.asarray(x)
-    size = n_particles * nm
-    if values.ndim == 1 and values.shape == (size,):
-        return values.reshape(n_particles, nm, 1)
-    if values.ndim == 2 and values.shape[0] == size:
-        return values.reshape(n_particles, nm, values.shape[1])
-    raise ValueError(f"MLFMM apply expects ({size},) or ({size}, nrhs), got {values.shape}.")
-
-
 def _combine_near_far_outputs(
     y_near: np.ndarray, y_far: np.ndarray, *, out_dtype: np.dtype
 ) -> np.ndarray:
@@ -1528,6 +1516,11 @@ def apply_sampled_mlfmm(
     """Return separate near/far actions in the input's linear-system shape."""
     values = np.asarray(x)
     states = _particle_states(values, len(positions), operators.source_order)
+    if states.shape[-1] == 0:
+        return (
+            np.empty(values.shape, dtype=near_dtype),
+            np.empty(values.shape, dtype=np.complex128),
+        )
     y_near = _exact_leaf_near_apply(
         lmax=operators.source_order,
         k=k,

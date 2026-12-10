@@ -26,7 +26,7 @@ def test_selected_reception_rejects_nonrepresentable_outgoing_padding(backend):
         compute_dtype=np.complex64,
         accum_dtype=np.complex128,
     )
-    with pytest.raises(ValueError, match="includes padding"):
+    with pytest.raises(ValueError, match=r"includes padding|safely representable"):
         excitation.exciting_coefficients(np.array([0]), backend=backend, **kwargs)
     if backend == "numpy":
         # The close pair does not invalidate reception at the distant owner.

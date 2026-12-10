@@ -18,6 +18,18 @@ Array = np.ndarray
 COMPLEX128_DTYPE = np.dtype(np.complex128)
 
 
+def _particle_states(x: np.ndarray, n_particles: int, source_order: int) -> np.ndarray:
+    """Normalize the linear-system vector or RHS matrix at the apply boundary."""
+    nm = n_modes(source_order)
+    values = np.asarray(x)
+    size = n_particles * nm
+    if values.ndim == 1 and values.shape == (size,):
+        return values.reshape(n_particles, nm, 1)
+    if values.ndim == 2 and values.shape[0] == size:
+        return values.reshape(n_particles, nm, values.shape[1])
+    raise ValueError(f"Coupling apply expects ({size},) or ({size}, nrhs), got {values.shape}.")
+
+
 @runtime_checkable
 class CouplingOperator(Protocol):
     """Prepared many-body coupling operator `W`.
