@@ -549,7 +549,7 @@ def resolve_mlfmm_plan(
         [leaf.particle_indices.size for leaf in partition.leaves],
         dtype=np.int64,
     )
-    leaf_side_length = partition.leaves[0].side_length if partition.leaves else root_side_length
+    leaf_side_length = partition.leaf_side_length
     return MLFMMResolvedPlan(
         stage=select_mlfmm_stage(selected_depth),
         selected_depth=int(selected_depth),
@@ -1200,7 +1200,7 @@ def build_single_level_mlfmm_operators(
     """Prepare direct particle boundaries and sampled leaf-level translation."""
     if not partition.leaves:
         raise ValueError("single-level MLFMM requires at least one occupied leaf.")
-    half_size = float(partition.leaves[0].half_size)
+    half_size = 0.5 * partition.leaf_side_length
     order = (
         translation_order_rokhlin_like(
             particle_lmax=lmax,

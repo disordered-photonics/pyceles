@@ -56,6 +56,38 @@ def test_near_radial_bound_covers_opposite_cube_corners_without_far_extent(scale
     assert_allclose(bound, opposite_corners, rtol=4 * np.finfo(float).eps, atol=0)
     assert bound < np.linalg.norm(leaves[2].center - leaves[0].center)
 
+    # Relative integer geometry is unchanged even if rounded absolute centres
+    # cannot represent the leaf separation at a large origin.
+    origin = np.full(3, 2.0**50)
+    shifted = replace(
+        partition,
+        root_center=partition.root_center + origin,
+        leaves=tuple(replace(leaf, center=leaf.center + origin) for leaf in leaves),
+    )
+    assert leaf_near_distance_bound(shifted) == bound
+
+    # An isolated leaf or an axial neighbour must not force a corner-neighbour
+    # bound. Preserve the existing circumscribed-cube support formula.
+    isolated = replace(
+        partition,
+        leaves=(
+            leaves[0],
+            replace(leaves[1], grid_index=(2, 2, 2), center=np.full(3, 4 * scale)),
+            leaves[2],
+        ),
+        leaf_near_pairs=((0, 0), (1, 1), (2, 2)),
+    )
+    assert_allclose(leaf_near_distance_bound(isolated), 2 * scale * np.sqrt(3))
+    axial = replace(
+        partition,
+        leaves=(
+            leaves[0],
+            replace(leaves[1], grid_index=(1, 0, 0), center=np.array([2 * scale, 0, 0])),
+            leaves[2],
+        ),
+    )
+    assert_allclose(leaf_near_distance_bound(axial), 2 * scale * (1 + np.sqrt(3)))
+
 
 @pytest.mark.parametrize("compute_dtype", [np.complex64, np.complex128])
 def test_public_reception_prepares_radials_only_for_resolved_near_extent(

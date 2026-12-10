@@ -42,6 +42,11 @@ class MLFMMPartition:
         """Return the root cube side length."""
         return 2.0 * float(self.root_half_size)
 
+    @property
+    def leaf_side_length(self) -> float:
+        """Return the uniform leaf cube side length."""
+        return self.root_side_length / (1 << self.depth)
+
 
 def _validate_positions(positions: Array) -> Array:
     pts = np.asarray(positions, dtype=float)
@@ -223,12 +228,21 @@ def leaf_near_distance_bound(partition: MLFMMPartition) -> float:
     """
     if not partition.leaf_near_pairs:
         return 0.0
-    centres = np.asarray([leaf.center for leaf in partition.leaves], dtype=float)
-    half_sizes = np.asarray([leaf.half_size for leaf in partition.leaves], dtype=float)
-    pairs = np.asarray(partition.leaf_near_pairs, dtype=np.intp)
-    distances = np.linalg.norm(centres[pairs[:, 0]] - centres[pairs[:, 1]], axis=1)
-    support = np.sqrt(3) * (half_sizes[pairs[:, 0]] + half_sizes[pairs[:, 1]])
-    return float(np.max(distances + support))
+    # All leaves have one side length and near offsets have components in
+    # {-1, 0, 1}. Use integer offsets rather than subtracting absolute centres.
+    # The largest squared offset is at most three; stop as soon as it occurs.
+    coords = np.asarray([leaf.grid_index for leaf in partition.leaves], dtype=np.int64)
+    max_offset_squared = 0
+    pair_batch_size = 65536
+    for start in range(0, len(partition.leaf_near_pairs), pair_batch_size):
+        pairs = np.asarray(
+            partition.leaf_near_pairs[start : start + pair_batch_size], dtype=np.intp
+        )
+        offsets = coords[pairs[:, 0]] - coords[pairs[:, 1]]
+        max_offset_squared = max(max_offset_squared, int(np.max(np.sum(offsets * offsets, axis=1))))
+        if max_offset_squared == 3:
+            break
+    return float(partition.leaf_side_length * (np.sqrt(max_offset_squared) + np.sqrt(3.0)))
 
 
 __all__ = [
