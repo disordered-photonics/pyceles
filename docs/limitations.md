@@ -150,8 +150,15 @@ Dense/direct periodic validation can remain memory-sensitive on small GPUs. Even
   [performance.md](performance.md) for the numerical rationale and benchmarks.
 - The hierarchy is uniform-depth rather than adaptive.
 - Low-frequency/static stabilization and switching are out of scope for the current implementation.
-- CuPy MLFMM repeated apply reuses CPU-prepared hierarchy/build data and rebuilds device-resident state from compact host caches as needed.
-- `compute_dtype="complex64"` affects exact-near work, while sampled-far MLFMM interactions currently remain `complex128` on both NumPy and CuPy paths.
+- CuPy MLFMM uploads the CPU-prepared hierarchy and executes repeated actions
+  on device. Retaining the full compact host cache is optional; the default
+  retains only its summary. The full cache is not streamed during Krylov actions.
+- `compute_dtype="complex64"` affects exact-near work and the coupling result,
+  while sampled-far MLFMM interactions remain `complex128` on both NumPy and CuPy.
+- MLFMM's direct near translations still use radial interpolation. Setup checks
+  the physical and native-precision query domain. Extreme inputs may still
+  produce poorly scaled translation products or solver iterates, so choose the
+  radial spacing and compute precision for the intended configuration.
 
 ## GPU backend
 

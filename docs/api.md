@@ -46,9 +46,10 @@ direct-sum operators when the selected particle-T representation provides its
 forward and adjoint actions (including explicit dense blocks). Built-in
 spheroids and imported T matrices use the same explicit dense-block actions,
 including the exact conjugate transpose. Finite MLFMM
-coupling provides the same action on NumPy and CuPy; the CuPy multilevel reverse
-keeps its sampled hierarchy during an adjoint apply, while its exact-near reverse
-action reuses prepared device translation tables without a second dense cache.
+coupling exposes the Hermitian adjoint of its prepared approximate sampled
+operator on both NumPy and CuPy. The CuPy multilevel adjoint streams bounded
+reverse frontiers; its exact-near reverse action reuses prepared device
+translation tables without a second dense cache.
 Imported `TMatrixParticle` blocks are explicit dense groups, so their exact
 conjugate-transpose action is available even though their underlying geometry
 and internal fields are opaque. This algebraic capability should not be
@@ -77,6 +78,42 @@ support it. Native CuPy Krylov routines honor this policy; SciPy Krylov
 routines retain SciPy's own internal arithmetic. Periodic Ewald scalar lattice
 sums retain complex128 arithmetic for cancellation safety even when compact
 operator data use complex64.
+
+## Finite MLFMM configuration
+
+Select `coupling_backend="mlfmm"` for finite particle clusters. For explicit
+hierarchy and sampling controls, use `MLFMMOptions` from
+`pyceles.core.operators`:
+
+```python
+from pyceles import SimulationConfig
+from pyceles.core.operators import MLFMMOptions
+
+config = SimulationConfig(
+    operator_backend="cupy",
+    coupling_backend="mlfmm",
+    compute_dtype="complex64",
+    accum_dtype="complex128",
+    mlfmm_options=MLFMMOptions(max_leaf_particles=32),
+)
+```
+
+If `mlfmm_options=None`, NumPy uses an occupancy target of 8 and CuPy uses 32.
+An explicit `MLFMMOptions()` uses its own default of 8 on either backend.
+`max_depth=12` caps the uniform hierarchy; `leaf_size_radius_factor=4.0`
+constrains leaf size using the largest circumscribing radius. These constraints
+can prevent reaching the occupancy target. Resolved depths 0 and 1 use direct
+pairwise coupling, depth 2 uses one sampled level, and deeper trees use all
+active sampled levels. `accuracy_level=3`, `order_additive=2` and
+`angular_grid_factor=1.0` are the default angular controls. See
+[performance.md](performance.md#finite-cluster-mlfmm) for their numerical meaning.
+
+Finite pairwise and sampled coupling `apply` and `apply_adjoint` accept a
+linear-system vector or matrix with shape `(n_unknowns, nrhs)` on both
+backends, irrespective of the resolved MLFMM stage. This does not imply that
+every Krylov solver supports block iterations. Sampled-far MLFMM transport is
+always complex128; `compute_dtype` controls exact-near arithmetic and the
+coupling output precision.
 
 ## Particles
 

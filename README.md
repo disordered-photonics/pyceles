@@ -174,7 +174,8 @@ Reproducibility and performance programs are collected under `benchmarks/`:
 - `benchmarks/scaling/finite_pairwise_mlfmm.py` measures finite-cluster
   pairwise and MLFMM scaling. Its default ladder is `2**10` through `2**20`;
   use `--powers-of-two-range` or `--n-values` for a smaller run. Pairwise
-  coupling becomes memory-bound well before the largest MLFMM cases; the full
+  work grows quadratically with particle count and becomes memory-bound well
+  before the largest MLFMM cases; the full
   ladder is intended for a GPU with at least 8GB of memory.
 - `benchmarks/scaling/periodic_ewald_rayleigh.py` measures the two periodic
   scaling ladders with complete preflight and resumable JSON records.
@@ -188,11 +189,11 @@ policy, and scaling interpretation are in
 
 ## AI-assisted development
 
-OpenAI GPT-5.6 Luna was used for assistance with code implementation, refactoring,
-debugging, testing, and documentation editing. The physical formulations, validation
-criteria and benchmarking protocols are defined by the authors, who reviewed all
-generated changes and remain responsible for the software, its numerical results,
-and scientific claims.
+OpenAI GPT-5.6 Luna and GPT-6 Luna were used for assistance with code
+implementation, refactoring, debugging, testing, and documentation editing.
+The physical formulations, validation criteria, and benchmarking protocols are
+defined by the authors, who reviewed the generated changes and remain responsible
+for the software, its numerical results, and scientific claims.
 
 ## Acknowledgment and license
 

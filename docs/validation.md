@@ -57,6 +57,9 @@ The test suite covers, among other areas:
   translation coefficients;
 - Mie and layered-sphere particle operators;
 - direct pairwise and dense-operator consistency;
+- sampled MLFMM near/far ownership, direct leaf boundaries, spectral transfer,
+  complex-host forward/adjoint identities, radial query domains and bounded
+  CuPy traversal;
 - NumPy/CuPy agreement for selected operators and postprocessing;
 - translation, rotation, inversion-parity, particle-order, and reciprocity
   invariants;
@@ -95,8 +98,8 @@ python benchmarks/scaling/periodic_ewald_rayleigh.py \
 ```
 
 These are measurements, not fixed performance guarantees. Record the backend,
-precision, solver, geometry, and postprocessing settings with any result that
-will be compared across machines.
+precision, solver, geometry, resolved hierarchy and angular orders, and
+postprocessing settings with any result that will be compared across machines.
 
 For a loader-only check of a standard dense T-matrix file:
 

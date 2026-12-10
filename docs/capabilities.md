@@ -193,11 +193,12 @@ dense cache.
 ## MLFMM scope
 
 The current MLFMM backend is a high-frequency, matrix-free coupling path for
-larger sphere clusters. It keeps exact near interactions on the resolved leaf
-partition and accelerates well-separated far interactions through single-level
-or multilevel directional operators. On the CuPy path, hierarchy preparation
-still comes from the validated CPU reference plan while repeated applies run on
-device.
+finite particle clusters with canonical SVWF coefficients. It keeps direct
+near interactions on the resolved leaf partition and accelerates well-separated
+far interactions through sampled directional operators. Shallow plans use direct
+pairwise coupling. Both backends share the geometry and direct particle
+emission/reception formulation; CuPy streams bounded directional frontiers on
+device. See [the configuration guide](api.md#finite-mlfmm-configuration).
 
 See [performance.md](performance.md) for precision and runtime notes, and
 [limitations.md](limitations.md) for current MLFMM boundaries.

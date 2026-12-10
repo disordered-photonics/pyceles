@@ -93,7 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accuracy setting. The additive order shift remains independent.
 - MLFMM emits and receives particle coefficients directly on leaf angular
   grids on NumPy and CuPy, including depth two, adjoints and higher-degree
-  regular reception. Unused leaf modal translations and transforms are removed.
+  regular reception. Shared radiation patterns use normalized angular
+  recurrences; unused leaf modal translations and transforms are removed.
 - CuPy MLFMM streamed traversal avoids excessive frontier fragmentation in
   deep hierarchies.
 - MLFMM angular transfers use compact real Fourier/polar factors with shared
@@ -154,11 +155,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rectangular radial-table extensions preserve the supplied interpolation
   policy. Finite CuPy preparation consistently rejects nearest-neighbour
   tables instead of evaluating them with linear lookup.
-- CuPy MLFMM accepts noncontiguous input vectors and multiple right-hand sides
-  for forward and adjoint actions.
+- Finite pairwise and sampled MLFMM coupling preserve vector and RHS-matrix
+  shapes, including empty RHS matrices. CuPy MLFMM accepts noncontiguous input.
 - GPU pairwise and MLFMM coupling pack radial LUT rows at the kernel order,
-  including when a higher-order table is reused. Workspace-free resident
-  MLFMM traversal retains each computed outgoing level.
+  including when a higher-order table is reused.
 - Periodic Ewald preparation qualifies the requested order and regular self
   images, preserves coordinate-unit scaling in probes and coplanar routing,
   and balances reciprocal factorial coefficients and dimensional powers.
@@ -176,10 +176,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Axial Bessel cones follow the requested backward direction.
 - The Rayleigh/Wood diagnostic now classifies exact grazing orders as `at`
   despite the square-root roundoff floor in their computed clearance.
-- CuPy MLFMM leaf translations use normalized angular recurrences with
-  coefficients prepared once, avoiding high-degree polynomial cancellation.
-- CuPy MLFMM reports oversized static leaf-aggregation tables before CUDA
-  compilation, including the required and available shared-memory sizes.
 
 - Preserve weakly evanescent diffraction orders near grazing and their outgoing
   attenuation across length units. Enumeration and warning tolerances no longer

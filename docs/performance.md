@@ -97,25 +97,22 @@ larger leaves, a shallower depth, or pairwise coupling. Depth changes and retrie
 remain explicit choices; low-frequency stabilization is not implemented.
 
 The sampled-far boundary uses a unitary two-channel polarization basis on both
-backends. This is internal: particle coefficients and the public operator
-interface retain their canonical layout. CuPy prepares the circular boundary
-factors in grouped device layouts, avoiding repeated submatrix gathers and
-full-table conjugation during sampled-far actions. The change primarily helps
-large/deep hierarchies; small configurations can remain dominated by setup,
-exact-near work, or solver overhead.
-
-The implementation keeps sampled-far interactions in the numerically safer
-precision used by the directional translations. CuPy exact-near evaluation is
-batched so that temporary dense mode blocks do not grow into an unbounded
-`O(N^2)` allocation. The finite MLFMM operator exposes an exact adjoint on both
-backends, including the reverse sampled-far traversal needed by LSQR.
+backends. This is internal: particle coefficients retain their canonical SVWF
+layout. Each leaf grid has a shared particle radiation-pattern basis; occupied
+leaves are grouped by particle count. NumPy tiles phase evaluation and CuPy
+uses direct emission and reception kernels, without storing a particle-by-angle
+phase table or intermediate box-centred modal coefficients. The exact-near
+CuPy kernel evaluates translations on the fly without forming dense pair blocks.
+Sampled-far transport and its adjoint use complex128 on both backends, regardless
+of the exact-near compute precision. The adjoint is the Hermitian adjoint of the
+prepared sampled operator, not of an independently evaluated pairwise operator.
 
 ## Public phase profilers
 
 `benchmarks/profiling/finite_phases.py` profiles one finite-cluster run and writes
 a `profile_summary.json` containing preparation, solver, far-field, and
 near-field phases. Its default reference case is the 500-sphere
-the `examples/sphere_parameters.txt` geometry with `lmax=3`, wavelength 550, a
+`examples/sphere_parameters.txt` geometry with `lmax=3`, wavelength 550, a
 Gaussian beam of width 2000, TE polarization, and `rtol=1e-4`.
 
 The most relevant finite options are:
@@ -174,21 +171,18 @@ python benchmarks/scaling/finite_pairwise_mlfmm.py \
 ```
 
 Use a shorter range or `--n-values` for a smoke test. Its default MLFMM leaf
-size is 32 particles; lower-level hierarchy and accuracy controls remain
-available when the default is not appropriate. Pairwise coupling becomes
-memory-bound well before the largest MLFMM cases.
+occupancy target is 32 particles; hierarchy and accuracy controls remain
+available when the default is not appropriate. Direct pairwise evaluation has
+quadratic work even without a dense pair-block cache.
 
-`MLFMMOptions.accuracy_level` is a positive ordinal setting, not a requested
-number of correct digits. A linear heuristic maps it to a small-box minimum
-order, `max(3, ceil(5.5 * accuracy_level - 3.9))`, while the size-dependent
-order growth handles larger boxes. `order_additive` adds a fixed integer offset
-to that same estimated order. The two settings shape one truncation rather than
-provide independent error controls, and different pairs can resolve to the
-same per-level orders. Both affect work and storage; neither guarantees a
-particular operator error or removes high-order representability and GPU
-resource limits. Check action convergence against the resolved orders
-separately from iterative-solver tolerance: a smaller residual cannot remove
-the sampled operator's error.
+`MLFMMOptions.accuracy_level` sets a small-box minimum translation order using
+the linear heuristic `max(3, ceil(5.5 * accuracy_level - 3.9))`. Larger boxes
+use a size-dependent excess-bandwidth estimate. `order_additive` shifts the
+same cutoff, so the two settings can overlap and different pairs can resolve to
+the same per-level orders. `angular_grid_factor` separately refines directional
+sampling. These controls affect the prepared operator and its cost, while the
+solver tolerance controls iteration stopping. Compare actions or observables
+with a reference on the configurations of interest when choosing them.
 
 MLFMM emits particle radiation patterns directly on each leaf's angular grid
 and receives the incoming spectrum at the particles. Within sampled-far
@@ -213,9 +207,12 @@ real factors. The upward interpolation uses the full source grid but cannot
 recover unresolved angular content; centre-shift phases can add such content.
 Depth two needs no interlevel transfer. `angular_grid_factor` refines angular
 sampling independently of the Hankel cutoff (default 1), increasing directional
-storage and work throughout the hierarchy. CuPy streams directional states
-within its memory budget and accounts for the intermediate arrays. Compare full
-actions and observables against a reference when selecting accuracy settings.
+storage and work throughout the hierarchy. NumPy retains the outgoing hierarchy
+and consumes it during a rolling incoming descent. CuPy processes bounded
+frontiers, reserving part of the incoming budget for deeper levels rather than
+allowing intermediate levels to starve the leaves. Its reverse traversal has a
+separate source-frontier policy. Compare full actions and observables against
+a reference when selecting accuracy settings.
 
 ### Radial lookup accuracy
 
@@ -236,7 +233,15 @@ from the sampled-far cutoff and angular grid when diagnosing coupling error.
 Short separations and high radial degrees may need a finer table even when
 the wavelength is well sampled.
 
-The outgoing table and its representable-radius guard are prepared together.
+Outgoing radial samples are evaluated in complex128 at setup. Sampled MLFMM
+keeps a wide reference table and derives guarded native-precision storage for
+exact-near CuPy execution. The per-degree guards are preserved when changing
+storage precision or extending a table on its existing grid. MLFMM validates
+the exact-near query domain during preparation on both backends, and finite
+CuPy pairwise preparation checks native radius and index representability. If a
+query is outside this supported range, refine the radial spacing or use higher
+compute precision as appropriate.
+
 Regular spherical Bessel samples are generated only when a regular translation
 requests them. This avoids storing a second radial family for ordinary outgoing
 coupling. These regular samples include the analytic origin; the outgoing
