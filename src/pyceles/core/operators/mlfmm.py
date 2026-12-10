@@ -143,8 +143,6 @@ class MLFMMLevelOperators:
 
     level: int
     coords: np.ndarray
-    centers: np.ndarray
-    parent_indices: np.ndarray
     translator_order: int
     grid_order: int
     grid: MLFMMDirectionalGrid
@@ -643,20 +641,6 @@ def _leaf_coordinates(partition: MLFMMPartition) -> np.ndarray:
         coords.append(leaf.grid_index)
         previous = leaf.grid_index
     return np.asarray(coords, dtype=np.int64).reshape(-1, 3)
-
-
-def _coords_to_centers(
-    coords: np.ndarray,
-    *,
-    root_center: np.ndarray,
-    root_half_size: float,
-    level: int,
-) -> np.ndarray:
-    """Map integer box coordinates at one level to physical centers."""
-
-    mins = np.asarray(root_center, dtype=float) - float(root_half_size)
-    cell_size = (2.0 * float(root_half_size)) / float(1 << int(level))
-    return mins[None, :] + (np.asarray(coords, dtype=float) + 0.5) * cell_size
 
 
 def _coords_far_offset_batches(
@@ -1459,11 +1443,13 @@ def build_multilevel_mlfmm_operators(
         np.zeros((0, 3), dtype=np.int64) for _ in range(leaf_level + 1)
     ]
     coords_by_level[leaf_level] = _leaf_coordinates(partition)
-    for level in range(leaf_level - 1, -1, -1):
-        coords_by_level[level] = np.asarray(
-            sorted({tuple((coord // 2).tolist()) for coord in coords_by_level[level + 1]}),
-            dtype=np.int64,
-        ).reshape(-1, 3)
+    parents_by_level = [np.empty(0, dtype=np.int64) for _ in coords_by_level]
+    for child_level in range(leaf_level, 0, -1):
+        # Unique parent coordinates are lexicographically ordered. The inverse
+        # map gives each child's parent row in that same canonical ordering.
+        parents, inverse = np.unique(coords_by_level[child_level] // 2, axis=0, return_inverse=True)
+        coords_by_level[child_level - 1] = parents
+        parents_by_level[child_level] = inverse.reshape(-1)
 
     near_neighbors_by_level: list[tuple[np.ndarray, np.ndarray]] = []
     for level in range(len(coords_by_level)):
@@ -1480,20 +1466,7 @@ def build_multilevel_mlfmm_operators(
         if level_progress is not None:
             level_progress.set_postfix_str(f"L{level}: topology", refresh=True)
         coords = coords_by_level[level]
-        if level == 0:
-            parent_indices = np.full((coords.shape[0],), -1, dtype=np.int64)
-        else:
-            parent_lookup = {
-                tuple(int(v) for v in coords_by_level[level - 1][idx]): idx
-                for idx in range(coords_by_level[level - 1].shape[0])
-            }
-            parent_indices = np.asarray(
-                [
-                    parent_lookup[(int(coord[0] // 2), int(coord[1] // 2), int(coord[2] // 2))]
-                    for coord in coords
-                ],
-                dtype=np.int64,
-            )
+        parent_indices = parents_by_level[level]
         half_size = float(partition.root_half_size) / float(1 << level)
         active = hf_start_level <= level <= hf_end_level
         if active:
@@ -1559,13 +1532,6 @@ def build_multilevel_mlfmm_operators(
             MLFMMLevelOperators(
                 level=level,
                 coords=coords,
-                centers=_coords_to_centers(
-                    coords,
-                    root_center=np.asarray(partition.root_center, dtype=float),
-                    root_half_size=float(partition.root_half_size),
-                    level=level,
-                ),
-                parent_indices=parent_indices,
                 translator_order=int(level_order),
                 grid_order=level_grid_order,
                 grid=grid,
@@ -1587,7 +1553,7 @@ def build_multilevel_mlfmm_operators(
         grouped: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
         # Child ids are enumerated in coordinate order. A fixed octant shift
         # preserves that order for parent ids and assigns each child once.
-        for child_idx, parent_idx in enumerate(child.parent_indices):
+        for child_idx, parent_idx in enumerate(parents_by_level[child_level]):
             shift = (
                 int(child.coords[child_idx, 0] - 2 * parent.coords[int(parent_idx), 0]),
                 int(child.coords[child_idx, 1] - 2 * parent.coords[int(parent_idx), 1]),
@@ -1603,11 +1569,11 @@ def build_multilevel_mlfmm_operators(
         }
         phase_up: dict[tuple[int, int, int], np.ndarray] = {}
         phase_down: dict[tuple[int, int, int], np.ndarray] = {}
-        for shift, (child_indices, parent_indices) in batches.items():
-            up_delta = np.asarray(
-                parent.centers[int(parent_indices[0])] - child.centers[int(child_indices[0])],
-                dtype=float,
-            )
+        child_half_size = partition.root_half_size / (1 << child_level)
+        for shift in batches:
+            # Parent minus child centre, from the exact integer octant.
+            # Do not subtract two large absolute physical coordinates.
+            up_delta = (1 - 2 * np.asarray(shift, dtype=float)) * child_half_size
             phase_up[shift] = np.asarray(
                 np.exp(1j * complex(k) * (parent.grid.directions @ up_delta)),
                 dtype=out_dtype,

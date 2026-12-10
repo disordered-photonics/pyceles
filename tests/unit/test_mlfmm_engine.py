@@ -1086,6 +1086,12 @@ def test_directional_receive_adjoint_factors_match_canonical_basis() -> None:
     np.testing.assert_array_equal(transforms.Fph_adj, transforms.Fph.conj().T)
 
 
+def _relative_box_center(operators, level, idx):
+    # Independent centre formula relative to the root's lower corner.
+    side = operators.partition.root_side_length / (1 << level.level)
+    return (level.coords[idx] + 0.5) * side
+
+
 @pytest.mark.reference
 def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_operators) -> None:
     operators, lmax, k = transfer_operators
@@ -1124,7 +1130,9 @@ def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_opera
     )
 
     delta = np.asarray(
-        parent_level.centers[parent_idx] - child_level.centers[child_idx], dtype=float
+        _relative_box_center(operators, parent_level, parent_idx)
+        - _relative_box_center(operators, child_level, child_idx),
+        dtype=float,
     )
     exact_parent_state = translate_coefficients(
         source_state,
@@ -1191,7 +1199,9 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_ope
     )
 
     delta = np.asarray(
-        child_level.centers[child_idx] - parent_level.centers[parent_idx], dtype=float
+        _relative_box_center(operators, child_level, child_idx)
+        - _relative_box_center(operators, parent_level, parent_idx),
+        dtype=float,
     )
     exact_child_state = translate_coefficients(
         source_state,
@@ -1205,3 +1215,27 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_ope
         exact_child_state
     )
     assert rel < 1e-10
+
+
+def test_transfer_phases_do_not_depend_on_absolute_root_position() -> None:
+    # Integer positions remain exactly representable after translation. The
+    # padded cube side is not representable at the translated origin, however.
+    positions = np.array([[-32, -32, -32], [32, 32, 32], [9, -9, 25]], dtype=float)
+    translated = positions + float(2**40)
+    operators = []
+    for points in (positions, translated):
+        partition = build_uniform_mlfmm_partition(
+            points, particle_circumscribing_radii=np.ones(len(points)), depth=3
+        )
+        operators.append(
+            build_multilevel_mlfmm_operators(
+                lmax=1, k=0.1 + 0.01j, positions=points, partition=partition, translator_order=4
+            )
+        )
+    for a, b in zip(operators[0].transfers, operators[1].transfers, strict=True):
+        assert a.batches_by_shift.keys() == b.batches_by_shift.keys()
+        for shift in a.batches_by_shift:
+            np.testing.assert_array_equal(a.phase_up_by_shift[shift], b.phase_up_by_shift[shift])
+            np.testing.assert_array_equal(
+                a.phase_down_by_shift[shift], b.phase_down_by_shift[shift]
+            )
