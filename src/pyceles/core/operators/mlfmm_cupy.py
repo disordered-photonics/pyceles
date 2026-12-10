@@ -38,6 +38,7 @@ from .mlfmm import (
     MLFMMLeafApplyGroup,
     MLFMMMultilevelOperators,
     MLFMMSingleLevelOperators,
+    _validate_sampled_stage,
 )
 from .mlfmm_directional import (
     _SAMPLED_DIRECTIONAL_CHANNELS,
@@ -350,6 +351,11 @@ class CuPyMLFMMPreparedData:
     near_pairs: CuPyMLFMMNearPairData
     single_level: CuPyMLFMMSingleLevelData | None = None
     multilevel: CuPyMLFMMMultilevelData | None = None
+
+    def __post_init__(self) -> None:
+        _validate_sampled_stage(
+            self.stage, single_level=self.single_level, multilevel=self.multilevel
+        )
 
 
 @dataclass
@@ -5332,11 +5338,9 @@ def prepare_mlfmm_cupy_data(
             f"Got {near_dtype!r}."
         )
     stage = str(host_cache.stage)
-    if stage not in {"single_level", "multilevel"}:
-        raise ValueError(
-            "CuPy MLFMM preparation requires a non-direct MLFMM stage. "
-            f"Resolved stage is {stage!r}."
-        )
+    _validate_sampled_stage(
+        stage, single_level=host_cache.single_level, multilevel=host_cache.multilevel
+    )
 
     partition_data = _partition_from_host_cache(host_cache)
     cupy, _ = import_cupy()
@@ -5346,14 +5350,12 @@ def prepare_mlfmm_cupy_data(
     single_level_data: CuPyMLFMMSingleLevelData | None = None
     multilevel_data: CuPyMLFMMMultilevelData | None = None
     if stage == "single_level":
-        if host_cache.single_level is None:
-            raise ValueError("single_level stage was selected but no single-level operators exist.")
+        assert host_cache.single_level is not None
         single_level_data = _upload_single_level(
             host_cache.single_level, partition_data, k=host_cache.k, cupy=cupy
         )
     else:
-        if host_cache.multilevel is None:
-            raise ValueError("multilevel stage was selected but no multilevel operators exist.")
+        assert host_cache.multilevel is not None
         multilevel_data = _upload_multilevel(
             host_cache.multilevel, partition_data, k=host_cache.k, cupy=cupy
         )

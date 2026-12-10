@@ -183,6 +183,18 @@ class MLFMMMultilevelOperators:
     leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
 
 
+def _validate_sampled_stage(
+    stage: str, *, single_level: object | None, multilevel: object | None
+) -> None:
+    """Require exactly the sampled representation selected by the stage."""
+    if stage not in {"single_level", "multilevel"}:
+        raise ValueError(f"Expected a sampled MLFMM stage, got {stage!r}.")
+    if (single_level is not None) != (stage == "single_level") or (multilevel is not None) != (
+        stage == "multilevel"
+    ):
+        raise ValueError(f"MLFMM stage {stage!r} requires exactly its matching sampled payload.")
+
+
 @dataclass
 class MLFMMCouplingOperator:
     """Prepared NumPy MLFMM coupling operator with structured stage metadata.
@@ -210,12 +222,9 @@ class MLFMMCouplingOperator:
     _exact_block_cache: dict[tuple[int, int], np.ndarray] | None = None
 
     def __post_init__(self) -> None:
-        if self.resolved_plan.stage == "single_level" and self.single_level is None:
-            raise ValueError("single_level operators are required for single-level MLFMM coupling.")
-        if self.resolved_plan.stage == "multilevel" and self.multilevel is None:
-            raise ValueError("multilevel operators are required for multilevel MLFMM coupling.")
-        if self.resolved_plan.stage == "direct":
-            raise ValueError("MLFMMCouplingOperator is not used for the direct stage.")
+        _validate_sampled_stage(
+            self.resolved_plan.stage, single_level=self.single_level, multilevel=self.multilevel
+        )
         if self.cache_translation_blocks and self._exact_block_cache is None:
             self._exact_block_cache = {}
 

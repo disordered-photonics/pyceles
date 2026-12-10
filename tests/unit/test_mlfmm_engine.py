@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import pairwise
 
 import numpy as np
@@ -1357,3 +1358,47 @@ def test_far_schedule_preparation_preserves_canonical_pair_order() -> None:
     assert list(actual) == list(expected)
     for offset, pairs in expected.items():
         np.testing.assert_array_equal(np.column_stack(actual[offset]), pairs)
+
+
+def test_sampled_stage_must_match_its_only_prepared_payload(monkeypatch) -> None:
+    import pyceles.core.operators.mlfmm_cupy as runtime
+
+    positions, radii, k = _adjoint_hierarchy_fixture()
+    couplings = []
+    for depth in (2, 3):
+        coupling = prepare_mlfmm_coupling(
+            lmax=1,
+            k=k,
+            positions=positions,
+            particle_circumscribing_radii=radii,
+            radial_lut_dr=5.0,
+            options=MLFMMOptions(
+                max_leaf_particles=1, max_depth=depth, accuracy_level=1, order_additive=0
+            ),
+        )
+        assert isinstance(coupling, MLFMMCouplingOperator)
+        assert coupling.resolved_plan.selected_depth == depth
+        couplings.append(coupling)
+    single, multi = couplings[0].single_level, couplings[1].multilevel
+    assert single is not None and multi is not None
+    for coupling in couplings:
+        with pytest.raises(ValueError, match="matching sampled payload"):
+            replace(coupling, single_level=single, multilevel=multi)
+        with pytest.raises(ValueError, match="matching sampled payload"):
+            replace(coupling, single_level=None, multilevel=None)
+
+    caches = [build_mlfmm_cupy_host_cache(coupling) for coupling in couplings]
+    single_cache, multi_cache = caches[0].single_level, caches[1].multilevel
+    assert single_cache is not None and multi_cache is not None
+
+    def unexpected_upload(*args, **kwargs):
+        raise AssertionError("Contradictory stage reached device preparation")
+
+    monkeypatch.setattr(runtime, "_partition_from_host_cache", unexpected_upload)
+    for cache in caches:
+        for invalid in (
+            replace(cache, single_level=single_cache, multilevel=multi_cache),
+            replace(cache, single_level=None, multilevel=None),
+        ):
+            with pytest.raises(ValueError, match="matching sampled payload"):
+                runtime.prepare_mlfmm_cupy_data(invalid)
