@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 ### Added
 - Time-averaged optical force and torque on selected particles, with reusable
   preparation, torque origins and explicit SI conversion. Finite pairwise/MLFMM
