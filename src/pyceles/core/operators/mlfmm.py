@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import pairwise
 from time import perf_counter
 from typing import Literal
 
@@ -894,10 +895,11 @@ def _sampled_memory_diagnostics(
     plan_summary: dict[str, int | float | str],
     operators: MLFMMSingleLevelOperators | MLFMMMultilevelOperators,
 ) -> dict[str, object]:
-    """Report direct-boundary storage and full NumPy hierarchy state sizes.
+    """Report prepared storage and the resident traversal's directional payload.
 
     Workspace figures describe one RHS and exclude transient array-library
-    contractions. They are representation estimates, not process-wide peaks.
+    contractions, gathered rows and particle output. They are representation
+    estimates, not process-wide peaks.
     """
     grids: tuple[MLFMMDirectionalGrid, ...]
     batches: tuple[dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]], ...]
@@ -917,10 +919,24 @@ def _sampled_memory_diagnostics(
         sizes = tuple(len(level.coords) for level in operators.levels)
         transfers = operators.transfers
         stage = "multilevel"
-    directional_bytes = sum(
+    level_bytes = tuple(
         size * 2 * len(grid.directions) * np.dtype(far_dtype).itemsize
         for size, grid in zip(sizes, grids, strict=True)
     )
+    if isinstance(operators, MLFMMMultilevelOperators):
+        level_bytes = level_bytes[operators.hf_start_level : operators.leaf_level + 1]
+    # The outgoing hierarchy is complete at the first M2L. On descent,
+    # already consumed outgoing levels are released and only the old and
+    # new incoming level coexist during the downward transfer.
+    outgoing_bytes = sum(level_bytes)
+    remaining_outgoing = outgoing_bytes
+    incoming_peak = level_bytes[0]
+    directional_peak = remaining_outgoing + incoming_peak
+    for parent_bytes, child_bytes in pairwise(level_bytes):
+        remaining_outgoing -= parent_bytes
+        incoming_pair_bytes = parent_bytes + child_bytes
+        incoming_peak = max(incoming_peak, incoming_pair_bytes)
+        directional_peak = max(directional_peak, remaining_outgoing + incoming_pair_bytes)
     transfer_bytes = _transfer_schedule_nbytes(transfers)
     return {
         "stage": stage,
@@ -935,9 +951,9 @@ def _sampled_memory_diagnostics(
             "near_total_bytes_estimate": int(
                 n_particles * n_modes(lmax) * np.dtype(near_dtype).itemsize
             ),
-            "outgoing_hierarchy_bytes": int(directional_bytes),
-            "incoming_hierarchy_bytes": int(directional_bytes),
-            "full_far_hierarchy_bytes": int(2 * directional_bytes),
+            "outgoing_hierarchy_bytes": int(outgoing_bytes),
+            "incoming_adjacent_levels_peak_bytes": int(incoming_peak),
+            "resident_directional_peak_bytes_estimate": int(directional_peak),
         },
         "prepared_bytes": {
             "particle_basis_bytes": int(operators.particle_basis.nbytes),

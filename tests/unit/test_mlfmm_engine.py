@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from itertools import pairwise
+
 import numpy as np
 import pytest
 
@@ -1056,6 +1058,21 @@ def test_mlfmm_coupling_hierarchy_diagnostics_align_with_cupy_vocabulary() -> No
     assert level_rows[-1]["n_boxes"] == int(multilevel.levels[-1].coords.shape[0])
 
     memory = coupling.memory_diagnostics()
+    workspace = memory["workspace_bytes"]
+    assert isinstance(workspace, dict)
+    active = multilevel.levels[multilevel.hf_start_level :]
+    level_bytes = [len(level.coords) * 2 * len(level.grid.directions) * 16 for level in active]
+    assert workspace["outgoing_hierarchy_bytes"] == sum(level_bytes)
+    assert workspace["incoming_adjacent_levels_peak_bytes"] == max(
+        level_bytes[0], *(a + b for a, b in pairwise(level_bytes))
+    )
+    assert workspace["resident_directional_peak_bytes_estimate"] == max(
+        sum(level_bytes) + level_bytes[0],
+        *(
+            sum(level_bytes[i:]) + level_bytes[i - 1] + level_bytes[i]
+            for i in range(1, len(level_bytes))
+        ),
+    )
     prepared = memory["prepared_bytes"]
     assert isinstance(prepared, dict)
     assert prepared["particle_basis_bytes"] == multilevel.particle_basis.nbytes
