@@ -392,7 +392,8 @@ class CuPyPairwiseCouplingOperator:
     def real_dtype(self) -> np.dtype:
         return np.dtype(np.float32 if self.dtype == np.dtype(np.complex64) else np.float64)
 
-    def _raw_kernel_resources(self, radial_lut: RadialLUT, *, rhs_tile_size: int = 1):
+    def _raw_kernel_table_args(self, radial_lut: RadialLUT) -> tuple[Any, ...]:
+        """Prepare geometry and tables in the shared native argument order."""
         cupy, _ = import_cupy()
         real_dtype = self.real_dtype
         if self._positions_gpu is None:
@@ -423,10 +424,11 @@ class CuPyPairwiseCouplingOperator:
             self._pair_pmin_gpu = cupy.asarray(pair_pmin.reshape(-1))
             self._pair_pcount_gpu = cupy.asarray(pair_pcount.reshape(-1))
         return (
-            _source_parallel_kernel(self.lmax, self.dtype.str, False, rhs_tile_size),
             self._positions_gpu,
             self._lut_re_gpu,
             self._lut_im_gpu,
+            real_dtype.type(radial_lut._inv_dr),
+            np.int32(radial_lut._last_index),
             self._plm_coeff_gpu,
             self._compact_re_ab_gpu,
             self._compact_im_ab_gpu,
@@ -496,19 +498,7 @@ class CuPyPairwiseCouplingOperator:
             radial_lut = self.radial_lut
             if radial_lut is None:
                 raise ValueError("Multi-particle CuPy coupling requires a radial LUT.")
-            (
-                _forward_kernel,
-                positions,
-                lut_re,
-                lut_im,
-                plm_coeff,
-                re_ab,
-                im_ab,
-                mode_m,
-                pair_offset,
-                pair_pmin,
-                pair_pcount,
-            ) = self._raw_kernel_resources(radial_lut, rhs_tile_size=rhs_tile)
+            table_args = self._raw_kernel_table_args(radial_lut)
             kernel = (
                 _source_parallel_kernel(self.lmax, self.dtype.str, adjoint, rhs_tile)
                 if targets is None and output_dtype == self.dtype
@@ -523,25 +513,13 @@ class CuPyPairwiseCouplingOperator:
             )
             blocks_x, threads, grid_y, grid_z = self._launch_config(nrhs, n_targets)
             target_args = () if targets is None else (np.int32(n_targets), cupy.asarray(targets))
-            inv_dr = self.real_dtype.type(radial_lut._inv_dr)
             kernel(
                 (blocks_x, grid_y, grid_z),
                 (threads,),
                 (
                     np.int32(self.n_particles),
                     np.int32(nrhs),
-                    positions,
-                    lut_re,
-                    lut_im,
-                    inv_dr,
-                    np.int32(radial_lut._last_index),
-                    plm_coeff,
-                    re_ab,
-                    im_ab,
-                    mode_m,
-                    pair_offset,
-                    pair_pmin,
-                    pair_pcount,
+                    *table_args,
                     arr.reshape(-1),
                     *target_args,
                     output.reshape(-1),
@@ -585,7 +563,7 @@ class CuPyPairwiseCouplingOperator:
         if self.n_particles and len(points) and nrhs:
             if self.radial_lut is None:
                 raise ValueError("Point reception requires a radial LUT")
-            resources = self._raw_kernel_resources(self.radial_lut)
+            table_args = self._raw_kernel_table_args(self.radial_lut)
             rhs_tile = 1 if nrhs == 1 else min(4, nrhs)
             kernel = _source_parallel_kernel(
                 self.lmax,
@@ -601,10 +579,7 @@ class CuPyPairwiseCouplingOperator:
                 (
                     np.int32(self.n_particles),
                     np.int32(nrhs),
-                    *resources[1:4],
-                    self.real_dtype.type(self.radial_lut._inv_dr),
-                    np.int32(self.radial_lut._last_index),
-                    *resources[4:],
+                    *table_args,
                     arr.reshape(-1),
                     np.int32(len(points)),
                     cupy.asarray(np.ascontiguousarray(points, dtype=np.float64).reshape(-1)),

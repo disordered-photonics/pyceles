@@ -1661,3 +1661,38 @@ def test_mlfmm_near_far_combination_owns_output_and_keeps_wide_sum(out_dtype, ne
     far.fill(0)
     near.fill(0)
     np.testing.assert_array_equal(asnumpy(result).reshape(-1), expected)
+
+
+@pytest.mark.parametrize("action", ["forward", "adjoint", "rows", "points"])
+def test_pairwise_prepares_only_the_requested_kernel(cupy_runtime, monkeypatch, action):
+    from pyceles.core.operators import coupling_pairwise_cupy as device
+
+    cupy, _ = cupy_runtime
+    positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    lut = RadialLUT(1, 1.3, 2.0, 0.01, dtype=np.complex64)
+    operator = CuPyPairwiseCouplingOperator(1, 1.3, positions, None, lut, np.dtype(np.complex64))
+    values = cupy.ones((2 * n_modes(1), 2), dtype=cupy.complex64)
+    original = device._source_parallel_kernel
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(device, "_source_parallel_kernel", record)
+    result: Any
+    if action == "forward":
+        result = operator.apply(values)
+    elif action == "adjoint":
+        result = operator.apply_adjoint(values)
+    elif action == "rows":
+        result = operator.apply_rows(values, np.array([1, 0]), accum_dtype=np.dtype(np.complex128))
+    else:
+        result = operator._apply_points_gpu(
+            values,
+            np.array([[0.5, 1.0, 0.0], [0.5, -1.0, 0.0]]),
+            accum_dtype=np.dtype(np.complex128),
+        )
+    assert len(calls) == 1
+    assert result.shape == values.shape
+    assert bool(cupy.all(cupy.isfinite(result)))
