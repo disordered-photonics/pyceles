@@ -1319,3 +1319,41 @@ def test_exact_near_blocks_share_pair_ownership_and_cache(monkeypatch) -> None:
         reference = (dense.conj().T if adjoint else dense) @ x.reshape(-1, 2)
         np.testing.assert_allclose(actual, reference.reshape(x.shape), atol=1e-12)
     assert len(calls) == len(expected)
+
+
+def test_far_schedule_preparation_preserves_canonical_pair_order() -> None:
+    from pyceles.core.operators.mlfmm import (
+        _build_multilevel_far_offset_batches,
+        _coords_near_neighbors,
+    )
+
+    rng = np.random.default_rng(42)
+    coords = np.unique(rng.integers(0, 8, size=(100, 3)), axis=0)
+    parents, parent_indices = np.unique(coords // 2, axis=0, return_inverse=True)
+    parent_indices = parent_indices.reshape(-1)
+    children = [np.flatnonzero(parent_indices == i).tolist() for i in range(len(parents))]
+    near = _coords_near_neighbors(coords)
+    for dst in range(len(coords)):
+        np.testing.assert_array_equal(
+            near[1][near[0][dst] : near[0][dst + 1]],
+            np.flatnonzero(np.max(np.abs(coords - coords[dst]), axis=1) <= 1),
+        )
+    expected: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+    for dst, dst_coord in enumerate(coords):
+        for src, src_coord in enumerate(coords):
+            delta = dst_coord - src_coord
+            if np.max(np.abs(delta)) <= 1:
+                continue
+            if np.max(np.abs(dst_coord // 2 - src_coord // 2)) <= 1:
+                offset = (int(delta[0]), int(delta[1]), int(delta[2]))
+                expected.setdefault(offset, []).append((src, dst))
+    actual = _build_multilevel_far_offset_batches(
+        coords=coords,
+        parent_indices=parent_indices,
+        near_neighbors=near,
+        parent_near_neighbors=_coords_near_neighbors(parents),
+        children_by_parent=children,
+    )
+    assert list(actual) == list(expected)
+    for offset, pairs in expected.items():
+        np.testing.assert_array_equal(np.column_stack(actual[offset]), pairs)

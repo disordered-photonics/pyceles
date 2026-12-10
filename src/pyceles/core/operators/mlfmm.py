@@ -657,8 +657,9 @@ def _coords_far_offset_batches(
 def _coords_near_neighbors(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return packed same-level occupied-box neighbors within one Chebyshev cell.
 
-    The output is `(offsets, flat_indices)` where neighbors for destination box
-    `i` are stored in `flat_indices[offsets[i]:offsets[i+1]]`.
+    Coordinates are in canonical lexicographic order. The output is
+    `(offsets, flat_indices)` where neighbors for destination box `i` are
+    stored in `flat_indices[offsets[i]:offsets[i+1]]` in increasing id order.
     """
 
     coords_arr = np.asarray(coords, dtype=np.int64).reshape(-1, 3)
@@ -682,7 +683,8 @@ def _coords_near_neighbors(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                     src = lookup.get((cx + dx, cy + dy, cz + dz))
                     if src is not None:
                         row.append(int(src))
-        row_arr = np.asarray(sorted(row), dtype=np.int32)
+        # Lexicographic stencil offsets preserve the canonical box order.
+        row_arr = np.asarray(row, dtype=np.int32)
         flat_rows.append(row_arr)
         cursor += int(row_arr.size)
         offsets[dst + 1] = int(cursor)
@@ -698,8 +700,7 @@ def _build_multilevel_far_offset_batches(
     parent_indices: np.ndarray,
     near_neighbors: tuple[np.ndarray, np.ndarray],
     parent_near_neighbors: tuple[np.ndarray, np.ndarray],
-    children_by_parent: tuple[np.ndarray, ...],
-    progress_desc: str | None = None,
+    children_by_parent: list[list[int]],
 ) -> dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]:
     """Group multilevel far pairs owned by this level only.
 
@@ -718,27 +719,19 @@ def _build_multilevel_far_offset_batches(
     near_offsets, near_flat = near_neighbors
     parent_near_offsets, parent_near_flat = parent_near_neighbors
     grouped: dict[tuple[int, int, int], list[list[int]]] = {}
-    dst_iter = (
-        tqdm(range(coords_arr.shape[0]), desc=progress_desc, unit="box")
-        if progress_desc is not None
-        else range(coords_arr.shape[0])
-    )
-    for dst in dst_iter:
+    for dst in range(coords_arr.shape[0]):
         parent = int(parent_indices[dst])
-        if parent < 0:
-            continue
-        near_set = set(
-            int(v) for v in near_flat[int(near_offsets[dst]) : int(near_offsets[dst + 1])].tolist()
-        )
-        candidates: set[int] = set()
+        near_set = set(near_flat[int(near_offsets[dst]) : int(near_offsets[dst + 1])].tolist())
+        # Parent-neighbor rows are unique and the child lists are disjoint.
+        # The candidate stream is therefore already duplicate-free. Keep the
+        # source sort to preserve the established offset insertion order.
+        candidates: list[int] = []
         for near_parent in parent_near_flat[
             int(parent_near_offsets[parent]) : int(parent_near_offsets[parent + 1])
         ]:
-            for src in children_by_parent[int(near_parent)]:
-                src_i = int(src)
-                if src_i == dst or src_i in near_set:
-                    continue
-                candidates.add(src_i)
+            candidates.extend(
+                src for src in children_by_parent[int(near_parent)] if src not in near_set
+            )
         for src in sorted(candidates):
             offset = (
                 int(coords_arr[dst, 0] - coords_arr[src, 0]),
@@ -1356,9 +1349,7 @@ def build_multilevel_mlfmm_operators(
         coords_by_level[child_level - 1] = parents
         parents_by_level[child_level] = inverse.reshape(-1)
 
-    near_neighbors_by_level: list[tuple[np.ndarray, np.ndarray]] = []
-    for level in range(len(coords_by_level)):
-        near_neighbors_by_level.append(_coords_near_neighbors(coords_by_level[level]))
+    parent_near_neighbors = _coords_near_neighbors(coords_by_level[0])
 
     levels: list[MLFMMLevelOperators] = []
     level_progress = (
@@ -1396,23 +1387,27 @@ def build_multilevel_mlfmm_operators(
             level_order, level_grid_order = 0, 1
         grid = directional_grid(level_grid_order)
         far_offset_batches: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
-        if active and level > 0:
-            parent_count = len(coords_by_level[level - 1])
-            children_lists: list[list[int]] = [[] for _ in range(parent_count)]
-            for child_idx, parent_idx in enumerate(parent_indices):
-                children_lists[int(parent_idx)].append(child_idx)
-            children_by_parent = tuple(
-                np.asarray(items, dtype=np.int64) for items in children_lists
-            )
-            if level_progress is not None:
-                level_progress.set_postfix_str(f"L{level}: far schedule", refresh=True)
-            far_offset_batches = _build_multilevel_far_offset_batches(
-                coords=coords,
-                parent_indices=parent_indices,
-                near_neighbors=near_neighbors_by_level[level],
-                parent_near_neighbors=near_neighbors_by_level[level - 1],
-                children_by_parent=children_by_parent,
-            )
+        if level > 0:
+            near_neighbors = _coords_near_neighbors(coords)
+            if active:
+                parent_count = len(coords_by_level[level - 1])
+                children_by_parent: list[list[int]] = [[] for _ in range(parent_count)]
+                for child_idx, parent_idx in enumerate(parent_indices):
+                    children_by_parent[int(parent_idx)].append(child_idx)
+                if level_progress is not None:
+                    level_progress.set_postfix_str(f"L{level}: far schedule", refresh=True)
+                far_offset_batches = _build_multilevel_far_offset_batches(
+                    coords=coords,
+                    parent_indices=parent_indices,
+                    near_neighbors=near_neighbors,
+                    parent_near_neighbors=parent_near_neighbors,
+                    children_by_parent=children_by_parent,
+                )
+                del children_by_parent
+            parent_near_neighbors = near_neighbors
+            del near_neighbors
+        if level == leaf_level:
+            del parent_near_neighbors
         offset_diagonals: dict[tuple[int, int, int], np.ndarray] = {}
         if active:
             if level_progress is not None:
