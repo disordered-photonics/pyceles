@@ -48,7 +48,6 @@ def test_near_radial_bound_covers_opposite_cube_corners_without_far_extent(scale
         root_center=np.full(3, 255 * scale),
         root_half_size=256 * scale,
         depth=8,
-        occupied_levels=((),) * 8 + (leaves,),
         leaves=leaves,
         leaf_near_pairs=((0, 0), (0, 1), (1, 1), (2, 2)),
     )

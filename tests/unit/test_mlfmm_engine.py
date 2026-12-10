@@ -32,7 +32,11 @@ from pyceles.core.operators.mlfmm_directional import (
     directional_transforms,
     structured_directional_transforms,
 )
-from pyceles.core.operators.mlfmm_partition import MLFMMBox, build_uniform_mlfmm_partition
+from pyceles.core.operators.mlfmm_partition import (
+    MLFMMBox,
+    build_uniform_mlfmm_partition,
+    uniform_box_coords,
+)
 from pyceles.core.operators.mlfmm_transfer import apply_directional_transfer
 from pyceles.core.particles import Sphere
 from pyceles.core.translation import (
@@ -622,8 +626,17 @@ def test_multilevel_owns_each_directed_particle_pair_exactly_once(
             counts[np.ix_(particles_left, particles_right)] += 1
     for level in operators.levels[2:]:
         assert level.far_offset_batches
+        # Independently map particle positions to this level instead of using
+        # the sampled hierarchy's leaf-derived ancestor coordinates.
+        particle_cells = uniform_box_coords(
+            positions,
+            root_center=partition.root_center,
+            root_half_size=partition.root_half_size,
+            depth=level.level,
+        )
         particles_by_cell = {
-            box.grid_index: box.particle_indices for box in partition.occupied_levels[level.level]
+            tuple(cell): np.flatnonzero(np.all(particle_cells == cell, axis=1))
+            for cell in np.unique(particle_cells, axis=0)
         }
         for source_boxes, target_boxes in level.far_offset_batches.values():
             assert np.all(source_boxes[1:] > source_boxes[:-1])
