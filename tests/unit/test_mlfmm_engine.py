@@ -904,7 +904,6 @@ def test_mlfmm_populate_warms_exact_leaf_near_cache_directly() -> None:
         translator_order=6,
         accuracy_level=3,
         order_additive=2,
-        dtype=np.complex128,
     )
     coupling = MLFMMCouplingOperator(
         lmax=lmax,

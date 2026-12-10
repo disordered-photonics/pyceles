@@ -1354,9 +1354,13 @@ def test_cupy_mlfmm_complex64_request_matches_numpy_with_far_complex128() -> Non
     assert isinstance(prepared_numpy.coupling, MLFMMCouplingOperator)
     assert isinstance(prepared_cupy.coupling, CuPyMLFMMCouplingOperator)
     assert prepared_numpy.coupling.near_dtype == np.dtype(np.complex64)
-    assert prepared_numpy.coupling.far_dtype == np.dtype(np.complex128)
     assert prepared_cupy.coupling.near_dtype == np.dtype(np.complex64)
-    assert prepared_cupy.coupling.far_dtype == np.dtype(np.complex128)
+    cpu_stage = prepared_numpy.coupling.single_level or prepared_numpy.coupling.multilevel
+    device = prepared_cupy.coupling.prepared_data
+    gpu_stage = device.single_level or device.multilevel
+    assert cpu_stage is not None and gpu_stage is not None
+    assert cpu_stage.particle_basis.dtype == np.dtype(np.complex128)
+    assert gpu_stage.boundary.basis.dtype == np.dtype(np.complex128)
 
     nm = n_modes(lmax)
     n_particles = len(particles)

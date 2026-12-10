@@ -150,14 +150,12 @@ class MLFMMRegularReception:
                 k=coupling.k,
                 x=source,
                 operators=self._operators,
-                far_out_dtype=np.dtype(coupling.far_dtype),
             )
         else:
             incoming = _multilevel_incoming_directions(
                 k=coupling.k,
                 x=source,
                 operators=self._operators,
-                far_out_dtype=np.dtype(coupling.far_dtype),
             )
         near_source = np.asarray(source, dtype=coupling.near_dtype).astype(
             self.accum_dtype, copy=False

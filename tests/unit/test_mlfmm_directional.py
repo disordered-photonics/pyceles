@@ -321,7 +321,6 @@ def test_sampled_translator_rejects_cancellation_beyond_machine_dynamic_range(
             truncation_order=order,
             directions=grid.directions,
             weights=grid.weights,
-            dtype=np.dtype(np.complex128),
         )
 
 
@@ -335,7 +334,6 @@ def test_sampled_translator_retains_an_ordinary_finite_translation() -> None:
         truncation_order=5,
         directions=grid.directions,
         weights=grid.weights,
-        dtype=np.dtype(np.complex128),
     )
     assert np.all(np.isfinite(actual))
 
@@ -355,6 +353,5 @@ def test_absorbing_sampled_translator_matches_low_order_outgoing_formula() -> No
         truncation_order=1,
         directions=grid.directions,
         weights=grid.weights,
-        dtype=np.dtype(np.complex128),
     )
     np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=0)

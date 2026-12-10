@@ -82,7 +82,6 @@ def test_refined_grid_resolves_fixed_truncated_modal_action() -> None:
             truncation_order=order,
             directions=transforms.grid.directions,
             weights=transforms.grid.weights,
-            dtype=np.dtype(np.complex128),
         )
         return directional_to_box_regular(
             transforms, diagonal * channels[0], diagonal * channels[1]

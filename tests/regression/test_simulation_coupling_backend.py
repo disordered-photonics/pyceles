@@ -149,7 +149,12 @@ def test_prepare_matvec_accepts_numpy_mlfmm_complex64_operator_dtype() -> None:
     coupling = prepared.coupling
     assert coupling.dtype == np.dtype(np.complex64)
     assert coupling.near_dtype == np.dtype(np.complex64)
-    assert coupling.far_dtype == np.dtype(np.complex128)
+    assert coupling.single_level is not None
+    assert coupling.single_level.particle_basis.dtype == np.dtype(np.complex128)
+    assert all(
+        diagonal.dtype == np.dtype(np.complex128)
+        for diagonal in coupling.single_level.offset_diagonals.values()
+    )
 
 
 @pytest.mark.parametrize(
@@ -208,7 +213,6 @@ def test_prepare_matvec_mlfmm_complex64_keeps_far_internal_complex128() -> None:
     coupling = prepared.coupling
     assert coupling.dtype == np.dtype(np.complex64)
     assert coupling.near_dtype == np.dtype(np.complex64)
-    assert coupling.far_dtype == np.dtype(np.complex128)
     assert coupling.radial_lut.dtype == np.dtype(np.complex128)
 
     assert coupling.multilevel is not None

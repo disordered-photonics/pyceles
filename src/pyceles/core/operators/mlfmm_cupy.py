@@ -189,7 +189,6 @@ class CuPyMLFMMHostCacheData:
     stage: str
     dtype: np.dtype
     near_dtype: np.dtype
-    far_dtype: np.dtype
     n_particles: int
     leaf_particle_offsets: np.ndarray
     leaf_particle_indices: np.ndarray
@@ -964,7 +963,6 @@ def _build_mlfmm_cupy_host_cache(
         stage=str(coupling.resolved_plan.stage),
         dtype=np.dtype(coupling.dtype),
         near_dtype=np.dtype(coupling.near_dtype),
-        far_dtype=np.dtype(coupling.far_dtype),
         n_particles=int(np.asarray(coupling.positions).shape[0]),
         leaf_particle_offsets=np.ascontiguousarray(leaf_offsets, dtype=np.int32),
         leaf_particle_indices=np.ascontiguousarray(leaf_indices, dtype=np.int32),
@@ -4923,7 +4921,6 @@ class CuPyMLFMMCouplingOperator:
     host_cache_policy: CuPyMLFMMHostCachePolicy = field(default_factory=CuPyMLFMMHostCachePolicy)
     dtype: np.dtype = COMPLEX128_DTYPE
     near_dtype: np.dtype = COMPLEX128_DTYPE
-    far_dtype: np.dtype = COMPLEX128_DTYPE
     _last_resolved_streamed_far_chunk_box_cap: int | None = field(
         default=None, init=False, repr=False
     )
@@ -5148,8 +5145,6 @@ class CuPyMLFMMCouplingOperator:
         supported = {np.dtype(np.complex64), np.dtype(np.complex128)}
         if out_dtype not in supported or near_dtype not in supported:
             raise ValueError("CuPy MLFMM supports complex64 or complex128 coefficients.")
-        if np.dtype(self.far_dtype) != np.dtype(np.complex128):
-            raise ValueError("CuPy MLFMM sampled transport requires complex128 accumulation.")
         nm, n_particles = n_modes(self.lmax), self.n_particles
         states, squeezed = _reshape_unknowns_to_particle_modes(
             x,
@@ -5305,7 +5300,6 @@ def prepare_mlfmm_cupy_coupling(
         host_cache_policy=policy,
         dtype=np.dtype(coupling.dtype),
         near_dtype=np.dtype(coupling.near_dtype),
-        far_dtype=np.dtype(coupling.far_dtype),
     )
 
 
@@ -5347,11 +5341,6 @@ def prepare_mlfmm_cupy_data(
         raise ValueError(
             "CuPy MLFMM preparation supports only complex64/complex128 near dtypes. "
             f"Got {near_dtype!r}."
-        )
-    if np.dtype(host_cache.far_dtype) != np.dtype(np.complex128):
-        raise ValueError(
-            "CuPy MLFMM preparation requires complex128 sampled-far precision. "
-            f"Got far_dtype={np.dtype(host_cache.far_dtype)!r}."
         )
     stage = str(host_cache.stage)
     if stage not in {"single_level", "multilevel"}:

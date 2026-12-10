@@ -192,7 +192,7 @@ class MLFMMCouplingOperator:
 
     Precision policy:
     - `near_dtype` follows the requested operator compute precision.
-    - `far_dtype` is fixed to complex128 for the sampled-far hierarchy.
+    - Sampled-far translation, transport and reception use complex128.
     - `dtype` controls the public coupling output dtype.
     """
 
@@ -203,7 +203,6 @@ class MLFMMCouplingOperator:
     resolved_plan: MLFMMResolvedPlan
     dtype: np.dtype = COMPLEX128_DTYPE
     near_dtype: np.dtype = COMPLEX128_DTYPE
-    far_dtype: np.dtype = COMPLEX128_DTYPE
     cache_translation_blocks: bool = False
     single_level: MLFMMSingleLevelOperators | None = None
     multilevel: MLFMMMultilevelOperators | None = None
@@ -216,10 +215,6 @@ class MLFMMCouplingOperator:
             raise ValueError("multilevel operators are required for multilevel MLFMM coupling.")
         if self.resolved_plan.stage == "direct":
             raise ValueError("MLFMMCouplingOperator is not used for the direct stage.")
-        if np.dtype(self.far_dtype) != np.dtype(np.complex128):
-            raise ValueError(
-                "MLFMM sampled-far path requires `far_dtype=complex128` for stability."
-            )
         if self.cache_translation_blocks and self._exact_block_cache is None:
             self._exact_block_cache = {}
 
@@ -230,7 +225,6 @@ class MLFMMCouplingOperator:
             if self.single_level is None:
                 raise RuntimeError("Internal error: single-level operators are missing.")
             near_dtype = np.dtype(self.near_dtype)
-            far_dtype = np.dtype(self.far_dtype)
             y_near, y_far = apply_single_level_mlfmm(
                 lmax=int(self.lmax),
                 k=self.k,
@@ -239,14 +233,12 @@ class MLFMMCouplingOperator:
                 operators=self.single_level,
                 radial_lut=self.radial_lut,
                 near_dtype=near_dtype,
-                far_dtype=far_dtype,
                 block_cache=self._exact_block_cache,
             )
         elif self.resolved_plan.stage == "multilevel":
             if self.multilevel is None:
                 raise RuntimeError("Internal error: multilevel operators are missing.")
             near_dtype = np.dtype(self.near_dtype)
-            far_dtype = np.dtype(self.far_dtype)
             y_near, y_far = apply_multilevel_mlfmm(
                 lmax=int(self.lmax),
                 k=self.k,
@@ -255,7 +247,6 @@ class MLFMMCouplingOperator:
                 operators=self.multilevel,
                 radial_lut=self.radial_lut,
                 near_dtype=near_dtype,
-                far_dtype=far_dtype,
                 block_cache=self._exact_block_cache,
             )
         else:
@@ -266,7 +257,6 @@ class MLFMMCouplingOperator:
         """Apply the Hermitian adjoint of the prepared MLFMM coupling ``W``."""
 
         near_dtype = np.dtype(self.near_dtype)
-        far_dtype = np.dtype(self.far_dtype)
         if self.resolved_plan.stage == "single_level":
             if self.single_level is None:
                 raise RuntimeError("Internal error: single-level operators are missing.")
@@ -278,7 +268,6 @@ class MLFMMCouplingOperator:
                 operators=self.single_level,
                 radial_lut=self.radial_lut,
                 near_dtype=near_dtype,
-                far_dtype=far_dtype,
                 block_cache=self._exact_block_cache,
             )
         elif self.resolved_plan.stage == "multilevel":
@@ -292,7 +281,6 @@ class MLFMMCouplingOperator:
                 operators=self.multilevel,
                 radial_lut=self.radial_lut,
                 near_dtype=near_dtype,
-                far_dtype=far_dtype,
                 block_cache=self._exact_block_cache,
             )
         else:
@@ -402,7 +390,6 @@ class MLFMMCouplingOperator:
                 lmax=int(self.lmax),
                 n_particles=int(self.positions.shape[0]),
                 near_dtype=np.dtype(self.near_dtype),
-                far_dtype=np.dtype(self.far_dtype),
                 plan_summary=self.plan_summary(),
                 operators=self.single_level,
             )
@@ -413,7 +400,6 @@ class MLFMMCouplingOperator:
                 lmax=int(self.lmax),
                 n_particles=int(self.positions.shape[0]),
                 near_dtype=np.dtype(self.near_dtype),
-                far_dtype=np.dtype(self.far_dtype),
                 plan_summary=self.plan_summary(),
                 operators=self.multilevel,
             )
@@ -787,14 +773,13 @@ def _sampled_rokhlin_translator(
     truncation_order: int,
     directions: np.ndarray,
     weights: np.ndarray,
-    dtype: np.dtype,
 ) -> np.ndarray:
     """Return the weighted sampled Rokhlin translator for one box offset."""
 
     tr = np.asarray(delta, dtype=float).reshape(3)
     radius = float(np.linalg.norm(tr))
     if radius == 0.0:
-        return np.asarray(weights, dtype=dtype)
+        return np.asarray(weights, dtype=np.complex128)
     cosines = np.asarray(directions, dtype=float) @ (tr / radius)
     orders = np.arange(int(truncation_order) + 1, dtype=int)
     hankel = sph_hankel1(orders, complex(k) * radius)
@@ -805,14 +790,14 @@ def _sampled_rokhlin_translator(
     # Minimal dynamic-range screen, not a requested-accuracy certificate.
     # The high-order terms must not bury even the lowest outgoing harmonic.
     if not np.isfinite(peak) or (
-        abs(hankel[0]) > 0 and np.finfo(dtype).eps * peak >= abs(hankel[0])
+        abs(hankel[0]) > 0 and np.finfo(np.float64).eps * peak >= abs(hankel[0])
     ):
         raise ValueError(
             "Sampled MLFMM Hankel dynamic range exceeds sampled-far precision "
             f"(order={int(truncation_order)}, |k*r|={abs(complex(k) * radius):.6g}). "
             "Use pairwise coupling or larger leaf boxes."
         )
-    return np.asarray(transfer * np.asarray(weights, dtype=float), dtype=dtype)
+    return np.asarray(transfer * np.asarray(weights, dtype=float), dtype=np.complex128)
 
 
 def _leaf_apply_groups_nbytes(
@@ -885,7 +870,6 @@ def _sampled_memory_diagnostics(
     lmax: int,
     n_particles: int,
     near_dtype: np.dtype,
-    far_dtype: np.dtype,
     plan_summary: dict[str, int | float | str],
     operators: MLFMMSingleLevelOperators | MLFMMMultilevelOperators,
 ) -> dict[str, object]:
@@ -914,7 +898,7 @@ def _sampled_memory_diagnostics(
         transfers = operators.transfers
         stage = "multilevel"
     level_bytes = tuple(
-        size * 2 * len(grid.directions) * np.dtype(far_dtype).itemsize
+        size * 2 * len(grid.directions) * COMPLEX128_DTYPE.itemsize
         for size, grid in zip(sizes, grids, strict=True)
     )
     if isinstance(operators, MLFMMMultilevelOperators):
@@ -1295,7 +1279,6 @@ def build_single_level_mlfmm_operators(
     accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL,
     order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE,
     angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR,
-    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
 ) -> MLFMMSingleLevelOperators:
     """Prepare direct particle boundaries and sampled leaf-level translation."""
     if not partition.leaves:
@@ -1327,7 +1310,6 @@ def build_single_level_mlfmm_operators(
             truncation_order=order,
             directions=grid.directions,
             weights=grid.weights,
-            dtype=np.dtype(dtype),
         )
         for offset in batches
     }
@@ -1375,11 +1357,10 @@ def _single_level_incoming_directions(
     k: complex,
     x: np.ndarray,
     operators: MLFMMSingleLevelOperators,
-    far_out_dtype: np.dtype = COMPLEX128_DTYPE,
 ) -> np.ndarray:
     """Return weighted physical incoming leaf channels, with an explicit RHS axis."""
     outgoing = _aggregate_leaf_directions(k=k, x=x, operators=operators)
-    return np.asarray(_single_level_translate(outgoing, operators), dtype=far_out_dtype)
+    return _single_level_translate(outgoing, operators)
 
 
 def apply_single_level_mlfmm(
@@ -1390,14 +1371,11 @@ def apply_single_level_mlfmm(
     x: np.ndarray,
     operators: MLFMMSingleLevelOperators,
     radial_lut: RadialLUT | None = None,
-    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
-    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
-    far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
+    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = COMPLEX128_DTYPE,
     block_cache: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply exact leaf-near interactions and sampled single-level far interactions."""
-    near_out_dtype = np.dtype(dtype if near_dtype is None else near_dtype)
-    far_out_dtype = np.dtype(dtype if far_dtype is None else far_dtype)
+    near_out_dtype = np.dtype(near_dtype)
     y_near = _exact_leaf_near_apply(
         lmax=lmax,
         k=k,
@@ -1412,12 +1390,11 @@ def apply_single_level_mlfmm(
         k=k,
         x=x,
         operators=operators,
-        far_out_dtype=far_out_dtype,
     )
     y_far = _receive_leaf_directions(
         k=complex(k).conjugate(), incoming=incoming, operators=operators
     )
-    return y_near, np.asarray(_flatten_coupling_result(y_far, x), dtype=far_out_dtype)
+    return y_near, _flatten_coupling_result(y_far, x)
 
 
 def build_multilevel_mlfmm_operators(
@@ -1431,7 +1408,6 @@ def build_multilevel_mlfmm_operators(
     accuracy_level: int = _DEFAULT_MLFMM_ACCURACY_LEVEL,
     order_additive: int = _DEFAULT_MLFMM_ORDER_ADDITIVE,
     angular_grid_factor: float = _DEFAULT_MLFMM_ANGULAR_GRID_FACTOR,
-    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
     show_progress: bool = False,
 ) -> MLFMMMultilevelOperators:
     """Build multilevel sampled HF operators over occupied boxes only.
@@ -1444,7 +1420,6 @@ def build_multilevel_mlfmm_operators(
 
     if not partition.leaves:
         raise ValueError("multilevel MLFMM requires at least one occupied leaf.")
-    out_dtype = np.dtype(dtype)
     leaf_level = int(partition.depth)
     # Root children cannot be far from one another; ownership starts at level 2.
     hf_start_level = min(2, leaf_level)
@@ -1531,7 +1506,6 @@ def build_multilevel_mlfmm_operators(
                     truncation_order=int(level_order),
                     directions=grid.directions,
                     weights=grid.weights,
-                    dtype=out_dtype,
                 )
                 for offset in far_offset_batches
             }
@@ -1585,11 +1559,11 @@ def build_multilevel_mlfmm_operators(
             up_delta = (1 - 2 * np.asarray(shift, dtype=float)) * child_half_size
             phase_up[shift] = np.asarray(
                 np.exp(1j * complex(k) * (parent.grid.directions @ up_delta)),
-                dtype=out_dtype,
+                dtype=np.complex128,
             )
             phase_down[shift] = np.asarray(
                 np.exp(1j * complex(k) * (parent.grid.directions @ (-up_delta))),
-                dtype=out_dtype,
+                dtype=np.complex128,
             )
         transfers.append(
             MLFMMTransferOperators(
@@ -1698,11 +1672,10 @@ def _multilevel_incoming_directions(
     k: complex,
     x: np.ndarray,
     operators: MLFMMMultilevelOperators,
-    far_out_dtype: np.dtype = COMPLEX128_DTYPE,
 ) -> np.ndarray:
     """Return weighted physical incoming leaf channels, with an explicit RHS axis."""
     outgoing = _aggregate_leaf_directions(k=k, x=x, operators=operators)
-    return np.asarray(_propagate_multilevel_directions(outgoing, operators), dtype=far_out_dtype)
+    return _propagate_multilevel_directions(outgoing, operators)
 
 
 def apply_multilevel_mlfmm(
@@ -1713,14 +1686,11 @@ def apply_multilevel_mlfmm(
     x: np.ndarray,
     operators: MLFMMMultilevelOperators,
     radial_lut: RadialLUT | None = None,
-    dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = np.complex128,
-    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
-    far_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] | None = None,
+    near_dtype: np.dtype | type[np.complexfloating] | type[np.complex128] = COMPLEX128_DTYPE,
     block_cache: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply exact near interactions and the sampled multilevel far hierarchy."""
-    near_out_dtype = np.dtype(dtype if near_dtype is None else near_dtype)
-    far_out_dtype = np.dtype(dtype if far_dtype is None else far_dtype)
+    near_out_dtype = np.dtype(near_dtype)
     y_near = _exact_leaf_near_apply(
         lmax=lmax,
         k=k,
@@ -1735,12 +1705,11 @@ def apply_multilevel_mlfmm(
         k=k,
         x=x,
         operators=operators,
-        far_out_dtype=far_out_dtype,
     )
     y_far = _receive_leaf_directions(
         k=complex(k).conjugate(), incoming=incoming, operators=operators
     )
-    return y_near, np.asarray(_flatten_coupling_result(y_far, x), dtype=far_out_dtype)
+    return y_near, _flatten_coupling_result(y_far, x)
 
 
 def _apply_single_level_mlfmm_adjoint(
@@ -1752,7 +1721,6 @@ def _apply_single_level_mlfmm_adjoint(
     operators: MLFMMSingleLevelOperators,
     radial_lut: RadialLUT | None,
     near_dtype: np.dtype,
-    far_dtype: np.dtype,
     block_cache: dict[tuple[int, int], np.ndarray] | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     y_near = _exact_leaf_near_adjoint_apply(
@@ -1770,7 +1738,7 @@ def _apply_single_level_mlfmm_adjoint(
     )
     outgoing_adjoint = _single_level_translate(incoming_adjoint, operators, adjoint=True)
     result = _receive_leaf_directions(k=k, incoming=outgoing_adjoint, operators=operators)
-    return y_near, np.asarray(_flatten_coupling_result(result, x), dtype=far_dtype)
+    return y_near, _flatten_coupling_result(result, x)
 
 
 def _apply_multilevel_mlfmm_adjoint(
@@ -1782,7 +1750,6 @@ def _apply_multilevel_mlfmm_adjoint(
     operators: MLFMMMultilevelOperators,
     radial_lut: RadialLUT | None,
     near_dtype: np.dtype,
-    far_dtype: np.dtype,
     block_cache: dict[tuple[int, int], np.ndarray] | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     y_near = _exact_leaf_near_adjoint_apply(
@@ -1800,7 +1767,7 @@ def _apply_multilevel_mlfmm_adjoint(
     )
     outgoing_adjoint = _propagate_multilevel_directions(incoming_adjoint, operators, adjoint=True)
     result = _receive_leaf_directions(k=k, incoming=outgoing_adjoint, operators=operators)
-    return y_near, np.asarray(_flatten_coupling_result(result, x), dtype=far_dtype)
+    return y_near, _flatten_coupling_result(result, x)
 
 
 def prepare_mlfmm_coupling(
@@ -1836,7 +1803,6 @@ def prepare_mlfmm_coupling(
     k = passive_wavenumber(k)
     out_dtype = np.dtype(dtype)
     near_out_dtype = np.dtype(dtype)
-    far_out_dtype = np.dtype(np.complex128)
     pts = np.asarray(positions, dtype=float)
     radii = np.asarray(particle_circumscribing_radii, dtype=float)
     if radial_lut is not None and radial_lut_dr is not None:
@@ -1928,7 +1894,6 @@ def prepare_mlfmm_coupling(
             order_additive=int(resolved_options.order_additive),
             angular_grid_factor=resolved_options.angular_grid_factor,
             minimum_grid_order=minimum_grid_order,
-            dtype=far_out_dtype,
         )
         out = MLFMMCouplingOperator(
             lmax=int(lmax),
@@ -1938,7 +1903,6 @@ def prepare_mlfmm_coupling(
             resolved_plan=resolved,
             dtype=out_dtype,
             near_dtype=near_out_dtype,
-            far_dtype=far_out_dtype,
             cache_translation_blocks=bool(cache_translation_blocks),
             single_level=single_level,
         )
@@ -1958,7 +1922,6 @@ def prepare_mlfmm_coupling(
         order_additive=int(resolved_options.order_additive),
         angular_grid_factor=resolved_options.angular_grid_factor,
         minimum_grid_order=minimum_grid_order,
-        dtype=far_out_dtype,
         show_progress=bool(show_progress),
     )
     out = MLFMMCouplingOperator(
@@ -1969,7 +1932,6 @@ def prepare_mlfmm_coupling(
         resolved_plan=resolved,
         dtype=out_dtype,
         near_dtype=near_out_dtype,
-        far_dtype=far_out_dtype,
         cache_translation_blocks=bool(cache_translation_blocks),
         multilevel=multilevel,
     )
