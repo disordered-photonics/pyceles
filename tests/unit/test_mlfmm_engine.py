@@ -14,8 +14,7 @@ from pyceles.core.operators.coupling_pairwise_cupy import CuPyPairwiseCouplingOp
 from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMOptions,
-    apply_multilevel_mlfmm,
-    apply_single_level_mlfmm,
+    apply_sampled_mlfmm,
     build_multilevel_mlfmm_operators,
     build_single_level_mlfmm_operators,
     estimate_rokhlin_order,
@@ -498,8 +497,7 @@ def test_single_level_exact_near_matches_pairwise_near_subset() -> None:
         translator_order=6,
     )
 
-    y_near, _y_far = apply_single_level_mlfmm(
-        lmax=lmax,
+    y_near, _y_far = apply_sampled_mlfmm(
         k=k,
         positions=positions,
         x=x,
@@ -538,15 +536,17 @@ def test_single_level_grouped_far_apply_is_finite() -> None:
         translator_order=6,
     )
 
-    _y_near, y_far = apply_single_level_mlfmm(
-        lmax=lmax,
+    y_near, y_far = apply_sampled_mlfmm(
         k=k,
         positions=positions,
         x=x,
         operators=operators,
         radial_lut=None,
+        near_dtype=np.complex64,
     )
+    assert y_near.dtype == np.dtype(np.complex64)
     assert y_far.shape == x.shape
+    assert y_far.dtype == np.dtype(np.complex128)
     assert np.all(np.isfinite(y_far))
 
 
@@ -832,8 +832,7 @@ def test_single_level_full_apply_stays_in_expected_small_fixture_ballpark() -> N
         partition=plan.partition,
         translator_order=6,
     )
-    y_near, y_far = apply_single_level_mlfmm(
-        lmax=lmax,
+    y_near, y_far = apply_sampled_mlfmm(
         k=k,
         positions=positions,
         x=x,
@@ -870,8 +869,7 @@ def test_multilevel_apply_runs_and_produces_finite_output() -> None:
         partition=partition,
         translator_order=4,
     )
-    y_near, y_far = apply_multilevel_mlfmm(
-        lmax=lmax,
+    y_near, y_far = apply_sampled_mlfmm(
         k=k,
         positions=positions,
         x=x,
@@ -880,6 +878,7 @@ def test_multilevel_apply_runs_and_produces_finite_output() -> None:
     )
     assert y_near.shape == x.shape
     assert y_far.shape == x.shape
+    assert y_far.dtype == np.dtype(np.complex128)
     assert np.all(np.isfinite(y_near))
     assert np.all(np.isfinite(y_far))
 
@@ -1044,7 +1043,7 @@ def test_mlfmm_coupling_hierarchy_diagnostics_align_with_cupy_vocabulary() -> No
     assert levels_diag["translator_orders"] == [
         int(level.translator_order) for level in multilevel.levels
     ]
-    assert levels_diag["grid_orders"] == [int(level.grid_order) for level in multilevel.levels]
+    assert levels_diag["grid_orders"] == [int(level.grid.order) for level in multilevel.levels]
     assert levels_diag["direction_counts"] == sorted(
         {int(level.grid.directions.shape[0]) for level in multilevel.levels}
     )
@@ -1118,10 +1117,10 @@ def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_opera
     child_level = operators.levels[transfer.child_level]
     parent_level = operators.levels[transfer.parent_level]
     child_basis = structured_directional_transforms(
-        child_level.translator_order, grid_order=child_level.grid_order
+        child_level.translator_order, grid_order=child_level.grid.order
     )
     parent_basis = structured_directional_transforms(
-        parent_level.translator_order, grid_order=parent_level.grid_order
+        parent_level.translator_order, grid_order=parent_level.grid.order
     )
 
     rng = np.random.default_rng(123)
@@ -1175,10 +1174,10 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_ope
     child_level = operators.levels[transfer.child_level]
     parent_level = operators.levels[transfer.parent_level]
     child_basis = structured_directional_transforms(
-        child_level.translator_order, grid_order=child_level.grid_order
+        child_level.translator_order, grid_order=child_level.grid.order
     )
     parent_basis = structured_directional_transforms(
-        parent_level.translator_order, grid_order=parent_level.grid_order
+        parent_level.translator_order, grid_order=parent_level.grid.order
     )
 
     rng = np.random.default_rng(321)
@@ -1387,6 +1386,15 @@ def test_sampled_stage_must_match_its_only_prepared_payload(monkeypatch) -> None
         with pytest.raises(ValueError, match="matching sampled payload"):
             replace(coupling, single_level=None, multilevel=None)
 
+    for coupling in couplings:
+        other_partition = replace(coupling.resolved_plan.partition)
+        with pytest.raises(ValueError, match="share the resolved leaf partition"):
+            replace(
+                coupling, resolved_plan=replace(coupling.resolved_plan, partition=other_partition)
+            )
+        with pytest.raises(ValueError, match="source order must match"):
+            replace(coupling, lmax=coupling.lmax + 1)
+
     caches = [build_mlfmm_cupy_host_cache(coupling) for coupling in couplings]
     single_cache, multi_cache = caches[0].single_level, caches[1].multilevel
     assert single_cache is not None and multi_cache is not None
@@ -1396,9 +1404,40 @@ def test_sampled_stage_must_match_its_only_prepared_payload(monkeypatch) -> None
 
     monkeypatch.setattr(runtime, "_partition_from_host_cache", unexpected_upload)
     for cache in caches:
+        with pytest.raises(ValueError, match="source order must match"):
+            runtime.prepare_mlfmm_cupy_data(replace(cache, lmax=cache.lmax + 1))
         for invalid in (
             replace(cache, single_level=single_cache, multilevel=multi_cache),
             replace(cache, single_level=None, multilevel=None),
         ):
             with pytest.raises(ValueError, match="matching sampled payload"):
                 runtime.prepare_mlfmm_cupy_data(invalid)
+
+
+@pytest.mark.parametrize("depth", (2, 3))
+def test_sampled_apply_requires_linear_system_shape(depth):
+    positions, radii, k = _adjoint_hierarchy_fixture()
+    coupling = prepare_mlfmm_coupling(
+        lmax=1,
+        k=k,
+        positions=positions,
+        particle_circumscribing_radii=radii,
+        radial_lut_dr=5.0,
+        options=MLFMMOptions(max_leaf_particles=1, max_depth=depth, accuracy_level=1),
+    )
+    assert isinstance(coupling, MLFMMCouplingOperator)
+    size = len(positions) * n_modes(1)
+    rng = np.random.default_rng(42)
+    values = rng.normal(size=(size, 2)) + 1j * rng.normal(size=(size, 2))
+    for action in (coupling.apply, coupling.apply_adjoint):
+        for invalid in (values.ravel(), values.T, values.reshape(len(positions), 6, 2)):
+            with pytest.raises(ValueError, match="MLFMM apply expects"):
+                action(invalid)
+        actual = action(values)
+        assert actual.shape == values.shape
+        np.testing.assert_allclose(
+            actual,
+            np.column_stack([action(values[:, i]) for i in range(2)]),
+            rtol=2e-12,
+            atol=2e-12,
+        )

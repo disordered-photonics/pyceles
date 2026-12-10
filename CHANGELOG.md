@@ -103,9 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   estimate. Physical box geometry and exact-near ownership remain independent
   of this heuristic. Accuracy, additive padding and angular refinement remain
   available.
-- Breaking: low-level MLFMM prepared operators and CuPy host-cache data no
-  longer expose the fixed `far_dtype` setting; sampled-far data use
-  complex128. Hierarchy diagnostics now report the leaf endpoint and rolling
+- Breaking: direct construction of low-level MLFMM plans/operators and the
+  sampled payloads/helpers has changed. Use the preparation functions and
+  operator `apply`/`apply_adjoint` methods. Sampled apply accepts only a
+  linear-system vector or `(unknowns, nrhs)` matrix. Geometry, angular and
+  runtime metadata derive from canonical prepared data. The host upload cache
+  no longer carries output dtype, and sampled-far arithmetic remains
+  complex128 rather than exposing a fixed `far_dtype` setting.
+- MLFMM hierarchy diagnostics report the leaf endpoint and rolling
   directional-storage estimate instead of redundant endpoint and full-tree
   workspace fields.
 - Periodic outgoing amplitudes, exterior E/H and finite-plane flux batch angular

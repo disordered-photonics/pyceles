@@ -503,3 +503,159 @@ def test_single_filtered_batch_is_already_the_compact_union(chunk_size):
         np.testing.assert_array_equal(paired, dst[start:stop])
     if chunk_size >= len(src):
         assert np.shares_memory(partitions[0][1], dst)
+
+
+def test_grouped_upload_rejects_nonvector_indices() -> None:
+    with pytest.raises(ValueError, match="1D index array"):
+        runtime._upload_sorted_index_batch(
+            np.array([[0, 1]]),
+            np.array([0, 1]),
+            cupy=np,
+            name="batch",
+            n_source_rows=2,
+            n_destination_rows=2,
+        )
+
+
+@pytest.mark.parametrize("kind", ["missing", "extra", "matrix", "short"])
+def test_sampled_vectors_match_schedule_keys_and_shape(kind: str) -> None:
+    from types import SimpleNamespace
+
+    offset = (2, 0, 0)
+    grid = runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=2)
+    vectors = {offset: np.ones(8, dtype=np.complex128)}
+    if kind == "missing":
+        vectors.clear()
+    elif kind == "extra":
+        vectors[(3, 0, 0)] = np.ones(8, dtype=np.complex128)
+    elif kind == "matrix":
+        vectors[offset] = np.ones((2, 4), dtype=np.complex128)
+    else:
+        vectors[offset] = np.ones(7, dtype=np.complex128)
+    level: Any = SimpleNamespace(
+        level=2,
+        grid=grid,
+        far_offset_batches={offset: (np.array([0]), np.array([1]))},
+        offset_diagonals=vectors,
+    )
+    with pytest.raises(ValueError, match=r"keys must match|must have shape"):
+        runtime._upload_level(level, cupy=np)
+
+
+@pytest.mark.parametrize("kind", ["directions", "basis"])
+def test_leaf_boundary_rejects_malformed_native_array_shape(kind: str) -> None:
+    grid = runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=2)
+    directions = np.ones((8, 2 if kind == "directions" else 3))
+    basis = np.ones((2, 8, 5 if kind == "basis" else 6), dtype=np.complex128)
+    with pytest.raises(ValueError, match=f"leaf {kind}"):
+        runtime._upload_leaf_boundary(
+            grid=grid, source_order=1, basis=basis, directions=directions, k=1, cupy=np
+        )
+
+
+@pytest.mark.parametrize("kind", ["phase", "factor"])
+def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> None:
+    from types import SimpleNamespace
+
+    shift = (0, 0, 0)
+    parent = runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=2)
+    child = runtime.DirectionalGridShape(order=2, n_alpha=6, n_beta=3)
+    # The malformed azimuth/polar factors below preserve the flattened
+    # source/target sizes but exchange their angular axes.
+    a_shape = (1, 3) if kind == "factor" else (2, 3)
+    b_shape = (4, 3) if kind == "factor" else (2, 3)
+    transfer: Any = SimpleNamespace(
+        parent_level=0,
+        child_level=1,
+        batches_by_shift={shift: (np.array([0]), np.array([0]))},
+        phase_up_by_shift={shift: np.ones(8)},
+        phase_down_by_shift={shift: np.ones(18 if kind == "phase" else 8)},
+        interpolation=runtime.DirectionalTransfer(
+            np.ones(a_shape), np.ones(a_shape), np.ones(b_shape), np.ones(b_shape)
+        ),
+    )
+    levels: Any = (
+        SimpleNamespace(n_boxes=1, grid=parent),
+        SimpleNamespace(n_boxes=1, grid=child),
+    )
+    with pytest.raises(ValueError, match=r"must have shape|both adjacent angular grids"):
+        runtime._upload_transfer(transfer, levels=levels, cupy=np)
+
+
+def test_device_runtime_and_near_workspace_use_prepared_metadata() -> None:
+    from types import SimpleNamespace
+
+    near = SimpleNamespace(
+        positions=np.zeros(9),
+        near_dtype=np.dtype(np.complex64),
+        dst_leaf_indices=np.array([0], dtype=np.int32),
+    )
+    prepared: Any = SimpleNamespace(lmax=1, k=1.5 + 0.1j, near_pairs=near)
+    coupling = runtime.CuPyMLFMMCouplingOperator(prepared_data=prepared)
+    assert coupling.lmax == 1
+    assert coupling.k == prepared.k
+    assert coupling.n_particles == 3
+    assert coupling.near_dtype == np.dtype(np.complex64)
+    assert coupling.dtype == np.dtype(np.complex128)
+    workspace = runtime._ensure_exact_near_workspace(
+        prepared, n_particles=3, nm=6, nrhs=2, cache={}, cupy=np
+    )
+    assert workspace.y_states.shape == (3, 6, 2)
+    assert workspace.y_states.dtype == np.dtype(np.complex64)
+
+
+@pytest.mark.parametrize(
+    "changes,message",
+    [
+        ({"near_last_index": 0}, "positive integer"),
+        ({"near_last_index": 2.5}, "positive integer"),
+        ({"near_last_index": 2**31}, "int32 indexing"),
+        ({"near_lut_re": np.zeros(8)}, "packed radial stride"),
+        ({"near_lut_im": np.zeros((3, 3))}, "packed radial stride"),
+        ({"near_inv_dr": float("inf")}, "representable"),
+        ({"near_inv_dr": 0.0}, "representable"),
+        ({"near_inv_dr": 1e40}, "representable"),
+        ({"near_inv_dr": 1e-100}, "underflows"),
+    ],
+)
+def test_native_near_radial_layout_rejects_malformed_cache(changes, message):
+    from types import SimpleNamespace
+
+    fields = dict(
+        lmax=1,
+        near_dtype=np.dtype(np.complex64),
+        near_last_index=2,
+        near_lut_re=np.zeros(9, dtype=np.float32),
+        near_lut_im=np.zeros(9, dtype=np.float32),
+        near_inv_dr=1.0,
+    )
+    cache: Any = SimpleNamespace(**(fields | changes))
+    with pytest.raises(ValueError, match=message):
+        runtime._validate_exact_near_radial_layout(cache)
+
+
+def test_native_near_radial_layout_accepts_radius_major_vectors():
+    from types import SimpleNamespace
+
+    cache: Any = SimpleNamespace(
+        lmax=2,
+        near_dtype=np.dtype(np.complex128),
+        near_last_index=2,
+        near_lut_re=np.zeros(15),
+        near_lut_im=np.ones(15),
+        near_inv_dr=0.25,
+    )
+    runtime._validate_exact_near_radial_layout(cache)
+
+
+def test_host_partition_requires_flat_native_positions():
+    from types import SimpleNamespace
+
+    cache: Any = SimpleNamespace(
+        n_particles=1,
+        leaf_particle_offsets=np.array([0, 1]),
+        leaf_particle_indices=np.array([0]),
+        near_positions_flat=np.zeros((1, 3)),
+    )
+    with pytest.raises(ValueError, match="flat array"):
+        runtime._partition_from_host_cache(cache)

@@ -12,6 +12,7 @@ from pyceles.core.operators.mlfmm import (
 from pyceles.core.operators.mlfmm_partition import (
     build_leaf_near_pairs,
     build_uniform_mlfmm_partition,
+    leaf_reception_schedule,
     validate_leaf_size_floor,
 )
 from pyceles.core.particles import Sphere
@@ -183,3 +184,58 @@ def test_leaf_size_rejection_does_not_depend_on_physical_units(scale: float) -> 
     )
     with pytest.raises(ValueError, match="leaf size floor violated"):
         validate_leaf_size_floor(partition, leaf_size_radius_factor=4.0)
+
+
+def test_resolved_plan_derives_geometry_and_stage_from_partition() -> None:
+    from dataclasses import fields
+
+    positions = np.array([[-2.0, -2.0, -2.0], [-0.5, -0.5, -0.5], [2.0, 2.0, 2.0]])
+    radii = np.array([0.1, 0.1, 0.2])
+    plan = resolve_mlfmm_plan(
+        positions,
+        particle_circumscribing_radii=radii,
+        options=MLFMMOptions(max_leaf_particles=1, max_depth=2),
+    )
+    partition = plan.partition
+    summary = plan.summary()
+    assert {field.name for field in fields(plan)}.isdisjoint(
+        {
+            "stage",
+            "selected_depth",
+            "root_side_length",
+            "leaf_side_length",
+            "occupied_leaf_count",
+            "max_particles_per_leaf",
+            "max_global_radius",
+        }
+    )
+    assert summary["stage"] == "single_level"
+    assert summary["selected_depth"] == partition.depth
+    assert summary["root_side_length"] == partition.root_side_length
+    assert summary["leaf_side_length"] == partition.leaf_side_length
+    assert summary["occupied_leaf_count"] == len(partition.leaves)
+    assert summary["max_particles_per_leaf"] == 1
+    assert summary["max_global_radius"] == 0.2
+
+
+def test_leaf_reception_schedule_matches_geometric_near_stencil() -> None:
+    # Irregular occupied cells and multiple particles in one cell.
+    positions = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.01, 1.0, 1.0],
+            [7.0, 7.0, 7.0],
+            [0.1, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [4.0, 4.0, 4.0],
+        ]
+    )
+    partition = build_uniform_mlfmm_partition(
+        positions, particle_circumscribing_radii=np.zeros(len(positions)), depth=3
+    )
+    owner, neighbours = leaf_reception_schedule(partition, n_particles=len(positions))
+    coords = np.array([leaf.grid_index for leaf in partition.leaves])
+    for leaf in partition.leaves:
+        np.testing.assert_array_equal(owner[leaf.particle_indices], leaf.id)
+        expected = np.flatnonzero(np.max(np.abs(coords - coords[leaf.id]), axis=1) <= 1)
+        np.testing.assert_array_equal(neighbours[leaf.id], expected)

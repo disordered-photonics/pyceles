@@ -17,7 +17,6 @@ from functools import cache
 from typing import Any, Literal, cast
 
 import numpy as np
-import numpy.typing as npt
 
 from pyceles._cupy_memory import (
     CuPyAllocatorSnapshot,
@@ -130,7 +129,6 @@ class CuPyHostLevelData:
     level: int
     n_boxes: int
     translator_order: int
-    grid_order: int
     grid: DirectionalGridShape
     far_offset_batches: dict[Offset3, tuple[np.ndarray, np.ndarray]]
     offset_diagonals: dict[Offset3, np.ndarray]
@@ -154,7 +152,6 @@ class CuPyHostSingleLevelData:
 
     source_order: int
     translator_order: int
-    grid_order: int
     grid: DirectionalGridShape
     particle_basis: np.ndarray
     directions: np.ndarray
@@ -188,7 +185,6 @@ class CuPyMLFMMHostCacheData:
     lmax: int
     k: complex
     stage: str
-    dtype: np.dtype
     near_dtype: np.dtype
     n_particles: int
     leaf_particle_offsets: np.ndarray
@@ -266,7 +262,6 @@ class CuPyMLFMMLevelData:
     level: int
     n_boxes: int
     translator_order: int
-    grid_order: int
     grid: DirectionalGridShape
     far_offset_batches: dict[Offset3, CuPyOffsetBatchData]
     offset_diagonals: dict[Offset3, Any]
@@ -296,7 +291,6 @@ class CuPyMLFMMSingleLevelData:
 
     source_order: int
     translator_order: int
-    grid_order: int
     n_leaves: int
     boundary: CuPyLeafBoundaryData
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...]
@@ -356,6 +350,10 @@ class CuPyMLFMMPreparedData:
         _validate_sampled_stage(
             self.stage, single_level=self.single_level, multilevel=self.multilevel
         )
+        sampled = self.single_level if self.single_level is not None else self.multilevel
+        assert sampled is not None
+        if sampled.source_order != self.lmax:
+            raise ValueError("MLFMM sampled source order must match the coupling order.")
 
 
 @dataclass
@@ -433,13 +431,6 @@ def _cupy_complex_dtype(dtype: np.dtype, *, cupy: Any) -> Any:
     if dt == np.dtype(np.complex128):
         return cupy.complex128
     raise ValueError(f"Unsupported complex dtype {dt!r}.")
-
-
-def _as_numpy_1d(arr: np.ndarray, *, dtype: npt.DTypeLike, name: str) -> np.ndarray:
-    out = np.asarray(arr, dtype=dtype).reshape(-1)
-    if out.ndim != 1:
-        raise ValueError(f"{name} must be a 1D array.")
-    return np.ascontiguousarray(out)
 
 
 def _pack_index_lists(
@@ -691,7 +682,9 @@ def _translation_blocks_rect_raw_kernel(full_order: int, dtype_name: str) -> Any
 
 def _validated_host_indices(indices: np.ndarray, *, n_rows: int, name: str) -> np.ndarray:
     """Check the original integer values before narrowing to device int32."""
-    values = np.asarray(indices).reshape(-1)
+    values = np.asarray(indices)
+    if values.ndim != 1:
+        raise ValueError(f"{name} must be a 1D index array.")
     if values.dtype.kind not in "iu":
         raise ValueError(f"{name} must contain integer indices.")
     if not 0 <= n_rows <= np.iinfo(np.int32).max + 1:
@@ -775,8 +768,8 @@ def _partition_from_host_cache(cache: CuPyMLFMMHostCacheData) -> CuPyMLFMMPartit
     seen[indices] = True
     if not seen.all():
         raise ValueError("Packed leaf partition must cover every particle exactly once.")
-    if np.asarray(cache.near_positions_flat).size != 3 * n_particles:
-        raise ValueError("Near positions must contain three coordinates per particle.")
+    if np.shape(cache.near_positions_flat) != (3 * n_particles,):
+        raise ValueError("Near positions must be a flat array of three coordinates per particle.")
     return CuPyMLFMMPartitionData(
         leaf_particle_offsets_host=offsets,
         leaf_particle_indices_host=indices,
@@ -803,7 +796,6 @@ def _build_host_single_level(single: MLFMMSingleLevelOperators) -> CuPyHostSingl
     return CuPyHostSingleLevelData(
         source_order=single.source_order,
         translator_order=single.translator_order,
-        grid_order=single.grid_order,
         grid=DirectionalGridShape.from_grid(single.grid),
         particle_basis=single.particle_basis,
         directions=single.grid.directions,
@@ -827,7 +819,6 @@ def _build_host_multilevel(multilevel: MLFMMMultilevelOperators) -> CuPyHostMult
                 level=level.level,
                 n_boxes=len(level.coords),
                 translator_order=level.translator_order,
-                grid_order=level.grid_order,
                 grid=DirectionalGridShape.from_grid(level.grid),
                 far_offset_batches=_copy_batches_host(level.far_offset_batches),
                 offset_diagonals={
@@ -955,7 +946,6 @@ def _build_mlfmm_cupy_host_cache(
         lmax=int(coupling.lmax),
         k=complex(coupling.k),
         stage=str(coupling.resolved_plan.stage),
-        dtype=np.dtype(coupling.dtype),
         near_dtype=np.dtype(coupling.near_dtype),
         n_particles=int(np.asarray(coupling.positions).shape[0]),
         leaf_particle_offsets=np.ascontiguousarray(leaf_offsets, dtype=np.int32),
@@ -1049,7 +1039,9 @@ def _upload_leaf_groups(
         ):
             raise ValueError("Leaf geometry schedule dimensions are inconsistent.")
         indices = _validated_host_indices(
-            group.particle_indices, n_rows=particles.size, name="leaf group particle indices"
+            group.particle_indices.reshape(-1),
+            n_rows=particles.size,
+            name="leaf group particle indices",
         ).reshape(len(ids), group.occupancy)
         deltas = np.ascontiguousarray(group.pair_deltas, dtype=np.float64).reshape(-1, 3)
         if len(ids) and np.any(ids[1:] <= ids[:-1]):
@@ -1075,6 +1067,50 @@ def _upload_leaf_groups(
     return tuple(result)
 
 
+def _validate_sampled_vectors(
+    batches: dict[Offset3, tuple[np.ndarray, np.ndarray]],
+    vectors: dict[Offset3, np.ndarray],
+    *,
+    n_directions: int,
+    name: str,
+) -> None:
+    """Require one correctly shaped angular vector per prepared schedule."""
+    if batches.keys() != vectors.keys():
+        raise ValueError(f"{name} keys must match the prepared schedule keys.")
+    for key, vector in vectors.items():
+        if np.shape(vector) != (n_directions,):
+            raise ValueError(f"{name}[{key}] must have shape ({n_directions},).")
+
+
+def _upload_sampled_vectors(vectors: dict[Offset3, np.ndarray], *, cupy: Any) -> dict[Offset3, Any]:
+    return {
+        key: cupy.asarray(np.ascontiguousarray(value, dtype=np.complex128))
+        for key, value in vectors.items()
+    }
+
+
+def _upload_leaf_boundary(
+    *,
+    grid: DirectionalGridShape,
+    source_order: int,
+    basis: np.ndarray,
+    directions: np.ndarray,
+    k: complex,
+    cupy: Any,
+) -> CuPyLeafBoundaryData:
+    """Validate the packed angular boundary before native kernels read it."""
+    if np.shape(directions) != (grid.n_directions, 3):
+        raise ValueError("MLFMM leaf directions must match the angular grid and Cartesian axes.")
+    if np.shape(basis) != (2, grid.n_directions, n_modes(source_order)):
+        raise ValueError("MLFMM leaf basis must match the angular grid and source order.")
+    return CuPyLeafBoundaryData(
+        grid=grid,
+        basis=cupy.asarray(basis, dtype=cupy.complex128, order="C"),
+        directions=cupy.asarray(directions, dtype=cupy.float64, order="C"),
+        k=complex(k),
+    )
+
+
 def _upload_single_level(
     single: CuPyHostSingleLevelData,
     partition: CuPyMLFMMPartitionData,
@@ -1084,22 +1120,23 @@ def _upload_single_level(
 ) -> CuPyMLFMMSingleLevelData:
     grid = single.grid
     n_leaves = int(partition.leaf_particle_offsets_host.size - 1)
-    diagonals = {}
-    for offset, diagonal in single.offset_diagonals.items():
-        values = _as_numpy_1d(diagonal, dtype=np.complex128, name=f"single_level.diag[{offset}]")
-        if len(values) != grid.n_directions:
-            raise ValueError("Sampled translator and angular grid dimensions differ.")
-        diagonals[offset] = cupy.asarray(values)
+    _validate_sampled_vectors(
+        single.far_offset_batches,
+        single.offset_diagonals,
+        n_directions=grid.n_directions,
+        name="single_level.diagonals",
+    )
     return CuPyMLFMMSingleLevelData(
         source_order=single.source_order,
         translator_order=single.translator_order,
-        grid_order=single.grid_order,
         n_leaves=n_leaves,
-        boundary=CuPyLeafBoundaryData(
+        boundary=_upload_leaf_boundary(
             grid=grid,
-            basis=cupy.asarray(single.particle_basis, dtype=cupy.complex128, order="C"),
-            directions=cupy.asarray(single.directions, dtype=cupy.float64, order="C"),
-            k=complex(k),
+            source_order=single.source_order,
+            basis=single.particle_basis,
+            directions=single.directions,
+            k=k,
+            cupy=cupy,
         ),
         leaf_groups=_upload_leaf_groups(single.leaf_groups, partition=partition, cupy=cupy),
         far_offset_batches=_upload_offset_batches(
@@ -1109,25 +1146,22 @@ def _upload_single_level(
             n_source_rows=n_leaves,
             n_destination_rows=n_leaves,
         ),
-        offset_diagonals=diagonals,
+        offset_diagonals=_upload_sampled_vectors(single.offset_diagonals, cupy=cupy),
     )
 
 
 def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
     grid = level.grid
-    diagonals = {}
-    for offset, diagonal in level.offset_diagonals.items():
-        values = _as_numpy_1d(
-            diagonal, dtype=np.complex128, name=f"level[{level.level}].diag[{offset}]"
-        )
-        if len(values) != grid.n_directions:
-            raise ValueError("Sampled translator and angular grid dimensions differ.")
-        diagonals[offset] = cupy.asarray(values)
+    _validate_sampled_vectors(
+        level.far_offset_batches,
+        level.offset_diagonals,
+        n_directions=grid.n_directions,
+        name=f"level[{level.level}].diagonals",
+    )
     return CuPyMLFMMLevelData(
         level=level.level,
         n_boxes=level.n_boxes,
         translator_order=level.translator_order,
-        grid_order=level.grid_order,
         grid=grid,
         far_offset_batches=_upload_offset_batches(
             level.far_offset_batches,
@@ -1136,7 +1170,7 @@ def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
             n_source_rows=level.n_boxes,
             n_destination_rows=level.n_boxes,
         ),
-        offset_diagonals=diagonals,
+        offset_diagonals=_upload_sampled_vectors(level.offset_diagonals, cupy=cupy),
     )
 
 
@@ -1171,6 +1205,32 @@ def _upload_transfer(
     _validate_transfer_child_coverage(
         transfer.batches_by_shift, n_children=levels[transfer.child_level].n_boxes
     )
+    child_grid = levels[transfer.child_level].grid
+    parent_grid = levels[transfer.parent_level].grid
+    for name, vectors in (
+        ("phase_up", transfer.phase_up_by_shift),
+        ("phase_down", transfer.phase_down_by_shift),
+    ):
+        _validate_sampled_vectors(
+            transfer.batches_by_shift,
+            vectors,
+            n_directions=parent_grid.n_directions,
+            name=f"transfer[{transfer.child_level}].{name}",
+        )
+    # Compare both angular axes, not just their product: equal flattened
+    # direction counts need not describe the same spectral factorization.
+    interpolation = transfer.interpolation
+    azimuth_shape = (parent_grid.n_alpha // 2, child_grid.n_alpha // 2)
+    polar_shape = (parent_grid.n_beta, child_grid.n_beta)
+    if (
+        parent_grid.n_alpha % 2
+        or child_grid.n_alpha % 2
+        or interpolation.azimuth_symmetric.shape != azimuth_shape
+        or interpolation.azimuth_antisymmetric.shape != azimuth_shape
+        or interpolation.polar_cosine.shape != polar_shape
+        or interpolation.polar_sine.shape != polar_shape
+    ):
+        raise ValueError("MLFMM transfer factors must match both adjacent angular grids.")
     map_up = upload_directional_transfer(transfer.interpolation, cupy=cupy)
     return CuPyMLFMMTransferData(
         child_level=transfer.child_level,
@@ -1184,14 +1244,8 @@ def _upload_transfer(
             n_source_rows=levels[transfer.child_level].n_boxes,
             n_destination_rows=levels[transfer.parent_level].n_boxes,
         ),
-        phase_up_by_shift={
-            key: cupy.asarray(value, dtype=cupy.complex128)
-            for key, value in transfer.phase_up_by_shift.items()
-        },
-        phase_down_by_shift={
-            key: cupy.asarray(value, dtype=cupy.complex128)
-            for key, value in transfer.phase_down_by_shift.items()
-        },
+        phase_up_by_shift=_upload_sampled_vectors(transfer.phase_up_by_shift, cupy=cupy),
+        phase_down_by_shift=_upload_sampled_vectors(transfer.phase_down_by_shift, cupy=cupy),
     )
 
 
@@ -1228,11 +1282,13 @@ def _upload_multilevel(
     )
     return CuPyMLFMMMultilevelData(
         source_order=multilevel.source_order,
-        boundary=CuPyLeafBoundaryData(
+        boundary=_upload_leaf_boundary(
             grid=levels[multilevel.leaf_level].grid,
-            basis=cupy.asarray(multilevel.particle_basis, dtype=cupy.complex128, order="C"),
-            directions=cupy.asarray(multilevel.directions, dtype=cupy.float64, order="C"),
-            k=complex(k),
+            source_order=multilevel.source_order,
+            basis=multilevel.particle_basis,
+            directions=multilevel.directions,
+            k=k,
+            cupy=cupy,
         ),
         levels=levels,
         transfers=transfers,
@@ -1298,6 +1354,31 @@ def _resolve_exact_near_static_tables_from_host_cache(
     )
 
 
+def _validate_exact_near_radial_layout(cache: CuPyMLFMMHostCacheData) -> None:
+    """Check the radius-major stride and endpoint used by the native kernel."""
+    last_index = cache.near_last_index
+    if not isinstance(last_index, (int, np.integer)) or last_index < 1:
+        raise ValueError("Near radial last index must be a positive integer.")
+    n_orders = 2 * cache.lmax + 1
+    count = (int(last_index) + 1) * n_orders
+    if cache.lmax < 1 or count > int(np.iinfo(np.int32).max) + 1:
+        raise ValueError("Near radial table does not fit native int32 indexing.")
+    for component in (cache.near_lut_re, cache.near_lut_im):
+        if np.shape(component) != (count,):
+            raise ValueError(
+                "Near radial components must match the packed radial stride and endpoint."
+            )
+    real_dtype = np.empty((), dtype=cache.near_dtype).real.dtype
+    inv_dr = cache.near_inv_dr
+    max_finite = float(np.finfo(real_dtype).max)
+    if not (np.isfinite(inv_dr) and 0 < inv_dr <= max_finite):
+        raise ValueError("Near radial inverse spacing must be positive and representable.")
+    with np.errstate(under="ignore"):
+        stored_inv_dr = real_dtype.type(inv_dr)
+    if stored_inv_dr == 0:
+        raise ValueError("Near radial inverse spacing underflows the native real dtype.")
+
+
 def _upload_exact_near_pair_data_from_host_cache(
     cache: CuPyMLFMMHostCacheData, *, partition: CuPyMLFMMPartitionData, cupy: Any
 ) -> CuPyMLFMMNearPairData:
@@ -1318,6 +1399,7 @@ def _upload_exact_near_pair_data_from_host_cache(
             "CuPy MLFMM near path supports only complex64/complex128 near dtypes. "
             f"Got {near_dtype!r}."
         )
+    _validate_exact_near_radial_layout(cache)
     (
         plm_coeffs,
         compact_re_ab,
@@ -1330,7 +1412,7 @@ def _upload_exact_near_pair_data_from_host_cache(
     return CuPyMLFMMNearPairData(
         near_dtype=near_dtype,
         positions=cupy.asarray(
-            np.ascontiguousarray(np.asarray(cache.near_positions_flat).reshape(-1)),
+            np.ascontiguousarray(cache.near_positions_flat),
             dtype=cupy.float64,
             blocking=True,
         ),
@@ -1355,12 +1437,12 @@ def _upload_exact_near_pair_data_from_host_cache(
             blocking=True,
         ),
         lut_re=cupy.asarray(
-            np.ascontiguousarray(np.asarray(cache.near_lut_re).reshape(-1)),
+            np.ascontiguousarray(cache.near_lut_re),
             dtype=cupy_real_dtype,
             blocking=True,
         ),
         lut_im=cupy.asarray(
-            np.ascontiguousarray(np.asarray(cache.near_lut_im).reshape(-1)),
+            np.ascontiguousarray(cache.near_lut_im),
             dtype=cupy_real_dtype,
             blocking=True,
         ),
@@ -2452,13 +2534,13 @@ def _ensure_exact_near_workspace(
     n_particles: int,
     nm: int,
     nrhs: int,
-    near_dtype: np.dtype,
     cache: dict[CuPyMLFMMNearWorkspaceKey, CuPyMLFMMNearWorkspace],
     cupy: Any,
 ) -> CuPyMLFMMNearWorkspace:
     """Return the reusable exact-near workspace for the active runtime shape."""
 
     near = prepared.near_pairs
+    near_dtype = np.dtype(near.near_dtype)
     key = CuPyMLFMMNearWorkspaceKey(
         nrhs=int(nrhs),
         n_particles=int(n_particles),
@@ -2469,15 +2551,7 @@ def _ensure_exact_near_workspace(
     ws = cache.get(key)
     if ws is not None:
         return ws
-    if np.dtype(near_dtype) == np.dtype(np.complex64):
-        cupy_near_dtype = cupy.complex64
-    elif np.dtype(near_dtype) == np.dtype(np.complex128):
-        cupy_near_dtype = cupy.complex128
-    else:
-        raise ValueError(
-            "CuPy MLFMM near workspace supports only complex64/complex128 near dtypes. "
-            f"Got {np.dtype(near_dtype)!r}."
-        )
+    cupy_near_dtype = _cupy_complex_dtype(near_dtype, cupy=cupy)
     cache.clear()
     ws = CuPyMLFMMNearWorkspace(
         nrhs=int(key.nrhs),
@@ -4906,15 +4980,11 @@ class CuPyMLFMMCouplingOperator:
     complex128. Returned arrays never expose reusable workspace storage.
     """
 
-    lmax: int
-    n_particles: int
-    k: complex
     prepared_data: CuPyMLFMMPreparedData
     host_cache: CuPyMLFMMHostCacheData | None = field(default=None, repr=False)
     host_cache_summary: dict[str, object] | None = field(default=None, repr=False)
     host_cache_policy: CuPyMLFMMHostCachePolicy = field(default_factory=CuPyMLFMMHostCachePolicy)
     dtype: np.dtype = COMPLEX128_DTYPE
-    near_dtype: np.dtype = COMPLEX128_DTYPE
     _last_resolved_streamed_far_chunk_box_cap: int | None = field(
         default=None, init=False, repr=False
     )
@@ -4949,6 +5019,22 @@ class CuPyMLFMMCouplingOperator:
         CuPyMLFMMMultilevelWorkspaceKey, CuPyMLFMMMultilevelWorkspace
     ] = field(default_factory=dict, init=False, repr=False)
 
+    @property
+    def lmax(self) -> int:
+        return self.prepared_data.lmax
+
+    @property
+    def n_particles(self) -> int:
+        return int(self.prepared_data.near_pairs.positions.size) // 3
+
+    @property
+    def k(self) -> complex:
+        return self.prepared_data.k
+
+    @property
+    def near_dtype(self) -> np.dtype:
+        return self.prepared_data.near_pairs.near_dtype
+
     def _update_device_pool_peak(self, *, cupy: Any) -> None:
         pool = cupy.get_default_memory_pool()
         self._device_pool_peak_used_bytes = max(
@@ -4968,7 +5054,7 @@ class CuPyMLFMMCouplingOperator:
                     "level": 2,
                     "n_boxes": single.n_leaves,
                     "translator_order": single.translator_order,
-                    "grid_order": single.grid_order,
+                    "grid_order": single.boundary.grid.order,
                     "n_directions": single.boundary.grid.n_directions,
                     "far_offset_count": len(single.far_offset_batches),
                 }
@@ -4988,7 +5074,7 @@ class CuPyMLFMMCouplingOperator:
                     "level": level.level,
                     "n_boxes": level.n_boxes,
                     "translator_order": level.translator_order,
-                    "grid_order": level.grid_order,
+                    "grid_order": level.grid.order,
                     "n_directions": level.grid.n_directions,
                     "far_offset_count": len(level.far_offset_batches),
                     "transfer_scratch_directions": level.transfer_scratch_directions,
@@ -5136,9 +5222,8 @@ class CuPyMLFMMCouplingOperator:
 
         started = start_timer()
         self._update_device_pool_peak(cupy=cupy)
-        out_dtype, near_dtype = np.dtype(self.dtype), np.dtype(self.near_dtype)
-        supported = {np.dtype(np.complex64), np.dtype(np.complex128)}
-        if out_dtype not in supported or near_dtype not in supported:
+        out_dtype = np.dtype(self.dtype)
+        if out_dtype not in {np.dtype(np.complex64), np.dtype(np.complex128)}:
             raise ValueError("CuPy MLFMM supports complex64 or complex128 coefficients.")
         nm, n_particles = n_modes(self.lmax), self.n_particles
         states, squeezed = _reshape_unknowns_to_particle_modes(
@@ -5155,7 +5240,6 @@ class CuPyMLFMMCouplingOperator:
             n_particles=n_particles,
             nm=nm,
             nrhs=nrhs,
-            near_dtype=near_dtype,
             cache=self._near_workspace_cache,
             cupy=cupy,
         )
@@ -5286,15 +5370,11 @@ def prepare_mlfmm_cupy_coupling(
         None if retention == "none" else _runtime_host_cache_summary(host_cache, policy=policy)
     )
     return CuPyMLFMMCouplingOperator(
-        lmax=int(coupling.lmax),
-        n_particles=int(np.asarray(coupling.positions).shape[0]),
         prepared_data=prepared,
-        k=complex(coupling.k),
         host_cache=(host_cache if retention == "full" else None),
         host_cache_summary=host_cache_summary,
         host_cache_policy=policy,
         dtype=np.dtype(coupling.dtype),
-        near_dtype=np.dtype(coupling.near_dtype),
     )
 
 
@@ -5341,6 +5421,12 @@ def prepare_mlfmm_cupy_data(
     _validate_sampled_stage(
         stage, single_level=host_cache.single_level, multilevel=host_cache.multilevel
     )
+    sampled = (
+        host_cache.single_level if host_cache.single_level is not None else host_cache.multilevel
+    )
+    assert sampled is not None
+    if sampled.source_order != host_cache.lmax:
+        raise ValueError("MLFMM sampled source order must match the coupling order.")
 
     partition_data = _partition_from_host_cache(host_cache)
     cupy, _ = import_cupy()

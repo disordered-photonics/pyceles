@@ -196,6 +196,29 @@ def build_leaf_near_pairs(
     return tuple(near_pairs)
 
 
+def leaf_reception_schedule(
+    partition: MLFMMPartition, *, n_particles: int
+) -> tuple[Array, tuple[Array, ...]]:
+    """Map target particles to leaves and list their exact-near source leaves.
+
+    The canonical unordered pairs are emitted in increasing first/second
+    order, with one self pair per leaf. Expanding reciprocity therefore gives
+    increasing, duplicate-free neighbours without another sort or set.
+    Both receiving backends use these host-only indices.
+    """
+    if len(partition.leaves) > np.iinfo(np.int32).max + 1:
+        raise ValueError("MLFMM leaf IDs do not fit int32.")
+    particle_leaf = np.empty(n_particles, dtype=np.int32)
+    neighbours: list[list[int]] = [[] for _ in partition.leaves]
+    for leaf in partition.leaves:
+        particle_leaf[leaf.particle_indices] = leaf.id
+    for first, second in partition.leaf_near_pairs:
+        neighbours[first].append(second)
+        if first != second:
+            neighbours[second].append(first)
+    return particle_leaf, tuple(np.asarray(row, dtype=np.int32) for row in neighbours)
+
+
 def validate_leaf_size_floor(
     partition: MLFMMPartition,
     *,

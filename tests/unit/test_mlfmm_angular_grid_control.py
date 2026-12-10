@@ -49,7 +49,7 @@ def test_builders_preserve_translator_order_when_refining_grid(depth: int) -> No
             angular_grid_factor=2.0,
         )
         assert single.translator_order == 3
-        assert single.grid_order == 6
+        assert single.grid.order == 6
     else:
         multi = build_multilevel_mlfmm_operators(
             lmax=1,
@@ -61,7 +61,7 @@ def test_builders_preserve_translator_order_when_refining_grid(depth: int) -> No
         )
         for level in multi.levels[2:]:
             assert level.translator_order == 3
-            assert level.grid_order == 6
+            assert level.grid.order == 6
         transfer = multi.transfers[0]
         np.testing.assert_array_equal(
             transfer.anterpolation.to_dense(), transfer.interpolation.to_dense().T

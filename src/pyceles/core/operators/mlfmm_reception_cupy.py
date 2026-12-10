@@ -13,7 +13,7 @@ from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, import_cupy, is_cupy_array
 from pyceles.core.indexing import index_vswf, iter_modes, n_modes
 
-from .mlfmm import MLFMMCouplingOperator
+from .mlfmm import MLFMMCouplingOperator, MLFMMSingleLevelOperators
 from .mlfmm_cupy import (
     CuPyHostTranslationTablesData,
     CuPyMLFMMHostCachePolicy,
@@ -28,6 +28,7 @@ from .mlfmm_cupy import (
 )
 from .mlfmm_directional import sampled_particle_basis
 from .mlfmm_leaf_cupy import receive_particle_directions
+from .mlfmm_partition import leaf_reception_schedule
 from .mlfmm_reception import _near_reception_radial_lut
 from .mode_metadata import rectangular_translation_data
 from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
@@ -63,16 +64,12 @@ class CuPyMLFMMRegularReception:
             compute_dtype=coupling.near_dtype, accum_dtype=accum_dtype
         )
         self._cupy, _ = import_cupy()
-        operators = (
-            coupling.single_level if coupling.single_level is not None else coupling.multilevel
+        operators = coupling.sampled_operators
+        grid = (
+            operators.grid
+            if isinstance(operators, MLFMMSingleLevelOperators)
+            else operators.levels[operators.leaf_level].grid
         )
-        if operators is None:
-            raise ValueError("MLFMM reception requires a sampled hierarchy")
-        if coupling.single_level is not None:
-            grid = coupling.single_level.grid
-        else:
-            assert coupling.multilevel is not None
-            grid = coupling.multilevel.levels[coupling.multilevel.leaf_level].grid
         # Validate output bandwidth before preparing a device hierarchy. The
         # caller's plan owns any required sampling-order increase.
         basis = (
@@ -95,15 +92,9 @@ class CuPyMLFMMRegularReception:
         self._leaves = partition.leaves
         self._positions = np.asarray(coupling.positions, dtype=float)
         self._centres = np.asarray([leaf.center for leaf in self._leaves], dtype=float)
-        self._owner_leaf = np.empty(len(self._positions), dtype=np.int32)
-        for leaf in self._leaves:
-            self._owner_leaf[leaf.particle_indices] = leaf.id
-        neighbours: list[list[int]] = [[] for _ in self._leaves]
-        for dst, src in partition.leaf_near_pairs:
-            neighbours[dst].append(src)
-            if dst != src:
-                neighbours[src].append(dst)
-        self._neighbours = tuple(np.asarray(items, dtype=np.int32) for items in neighbours)
+        self._particle_leaf, self._near_leaves = leaf_reception_schedule(
+            partition, n_particles=len(self._positions)
+        )
         self._near_lut = _near_reception_radial_lut(
             coupling, self.lmax_out, dtype=self.compute_dtype
         )
@@ -158,7 +149,7 @@ class CuPyMLFMMRegularReception:
         sources, rows = [], []
         count = 0
         for row, owner in enumerate(owners):
-            for source_leaf in self._neighbours[self._owner_leaf[owner]]:
+            for source_leaf in self._near_leaves[self._particle_leaf[owner]]:
                 source_ids = self._leaves[source_leaf].particle_indices
                 source_ids = source_ids[(source_ids != owner) & active[source_ids]]
                 cursor = 0
@@ -236,7 +227,7 @@ class CuPyMLFMMRegularReception:
             len(self._positions), n_modes(self.lmax_in), 1
         )
         active = asnumpy(cp.any(values, axis=(1, 2)))
-        query_leaves = self._owner_leaf[targets]
+        query_leaves = self._particle_leaf[targets]
         order = np.argsort(query_leaves, kind="stable")
         leaves, starts, counts = np.unique(
             query_leaves[order], return_index=True, return_counts=True
@@ -256,7 +247,7 @@ class CuPyMLFMMRegularReception:
             for start in range(0, len(queries), batch_size):
                 rows = queries[start : start + batch_size]
                 owners = targets[rows]
-                owner_leaves = self._owner_leaf[owners]
+                owner_leaves = self._particle_leaf[owners]
                 incoming_rows = cp.asarray(
                     [incoming_row_by_leaf[int(leaf)] for leaf in owner_leaves], dtype=cp.int32
                 )

@@ -14,11 +14,10 @@ from pyceles.core.translation import RadialLUT, translation_ab5_table, translati
 from .mlfmm import (
     MLFMMCouplingOperator,
     MLFMMSingleLevelOperators,
-    _multilevel_incoming_directions,
-    _single_level_incoming_directions,
+    _sampled_incoming_directions,
 )
 from .mlfmm_directional import receive_particle_directions, sampled_particle_basis
-from .mlfmm_partition import leaf_near_distance_bound
+from .mlfmm_partition import leaf_near_distance_bound, leaf_reception_schedule
 from .reception import ReceivingCallback, _receiving_targets
 
 
@@ -72,12 +71,7 @@ class MLFMMRegularReception:
         _, self.accum_dtype = resolve_compute_accum_dtypes(
             compute_dtype=coupling.near_dtype, accum_dtype=accum_dtype
         )
-        operators = (
-            coupling.single_level if coupling.single_level is not None else coupling.multilevel
-        )
-        if operators is None:
-            raise ValueError("MLFMM reception requires a prepared sampled hierarchy")
-        self._operators = operators
+        self._operators = coupling.sampled_operators
         partition = self._operators.partition
         self._grid = (
             self._operators.grid
@@ -89,15 +83,10 @@ class MLFMMRegularReception:
             if lmax_out == coupling.lmax
             else sampled_particle_basis(lmax_out, self._grid.order)[1]
         )
-        self._particle_leaf = np.empty(len(coupling.positions), dtype=np.intp)
         self._centres = np.asarray([leaf.center for leaf in partition.leaves], dtype=float)
-        for leaf in partition.leaves:
-            self._particle_leaf[leaf.particle_indices] = leaf.id
-        neighbours: list[set[int]] = [set() for _ in partition.leaves]
-        for first, second in partition.leaf_near_pairs:
-            neighbours[first].add(second)
-            neighbours[second].add(first)
-        self._near_leaves = tuple(tuple(sorted(items)) for items in neighbours)
+        self._particle_leaf, self._near_leaves = leaf_reception_schedule(
+            partition, n_particles=len(coupling.positions)
+        )
         full_order = max(coupling.lmax, lmax_out)
         self._near_lut = _near_reception_radial_lut(
             coupling, lmax_out, dtype=coupling.radial_lut.dtype
@@ -145,18 +134,9 @@ class MLFMMRegularReception:
         source = np.asarray(coeffs).reshape(len(coupling.positions), n_modes(coupling.lmax))
         if not len(targets):
             return
-        if isinstance(self._operators, MLFMMSingleLevelOperators):
-            incoming = _single_level_incoming_directions(
-                k=coupling.k,
-                x=source,
-                operators=self._operators,
-            )
-        else:
-            incoming = _multilevel_incoming_directions(
-                k=coupling.k,
-                x=source,
-                operators=self._operators,
-            )
+        incoming = _sampled_incoming_directions(
+            k=coupling.k, x=source[..., None], operators=self._operators
+        )
         near_source = np.asarray(source, dtype=coupling.near_dtype).astype(
             self.accum_dtype, copy=False
         )
