@@ -934,8 +934,12 @@ def _build_mlfmm_cupy_host_cache(
     real_dtype: type[np.floating[Any]] = (
         np.float32 if near_dtype == np.dtype(np.complex64) else np.float64
     )
+    # The CPU coupling has already certified the native physical query domain.
+    # Derive guarded storage from its double samples, not an unchecked cast of
+    # the (possibly unrepresentable) singular prefix.
+    native_lut = coupling.radial_lut.with_storage(lmax=coupling.lmax, dtype=near_dtype)
     near_lut_re, near_lut_im = pack_linear_radial_lut(
-        coupling.radial_lut, lmax=int(coupling.lmax), real_dtype=real_dtype
+        native_lut, lmax=int(coupling.lmax), real_dtype=real_dtype
     )
     partition = coupling.resolved_plan.partition
     leaf_offsets, leaf_indices = _pack_index_lists(
@@ -959,8 +963,8 @@ def _build_mlfmm_cupy_host_cache(
         near_src_leaf_indices=np.ascontiguousarray(src_leaf_indices, dtype=np.int32),
         near_lut_re=near_lut_re,
         near_lut_im=near_lut_im,
-        near_inv_dr=float(coupling.radial_lut._inv_dr),
-        near_last_index=int(coupling.radial_lut._last_index),
+        near_inv_dr=float(native_lut._inv_dr),
+        near_last_index=int(native_lut._last_index),
         single_level=(
             _build_host_single_level(coupling.single_level)
             if coupling.single_level is not None
@@ -1363,12 +1367,14 @@ def _validate_exact_near_radial_layout(cache: CuPyMLFMMHostCacheData) -> None:
     count = (int(last_index) + 1) * n_orders
     if cache.lmax < 1 or count > int(np.iinfo(np.int32).max) + 1:
         raise ValueError("Near radial table does not fit native int32 indexing.")
+    real_dtype = np.empty((), dtype=cache.near_dtype).real.dtype
     for component in (cache.near_lut_re, cache.near_lut_im):
         if np.shape(component) != (count,):
             raise ValueError(
                 "Near radial components must match the packed radial stride and endpoint."
             )
-    real_dtype = np.empty((), dtype=cache.near_dtype).real.dtype
+        if np.asarray(component).dtype != real_dtype or not np.all(np.isfinite(component)):
+            raise ValueError("Near radial components must be finite in the native real dtype.")
     inv_dr = cache.near_inv_dr
     max_finite = float(np.finfo(real_dtype).max)
     if not (np.isfinite(inv_dr) and 0 < inv_dr <= max_finite):

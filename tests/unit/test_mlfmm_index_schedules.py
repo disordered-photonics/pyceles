@@ -612,6 +612,8 @@ def test_device_runtime_and_near_workspace_use_prepared_metadata() -> None:
         ({"near_last_index": 2**31}, "int32 indexing"),
         ({"near_lut_re": np.zeros(8)}, "packed radial stride"),
         ({"near_lut_im": np.zeros((3, 3))}, "packed radial stride"),
+        ({"near_lut_re": np.full(9, np.inf, dtype=np.float32)}, "finite in the native"),
+        ({"near_lut_re": np.zeros(9, dtype=np.float64)}, "finite in the native"),
         ({"near_inv_dr": float("inf")}, "representable"),
         ({"near_inv_dr": 0.0}, "representable"),
         ({"near_inv_dr": 1e40}, "representable"),

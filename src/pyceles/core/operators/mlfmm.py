@@ -40,6 +40,7 @@ from .mlfmm_partition import (
     uniform_box_coords,
     validate_leaf_size_floor,
 )
+from .mlfmm_radial import validate_near_radial_queries
 from .mlfmm_transfer import DirectionalTransfer, apply_directional_transfer
 
 MLFMMStage = Literal["direct", "single_level", "multilevel"]
@@ -249,6 +250,15 @@ class MLFMMCouplingOperator:
             raise ValueError("MLFMM sampled operators must share the resolved leaf partition.")
         if operators.source_order != self.lmax:
             raise ValueError("MLFMM sampled source order must match the coupling order.")
+        _validate_near_radial_source(self.radial_lut, lmax=self.lmax, k=self.k)
+        # The reference builds near translation blocks from double samples.
+        # Certify the same guarded radial domain as the requested device
+        # precision without changing the reference's block arithmetic.
+        self.radial_lut = self.radial_lut.with_storage(
+            lmax=self.radial_lut.lmax, dtype=np.complex128
+        )
+        native_lut = self.radial_lut.with_storage(lmax=self.lmax, dtype=self.near_dtype)
+        validate_near_radial_queries(native_lut, self.positions, operators.partition)
         if self.cache_translation_blocks and self._exact_block_cache is None:
             self._exact_block_cache = {}
 
@@ -1536,6 +1546,13 @@ def apply_sampled_mlfmm(
     return y_near.reshape(values.shape), y_far.reshape(values.shape)
 
 
+def _validate_near_radial_source(lut: RadialLUT, *, lmax: int, k: complex) -> None:
+    if lut.lmax < lmax:
+        raise ValueError("MLFMM radial table must cover the requested order.")
+    if lut.k != complex(k):
+        raise ValueError("MLFMM radial table wavenumber must match the coupling wavenumber.")
+
+
 def prepare_mlfmm_coupling(
     *,
     lmax: int,
@@ -1561,8 +1578,10 @@ def prepare_mlfmm_coupling(
     For non-direct MLFMM stages, sampled-far operators are always prepared in
     complex128 while exact-near interactions keep the requested compute dtype.
     Radial samples retain double precision and cover only the resolved near
-    interactions. ``radial_lut_dr`` selects their spacing (zero or None uses
-    ``1e-2 / abs(k)``); an explicit ``radial_lut`` supplies its own policy.
+    interactions. Physical near queries must fit the guarded radial domain
+    of the requested compute precision. ``radial_lut_dr`` selects their spacing
+    (zero or None uses ``1e-2 / abs(k)``); an explicit ``radial_lut`` supplies
+    its own grid and interpolation policy.
     """
 
     t_prepare_start = perf_counter()
@@ -1593,21 +1612,6 @@ def prepare_mlfmm_coupling(
             dr=1.0e-2 / abs(k) if dr_user == 0.0 else dr_user,
             dtype=out_dtype if resolved.stage == "direct" else np.complex128,
         )
-    elif (
-        resolved.stage != "direct"
-        and radial_lut is not None
-        and np.dtype(radial_lut.dtype) != np.dtype(np.complex128)
-    ):
-        # Preserve double-precision near samples while respecting an explicit
-        # table's degree, extent, spacing and interpolation policy.
-        radial_lut = RadialLUT(
-            lmax=int(radial_lut.lmax),
-            k=k,
-            r_max=float(radial_lut.r_grid[-1]),
-            dr=float(radial_lut.dr),
-            interpolation=radial_lut.interpolation,
-            dtype=np.complex128,
-        )
     if show_progress:
         occupancies = np.asarray(
             [leaf.particle_indices.size for leaf in resolved.partition.leaves],
@@ -1626,6 +1630,10 @@ def prepare_mlfmm_coupling(
     out: CouplingOperator
     if resolved.stage == "direct":
         t_stage_start = perf_counter()
+        if radial_lut is not None and len(pts) > 1:
+            _validate_near_radial_source(radial_lut, lmax=lmax, k=k)
+            radial_lut = radial_lut.with_storage(lmax=lmax, dtype=out_dtype)
+            validate_near_radial_queries(radial_lut, pts, resolved.partition)
         ab5_table: np.ndarray | None = None
         if len(pts) > 1:
             ab5_table = (

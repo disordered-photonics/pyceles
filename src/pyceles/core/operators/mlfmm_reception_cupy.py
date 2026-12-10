@@ -29,6 +29,7 @@ from .mlfmm_cupy import (
 from .mlfmm_directional import sampled_particle_basis
 from .mlfmm_leaf_cupy import receive_particle_directions
 from .mlfmm_partition import leaf_reception_schedule
+from .mlfmm_radial import NativeRadialInterval
 from .mlfmm_reception import _near_reception_radial_lut
 from .mode_metadata import rectangular_translation_data
 from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
@@ -98,6 +99,7 @@ class CuPyMLFMMRegularReception:
         self._near_lut = _near_reception_radial_lut(
             coupling, self.lmax_out, dtype=self.compute_dtype
         )
+        self._near_query_domain = NativeRadialInterval.from_lut(self._near_lut)
         self._near_tables = self._make_near_tables()
         self._near_scratch: dict[str, Any] = {}
 
@@ -185,7 +187,7 @@ class CuPyMLFMMRegularReception:
         for rows, sources in self._near_pairs(owners, pair_cap, active):
             delta = self._positions[owners[rows]] - self._positions[sources]
             distances = np.linalg.norm(delta, axis=1)
-            self._near_lut.validate_interval(float(distances.min()), float(distances.max()))
+            self._near_query_domain.validate(float(distances.min()), float(distances.max()))
             blocks = _translation_blocks_from_pair_deltas(
                 delta,
                 tables=self._near_tables,

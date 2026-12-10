@@ -17,7 +17,8 @@ from .mlfmm import (
     _sampled_incoming_directions,
 )
 from .mlfmm_directional import receive_particle_directions, sampled_particle_basis
-from .mlfmm_partition import leaf_near_distance_bound, leaf_reception_schedule
+from .mlfmm_partition import leaf_reception_schedule
+from .mlfmm_radial import NativeRadialInterval
 from .reception import ReceivingCallback, _receiving_targets
 
 
@@ -27,24 +28,14 @@ def _near_reception_radial_lut(
     *,
     dtype: npt.DTypeLike,
 ) -> RadialLUT:
-    """Share adequate radial samples, otherwise extend only leaf-near work.
+    """Reuse the coupling grid and derive guarded receiving storage.
 
-    A different storage dtype needs its own finite-prefix guard. In
-    particular, narrowing double-precision samples during upload would not
-    preserve the representable-radius bound of a complex64 receiving table.
+    Extend the degree in double precision only when needed. A narrowed table
+    keeps its own physical guard; it never changes the radial grid or policy.
     """
     full_order = max(coupling.lmax, lmax_out)
-    base = coupling.radial_lut
-    if base.lmax >= full_order and base.dtype == np.dtype(dtype):
-        return base
-    return RadialLUT(
-        full_order,
-        coupling.k,
-        min(float(base.r_grid[-1]), leaf_near_distance_bound(coupling.resolved_plan.partition)),
-        base.dr,
-        interpolation=base.interpolation,
-        dtype=dtype,
-    )
+    wide = coupling.radial_lut.with_storage(lmax=full_order, dtype=np.complex128)
+    return wide.with_storage(lmax=full_order, dtype=dtype)
 
 
 class MLFMMRegularReception:
@@ -88,8 +79,9 @@ class MLFMMRegularReception:
             partition, n_particles=len(coupling.positions)
         )
         full_order = max(coupling.lmax, lmax_out)
-        self._near_lut = _near_reception_radial_lut(
-            coupling, lmax_out, dtype=coupling.radial_lut.dtype
+        self._near_lut = _near_reception_radial_lut(coupling, lmax_out, dtype=np.complex128)
+        self._near_query_domain = NativeRadialInterval.from_lut(
+            self._near_lut.with_storage(lmax=full_order, dtype=coupling.near_dtype)
         )
         self._near_ab5 = translation_ab5_table(full_order, dtype=np.complex128)
 
@@ -108,7 +100,7 @@ class MLFMMRegularReception:
                         continue
                     delta = positions[target] - positions[source]
                     distance = float(np.linalg.norm(delta))
-                    self._near_lut.validate_interval(distance, distance)
+                    self._near_query_domain.validate(distance, distance)
                     block = translation_block_rect(
                         self.lmax_out,
                         coupling.lmax,

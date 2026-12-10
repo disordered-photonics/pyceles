@@ -221,3 +221,39 @@ def test_supplied_field_table_can_cover_actual_distances_below_the_aabb_bound():
         points, positions, coeffs, k=1.3, lmax=1, lut=lut, show_progress=False
     )
     assert np.isfinite(e).all() and np.isfinite(h).all()
+
+
+def test_guarded_storage_reuses_wide_samples_and_preserves_degree_guards(monkeypatch):
+    import pyceles.core.translation as translation
+
+    wide = RadialLUT(6, 1.3, 0.1, 0.001)
+    expected = RadialLUT(6, 1.3, 0.1, 0.001, dtype=np.complex64)
+    lower_order = RadialLUT(2, 1.3, 0.1, 0.001, dtype=np.complex64)
+    before = wide.h.copy()
+    regular = wide.j
+
+    def no_resampling(*args, **kwargs):
+        raise AssertionError("Narrowing must reuse the prepared outgoing samples.")
+
+    monkeypatch.setattr(translation, "sph_hankel1", no_resampling)
+    narrow = wide.with_storage(lmax=6, dtype=np.complex64)
+    smaller = narrow.with_storage(lmax=2, dtype=np.complex64)
+    assert narrow.r_grid is wide.r_grid
+    assert narrow.minimum_hankel_radius == expected.minimum_hankel_radius
+    assert narrow.minimum_hankel_radius > wide.minimum_hankel_radius
+    assert smaller.minimum_hankel_radius == lower_order.minimum_hankel_radius
+    np.testing.assert_array_equal(narrow.h, expected.h)
+    np.testing.assert_array_equal(smaller.h, lower_order.h)
+    np.testing.assert_array_equal(wide.h, before)
+    assert wide.j is regular
+    assert "j" not in narrow.__dict__
+    assert narrow.j.dtype == np.dtype(np.complex64)
+
+
+def test_widening_radial_storage_recovers_samples_on_same_grid():
+    narrow = RadialLUT(6, 1.3, 0.1, 0.001, dtype=np.complex64)
+    wide = narrow.with_storage(lmax=6, dtype=np.complex128)
+    expected = RadialLUT(6, 1.3, 0.1, 0.001)
+    assert wide.r_grid is narrow.r_grid
+    assert wide.minimum_hankel_radius < narrow.minimum_hankel_radius
+    np.testing.assert_array_equal(wide.h, expected.h)

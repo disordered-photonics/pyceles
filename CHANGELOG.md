@@ -136,6 +136,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and near-field showcase plotting. Particle-centre fields use analytic limits.
 
 ### Fixed
+- MLFMM radial lookup storage is cast from double-precision samples with a
+  precision-specific guard, and exact-near radii outside the native lookup
+  range are rejected during preparation on both NumPy and CuPy.
 - Rectangular radial-table extensions preserve the supplied interpolation
   policy. Finite CuPy preparation consistently rejects nearest-neighbour
   tables instead of evaluating them with linear lookup.

@@ -1246,7 +1246,7 @@ def test_cupy_mlfmm_adjoint_depth_probe(max_depth: int) -> None:
         k=2.0 * np.pi / 550.0,
         particles=particles,
         n_medium=1.0 + 0j,
-        radial_lut_dr=5.0,
+        radial_lut_dr=1.0,
         cache_translation_blocks=False,
         operator_dtype=np.complex128,
         coupling_backend="mlfmm",

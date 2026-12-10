@@ -155,7 +155,7 @@ def test_mlfmm_explicit_radial_policy_is_preserved_and_unambiguous(monkeypatch) 
     monkeypatch.setattr(device, "import_cupy", unexpected_device_import)
     monkeypatch.setattr(receiving, "import_cupy", unexpected_device_import)
     positions, radii, k = _adjoint_hierarchy_fixture()
-    lut = RadialLUT(3, k, 5000.0, 5.0, interpolation="nearest", dtype=np.complex64)
+    lut = RadialLUT(3, k, 5000.0, 1.0, interpolation="nearest", dtype=np.complex64)
     options = MLFMMOptions(max_leaf_particles=1, max_depth=2, accuracy_level=1)
     with pytest.raises(ValueError, match="either radial_lut or radial_lut_dr"):
         prepare_mlfmm_coupling(
@@ -180,7 +180,7 @@ def test_mlfmm_explicit_radial_policy_is_preserved_and_unambiguous(monkeypatch) 
     assert coupling.radial_lut.lmax == lut.lmax
     assert coupling.radial_lut.interpolation == "nearest"
     assert coupling.radial_lut.dr == lut.dr
-    assert coupling.radial_lut.r_grid[-1] >= lut.r_grid[-1]
+    np.testing.assert_array_equal(coupling.radial_lut.r_grid, lut.r_grid)
     for prepare in (
         build_mlfmm_cupy_host_cache,
         prepare_mlfmm_cupy_coupling,
@@ -196,28 +196,32 @@ def test_mlfmm_explicit_radial_policy_is_preserved_and_unambiguous(monkeypatch) 
 def test_cupy_host_cache_packs_near_radials_at_source_order(lut_lmax: int) -> None:
     """Host packing must match the CUDA kernel stride, independently of LUT order."""
     positions, radii, k = _adjoint_hierarchy_fixture()
-    radial_lut = RadialLUT(lmax=lut_lmax, k=k, r_max=5000.0, dr=5.0)
-    coupling = prepare_mlfmm_coupling(
-        lmax=1,
-        k=k,
-        positions=positions,
-        particle_circumscribing_radii=radii,
-        radial_lut=radial_lut,
-        options=MLFMMOptions(
-            max_leaf_particles=1,
-            max_depth=2,
-            accuracy_level=1,
-            order_additive=0,
-        ),
-    )
-    assert isinstance(coupling, MLFMMCouplingOperator)
-    if lut_lmax < coupling.lmax:
+    radial_lut = RadialLUT(lmax=lut_lmax, k=k, r_max=5000.0, dr=1.0)
+
+    def prepare():
+        return prepare_mlfmm_coupling(
+            lmax=1,
+            k=k,
+            positions=positions,
+            particle_circumscribing_radii=radii,
+            radial_lut=radial_lut,
+            options=MLFMMOptions(
+                max_leaf_particles=1,
+                max_depth=2,
+                accuracy_level=1,
+                order_additive=0,
+            ),
+        )
+
+    if lut_lmax < 1:
         with pytest.raises(ValueError, match="radial table must cover the requested order"):
-            build_mlfmm_cupy_host_cache(coupling)
+            prepare()
         return
+    coupling = prepare()
+    assert isinstance(coupling, MLFMMCouplingOperator)
 
     cache = build_mlfmm_cupy_host_cache(coupling)
-    reference = RadialLUT(lmax=1, k=k, r_max=5000.0, dr=5.0)
+    reference = RadialLUT(lmax=1, k=k, r_max=5000.0, dr=1.0)
     shape = (reference.r_grid.size, 2 * coupling.lmax + 1)
     np.testing.assert_array_equal(cache.near_lut_re.reshape(shape), reference.h.real.T)
     np.testing.assert_array_equal(cache.near_lut_im.reshape(shape), reference.h.imag.T)
@@ -233,7 +237,7 @@ def test_gpu_coupling_with_higher_order_lut_matches_numpy_actions(cupy_runtime, 
     # occupancy 2, without changing the small exact-near diagnostic pairs.
     positions = np.vstack((positions, positions[:1] + np.array([400.0, 200.0, 300.0])))
     radii = np.r_[radii, 1.0]
-    lut = RadialLUT(lmax=3, k=k, r_max=5000.0, dr=5.0)
+    lut = RadialLUT(lmax=3, k=k, r_max=5000.0, dr=1.0)
     device_coupling: CuPyMLFMMCouplingOperator | CuPyPairwiseCouplingOperator
     if method == "mlfmm":
         coupling = prepare_mlfmm_coupling(
@@ -278,7 +282,7 @@ def test_mlfmm_adjoint_matches_inner_product_across_hierarchy_depths(
     """The exact-near plus sampled-far MLFMM map has a valid Hermitian adjoint."""
 
     positions, radii, k = _adjoint_hierarchy_fixture()
-    radial_lut = RadialLUT(lmax=8, k=k, r_max=5000.0, dr=5.0, dtype=np.complex128)
+    radial_lut = RadialLUT(lmax=8, k=k, r_max=5000.0, dr=1.0, dtype=np.complex128)
     coupling = prepare_mlfmm_coupling(
         lmax=1,
         k=k,
@@ -1370,7 +1374,7 @@ def test_sampled_stage_must_match_its_only_prepared_payload(monkeypatch) -> None
             k=k,
             positions=positions,
             particle_circumscribing_radii=radii,
-            radial_lut_dr=5.0,
+            radial_lut_dr=1.0,
             options=MLFMMOptions(
                 max_leaf_particles=1, max_depth=depth, accuracy_level=1, order_additive=0
             ),
@@ -1422,7 +1426,7 @@ def test_sampled_apply_requires_linear_system_shape(depth):
         k=k,
         positions=positions,
         particle_circumscribing_radii=radii,
-        radial_lut_dr=5.0,
+        radial_lut_dr=1.0,
         options=MLFMMOptions(max_leaf_particles=1, max_depth=depth, accuracy_level=1),
     )
     assert isinstance(coupling, MLFMMCouplingOperator)

@@ -217,7 +217,8 @@ def test_reception_reuses_larger_radial_table_with_rectangular_kernel_stride(
     )
     coupling = replace(original, radial_lut=lut)
     receiver = CuPyMLFMMRegularReception(coupling, lmax_out=2, accum_dtype=np.complex128)
-    assert receiver._near_lut is lut
+    assert receiver._near_lut.r_grid is lut.r_grid
+    assert receiver._near_lut.lmax == 2
     assert receiver._near_tables.re_radial.size == len(lut.r_grid) * 5
     rng = np.random.default_rng(319)
     values = rng.normal(size=(len(coupling.positions), 6)) + 1j * rng.normal(
@@ -336,3 +337,30 @@ def test_single_precision_near_reception_matches_numpy_with_requested_accumulati
     actual = receiver.apply(cupy.asarray(values), targets)
     assert actual.dtype == np.dtype(accum_dtype)
     assert np.linalg.norm(asnumpy(actual) - reference) / np.linalg.norm(reference) < 2e-6
+
+
+def test_receiving_radial_storage_reuses_grid_and_resamples_only_for_higher_degree(
+    reception_hierarchy, monkeypatch
+):
+    import pyceles.core.translation as translation
+    from pyceles.core.operators.mlfmm_reception import _near_reception_radial_lut
+
+    coupling, _, _ = reception_hierarchy(2, 1.33, compute_dtype=np.complex64)
+    base = coupling.radial_lut
+    original = translation.sph_hankel1
+    calls: list[None] = []
+
+    def record(*args, **kwargs):
+        calls.append(None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(translation, "sph_hankel1", record)
+    same_order = _near_reception_radial_lut(coupling, coupling.lmax, dtype=np.complex64)
+    assert not calls
+    assert same_order.r_grid is base.r_grid
+    assert same_order.dtype == np.dtype(np.complex64)
+    extended = _near_reception_radial_lut(coupling, coupling.lmax + 1, dtype=np.complex64)
+    assert len(calls) == 1
+    assert extended.r_grid is base.r_grid
+    assert extended.lmax == coupling.lmax + 1
+    assert np.all(np.isfinite(extended.h))

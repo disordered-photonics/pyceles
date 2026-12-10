@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from copy import copy
 from functools import cache, cached_property
 
 import numpy as np
@@ -92,16 +93,49 @@ class RadialLUT:
         self.r_grid = self.dr * np.arange(n_grid, dtype=float)
         self._inv_dr = 1.0 / self.dr
         self._last_index = self.r_grid.size - 1
+        self._prepare_hankel_samples()
+
+    def _prepare_hankel_samples(self) -> None:
         z = (self.k * self.r_grid).astype(np.complex128)
         # Avoid evaluating spherical Hankel at exactly kr=0 (singular y_l term).
         # We mirror the near-field LUT policy: replace the first sample with the
-        # first positive-radius sample so interpolation for 0 < r < dr remains finite.
+        # first positive-radius sample as finite padding, not a physical query.
         if z.size > 1:
             z = z.copy()
             z[0] = z[1]
         values = sph_hankel1(np.arange(2 * self.lmax + 1)[:, None], z[None, :])
-        self.h, first_indices = _cast_radial_table_with_finite_guard(values, self.dtype)
-        self.minimum_hankel_radius = float(self.r_grid[first_indices.max()])
+        self.h, self._first_hankel_indices = _cast_radial_table_with_finite_guard(
+            values, self.dtype
+        )
+        self.minimum_hankel_radius = float(self.r_grid[self._first_hankel_indices.max()])
+
+    def with_storage(self, *, lmax: int, dtype: npt.DTypeLike) -> RadialLUT:
+        """Use the same radial grid with a different degree or storage precision.
+
+        Narrowing reuses existing double-precision samples. Keep each degree's
+        original guard: already padded entries cannot become physical samples.
+        Widening or increasing degree reevaluates on the original grid, rather
+        than promoting rounded samples or extending the requested interval.
+        Regular samples remain lazy and belong to the new storage policy.
+        """
+        lmax = int(lmax)
+        target = np.dtype(dtype)
+        if lmax < 0 or target not in (np.dtype(np.complex64), np.dtype(np.complex128)):
+            raise ValueError("Require nonnegative radial order and complex64/complex128 storage.")
+        if lmax == self.lmax and target == self.dtype:
+            return self
+        result = copy(self)
+        result.lmax = lmax
+        result.dtype = target
+        result.__dict__.pop("j", None)
+        if lmax > self.lmax or target.itemsize > self.dtype.itemsize:
+            result._prepare_hankel_samples()
+        else:
+            n_orders = 2 * lmax + 1
+            result.h, guard = _cast_radial_table_with_finite_guard(self.h[:n_orders], target)
+            result._first_hankel_indices = np.maximum(guard, self._first_hankel_indices[:n_orders])
+            result.minimum_hankel_radius = float(result.r_grid[result._first_hankel_indices.max()])
+        return result
 
     @cached_property
     def j(self) -> np.ndarray:
