@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from time import perf_counter
 from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 from scipy.spatial import cKDTree
+from tqdm.auto import tqdm
 
 from pyceles._arrays import owned_read_only_view
 from pyceles._cupy_memory import cupy_allocator_snapshot
@@ -35,7 +37,14 @@ from .groups import (
     PreparedParticleTGroup,
     plan_particle_t_groups,
 )
-from .mlfmm import MLFMMCouplingOperator, MLFMMOptions, prepare_mlfmm_coupling
+from .mlfmm import (
+    MLFMMOptions,
+    _direct_mlfmm_radial_lut,
+    _prepare_sampled_mlfmm_coupling,
+    _report_mlfmm_plan,
+    build_sampled_mlfmm_hierarchy,
+    resolve_mlfmm_plan,
+)
 from .mlfmm_cupy import CuPyMLFMMHostCachePolicy, prepare_mlfmm_cupy_coupling
 from .radial_policy import NativeRadialInterval
 from .reception import RegularReception
@@ -59,24 +68,6 @@ reference baseline so the resolved tree lands in a shallower (GPU-friendlier)
 regime on large workloads, while still honoring the leaf-size floor and max
 depth safety cap.
 """
-
-
-def _wrap_mlfmm_cupy_coupling(
-    coupling: MLFMMCouplingOperator,
-    *,
-    options: MLFMMOptions,
-) -> CouplingOperator:
-    """Upload one CPU-built finite MLFMM plan consistently."""
-
-    return cast(
-        CouplingOperator,
-        prepare_mlfmm_cupy_coupling(
-            coupling,
-            host_cache_policy=CuPyMLFMMHostCachePolicy(
-                collect_stream_stats=bool(options.collect_stream_stats)
-            ),
-        ),
-    )
 
 
 def prepare_mlfmm_reception(
@@ -111,20 +102,15 @@ def prepare_mlfmm_reception(
     # Numerical defaults belong to the original solve backend, even when
     # postprocessing is explicitly evaluated on the other backend.
     original_backend = backend if source_backend is None else source_backend
-    resolved = (
-        _CUPY_MLFMM_DEFAULT_OPTIONS if original_backend == "cupy" and options is None else options
+    resolved_options = options or (
+        _CUPY_MLFMM_DEFAULT_OPTIONS if original_backend == "cupy" else MLFMMOptions()
     )
-    coupling = prepare_mlfmm_coupling(
-        lmax=lmax_in,
-        k=k,
-        positions=positions,
+    plan = resolve_mlfmm_plan(
+        positions,
         particle_circumscribing_radii=circumscribing_radii,
-        radial_lut_dr=lut_dr,
-        options=resolved,
-        dtype=compute,
-        minimum_grid_order=lmax_out,
+        options=resolved_options,
     )
-    if isinstance(coupling, PairwiseCouplingOperator):
+    if plan.stage == "direct":
         # The geometry itself resolved to direct work, exactly as in the solve.
         return PairwiseRegularReception(
             positions,
@@ -136,19 +122,32 @@ def prepare_mlfmm_reception(
             accum_dtype=accum,
             backend=backend,
         )
-    hierarchy = cast(MLFMMCouplingOperator, coupling)
+    if min(lmax_in, lmax_out) < 1:
+        raise ValueError("reception orders must be positive")
+    hierarchy = build_sampled_mlfmm_hierarchy(
+        lmax=lmax_in,
+        k=k,
+        positions=positions,
+        partition=plan.partition,
+        options=resolved_options,
+        minimum_grid_order=lmax_out,
+    )
     if backend == "cupy":
         from .mlfmm_reception_cupy import CuPyMLFMMRegularReception
 
         return CuPyMLFMMRegularReception(
             hierarchy,
             lmax_out=lmax_out,
+            compute_dtype=compute,
             accum_dtype=accum,
+            lut_dr=lut_dr,
             host_cache_policy=CuPyMLFMMHostCachePolicy(
-                collect_stream_stats=bool(resolved is not None and resolved.collect_stream_stats)
+                collect_stream_stats=bool(resolved_options.collect_stream_stats)
             ),
         )
-    return MLFMMRegularReception(hierarchy, lmax_out=lmax_out, accum_dtype=accum)
+    return MLFMMRegularReception(
+        hierarchy, lmax_out=lmax_out, compute_dtype=compute, accum_dtype=accum, lut_dr=lut_dr
+    )
 
 
 def _prepare_diagonal_group(
@@ -255,6 +254,82 @@ def _prepare_particle_t_operator(
     )
 
 
+def _prepare_finite_coupling(
+    *,
+    positions: np.ndarray,
+    circumscribing_radii: np.ndarray,
+    lmax: int,
+    k: complex,
+    dr: float,
+    dtype: np.dtype,
+    use_cupy: bool,
+    coupling_name: str,
+    mlfmm_options: MLFMMOptions | None,
+    cache_translation_blocks: bool,
+    show_progress: bool,
+) -> CouplingOperator:
+    lut: RadialLUT | None = None
+    if coupling_name == "mlfmm":
+        started = perf_counter()
+        options = mlfmm_options or (_CUPY_MLFMM_DEFAULT_OPTIONS if use_cupy else MLFMMOptions())
+        plan = resolve_mlfmm_plan(
+            positions, particle_circumscribing_radii=circumscribing_radii, options=options
+        )
+        if show_progress:
+            _report_mlfmm_plan(plan, started)
+        if plan.stage != "direct":
+            coupling = _prepare_sampled_mlfmm_coupling(
+                positions,
+                plan,
+                lmax=lmax,
+                k=k,
+                options=options,
+                dr=dr,
+                dtype=dtype,
+                cache_translation_blocks=cache_translation_blocks,
+                show_progress=show_progress,
+            )
+            if show_progress:
+                tqdm.write(f"[MLFMM] prepare total elapsed_s={perf_counter() - started:.2f}")
+            if use_cupy:
+                return cast(
+                    CouplingOperator,
+                    prepare_mlfmm_cupy_coupling(
+                        coupling,
+                        host_cache_policy=CuPyMLFMMHostCachePolicy(
+                            collect_stream_stats=options.collect_stream_stats
+                        ),
+                    ),
+                )
+            return coupling
+        lut = _direct_mlfmm_radial_lut(
+            positions, plan.partition, lmax=lmax, k=k, dr=dr, dtype=dtype
+        )
+    elif len(positions) > 1:
+        # Bound actual pair queries at preparation so repeated lookups can
+        # stay unchecked. The host and native kernels use different arithmetic.
+        upper = conservative_set_diameter(positions)
+        lut = RadialLUT(max_degree=2 * lmax, k=k, r_max=upper, dr=dr or 1e-2 / abs(k), dtype=dtype)
+        distances, _ = cKDTree(positions).query(positions, k=[2])
+        lower = float(distances.min())
+        if use_cupy:
+            NativeRadialInterval.from_lut(lut).validate(lower, upper, context="Pairwise")
+        else:
+            lut.validate_interval(lower, upper)
+
+    if use_cupy:
+        return cast(CouplingOperator, CuPyPairwiseCouplingOperator(lmax, k, positions, lut, dtype))
+    return PairwiseCouplingOperator(
+        lmax=lmax,
+        k=k,
+        positions=positions,
+        ab5=translation_ab5_table(lmax, dtype=dtype) if lut is not None else None,
+        radial_lut=lut,
+        dtype=dtype,
+        cache_translation_blocks=cache_translation_blocks,
+    )
+
+
 def prepare_matvec(
     *,
     lmax: int,
@@ -316,107 +391,30 @@ def prepare_matvec(
                 "CuPy periodic workflows currently support Ewald or Rayleigh coupling."
             )
 
-    k_abs = float(abs(k_value))
     dr_user = float(radial_lut_dr)
     if not np.isfinite(dr_user) or dr_user < 0.0:
         raise ValueError(f"radial_lut_dr must be >= 0, got {dr_user}.")
 
-    def make_radial_lut() -> RadialLUT:
-        dr = (1.0e-2 / k_abs) if dr_user == 0.0 else dr_user
-        r_max = conservative_set_diameter(positions)
-        lut = RadialLUT(
-            lmax=int(lmax),
-            k=k_value,
-            r_max=r_max,
-            dr=dr,
-            dtype=op_dtype,
-        )
-        if coupling_name == "pairwise" and periodic_spec is None and len(positions) > 1:
-            # Resolve the closest physical query at setup without an N-by-N
-            # distance array. Per-row lookup stays unchecked in the hot path.
-            distances, _ = cKDTree(positions).query(positions, k=[2])
-            lower = float(distances.min())
-            if backend_name == "cupy":
-                NativeRadialInterval.from_lut(lut).validate(lower, r_max, context="Pairwise")
-            else:
-                lut.validate_interval(lower, r_max)
-        return lut
-
-    particle_t: ParticleTOperator
-    coupling: CouplingOperator
-    ab5: np.ndarray | None
-    lut: RadialLUT | None
-    if backend_name == "numpy":
-        particle_t = _prepare_particle_t_operator(
-            lmax=int(lmax),
-            k=k_value,
-            particles=part,
-            n_medium=n_medium,
-            dtype=op_dtype,
-            group_factories=particle_t_group_factories,
-        )
-        if periodic_spec is not None:
-            if k_parallel_arr is None:
-                raise RuntimeError("Internal error: periodic k_parallel was not normalized.")
-            ab5 = translation_ab5_table(int(lmax), dtype=op_dtype)
-            coupling = PeriodicCouplingOperator(
-                lmax=int(lmax),
-                k=k_value,
-                positions=positions,
-                ab5=ab5,
-                periodic=periodic_spec,
-                k_parallel=k_parallel_arr,
-                dtype=op_dtype,
-                accum_dtype=op_accum_dtype,
-                cache_blocks=bool(cache_translation_blocks),
-                circumscribing_radii=circumscribing_radii,
-            )
-        elif coupling_name == "pairwise":
-            # W=0 without a particle pair: no outgoing query or table exists.
-            lut = make_radial_lut() if len(part) > 1 else None
-            ab5 = translation_ab5_table(int(lmax), dtype=op_dtype) if len(part) > 1 else None
-            coupling = PairwiseCouplingOperator(
-                lmax=int(lmax),
-                k=k_value,
-                positions=positions,
-                ab5=ab5,
-                radial_lut=lut,
-                dtype=op_dtype,
-                cache_translation_blocks=bool(cache_translation_blocks),
-            )
-        elif coupling_name == "mlfmm":
-            coupling = prepare_mlfmm_coupling(
-                lmax=int(lmax),
-                k=k_value,
-                positions=positions,
-                particle_circumscribing_radii=circumscribing_radii,
-                radial_lut_dr=dr_user,
-                options=mlfmm_options,
-                dtype=op_dtype,
-                cache_translation_blocks=bool(cache_translation_blocks),
-                show_progress=bool(show_progress),
-            )
-    elif backend_name == "cupy":
+    use_cupy = backend_name == "cupy"
+    if use_cupy:
         cupy, _ = import_cupy()
-        # Establish one process-wide CuPy pool ceiling below physical VRAM
-        # before any backend-specific persistent state or Krylov workspace is
-        # allocated.  Method-specific planners may impose stricter budgets,
-        # but no CuPy simulation path should rely on WDDM/shared-memory spill.
+        # Establish the common CuPy pool ceiling before persistent operator data.
         cupy_allocator_snapshot(cupy, apply_pool_limit=True)
         if cache_translation_blocks and periodic_spec is None:
             raise NotImplementedError(
                 "`cache_translation_blocks=True` is not supported with finite `operator_backend='cupy'` "
                 "(direct raw-kernel coupling path)."
             )
-        # Prepare explicit particle-T data on CPU, then keep its actions on GPU.
-        cpu_particle_t = _prepare_particle_t_operator(
-            lmax=int(lmax),
-            k=k_value,
-            particles=part,
-            n_medium=n_medium,
-            dtype=op_dtype,
-            group_factories=particle_t_group_factories,
-        )
+    cpu_particle_t = _prepare_particle_t_operator(
+        lmax=int(lmax),
+        k=k_value,
+        particles=part,
+        n_medium=n_medium,
+        dtype=op_dtype,
+        group_factories=particle_t_group_factories,
+    )
+    particle_t: ParticleTOperator = cpu_particle_t
+    if use_cupy:
         particle_t = cast(
             ParticleTOperator,
             wrap_particle_t_groups_cupy(
@@ -426,69 +424,39 @@ def prepare_matvec(
                 dtype=op_dtype,
             ),
         )
-        cpu_mlfmm: CouplingOperator
-        if periodic_spec is not None:
-            if k_parallel_arr is None:
-                raise RuntimeError("Internal error: periodic k_parallel was not normalized.")
-            ab5 = translation_ab5_table(int(lmax), dtype=op_dtype)
-            coupling = cast(
-                CouplingOperator,
-                CuPyPeriodicCouplingOperator(
-                    lmax=int(lmax),
-                    k=k_value,
-                    positions=positions,
-                    ab5=ab5,
-                    periodic=periodic_spec,
-                    k_parallel=k_parallel_arr,
-                    dtype=op_dtype,
-                    accum_dtype=op_accum_dtype,
-                    cache_blocks=bool(cache_translation_blocks),
-                    circumscribing_radii=circumscribing_radii,
-                ),
-            )
-        elif coupling_name == "pairwise":
-            lut = make_radial_lut() if len(part) > 1 else None
-            coupling = cast(
-                CouplingOperator,
-                CuPyPairwiseCouplingOperator(
-                    lmax=int(lmax),
-                    k=k_value,
-                    positions=positions,
-                    radial_lut=lut,
-                    dtype=op_dtype,
-                ),
-            )
-        elif coupling_name == "mlfmm":
-            resolved_mlfmm_options = (
-                _CUPY_MLFMM_DEFAULT_OPTIONS if mlfmm_options is None else mlfmm_options
-            )
-            cpu_mlfmm = prepare_mlfmm_coupling(
+
+    if periodic_spec is None:
+        coupling = _prepare_finite_coupling(
+            positions=positions,
+            circumscribing_radii=circumscribing_radii,
+            lmax=int(lmax),
+            k=k_value,
+            dr=dr_user,
+            dtype=op_dtype,
+            use_cupy=use_cupy,
+            coupling_name=coupling_name,
+            mlfmm_options=mlfmm_options,
+            cache_translation_blocks=bool(cache_translation_blocks),
+            show_progress=bool(show_progress),
+        )
+    else:
+        assert k_parallel_arr is not None
+        periodic_operator = CuPyPeriodicCouplingOperator if use_cupy else PeriodicCouplingOperator
+        coupling = cast(
+            CouplingOperator,
+            periodic_operator(
                 lmax=int(lmax),
                 k=k_value,
                 positions=positions,
-                particle_circumscribing_radii=circumscribing_radii,
-                radial_lut_dr=dr_user,
-                options=resolved_mlfmm_options,
+                ab5=translation_ab5_table(int(lmax), dtype=op_dtype),
+                periodic=periodic_spec,
+                k_parallel=k_parallel_arr,
                 dtype=op_dtype,
-                cache_translation_blocks=False,
-                show_progress=bool(show_progress),
-            )
-            if isinstance(cpu_mlfmm, PairwiseCouplingOperator):
-                coupling = cast(
-                    CouplingOperator,
-                    CuPyPairwiseCouplingOperator(
-                        lmax=int(lmax),
-                        k=k_value,
-                        positions=positions,
-                        radial_lut=cpu_mlfmm.radial_lut,
-                        dtype=op_dtype,
-                    ),
-                )
-            else:
-                coupling = _wrap_mlfmm_cupy_coupling(
-                    cast(MLFMMCouplingOperator, cpu_mlfmm),
-                    options=resolved_mlfmm_options,
-                )
+                accum_dtype=op_accum_dtype,
+                cache_blocks=bool(cache_translation_blocks),
+                circumscribing_radii=circumscribing_radii,
+            ),
+        )
 
     return PreparedOperator(
         lmax=int(lmax),

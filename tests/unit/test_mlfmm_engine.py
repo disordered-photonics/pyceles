@@ -15,8 +15,7 @@ from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMOptions,
     apply_sampled_mlfmm,
-    build_multilevel_mlfmm_operators,
-    build_single_level_mlfmm_operators,
+    build_sampled_mlfmm_hierarchy,
     estimate_rokhlin_order,
     prepare_mlfmm_coupling,
     resolve_mlfmm_plan,
@@ -111,7 +110,7 @@ def test_prepare_matvec_sizes_mlfmm_radials_after_partition(
     assert isinstance(coupling, MLFMMCouplingOperator)
     assert coupling.resolved_plan.selected_depth == depth
     lut = coupling.radial_lut
-    assert lut.lmax == 1
+    assert lut.max_degree == 2
     assert lut.dtype == np.dtype(np.complex128)
     assert lut.dr == 0.01
     assert lut.r_grid[-1] < conservative_set_diameter(positions)
@@ -155,7 +154,7 @@ def test_mlfmm_explicit_radial_policy_is_preserved_and_unambiguous(monkeypatch) 
     monkeypatch.setattr(device, "import_cupy", unexpected_device_import)
     monkeypatch.setattr(receiving, "import_cupy", unexpected_device_import)
     positions, radii, k = _adjoint_hierarchy_fixture()
-    lut = RadialLUT(3, k, 5000.0, 1.0, interpolation="nearest", dtype=np.complex64)
+    lut = RadialLUT(6, k, 5000.0, 1.0, interpolation="nearest", dtype=np.complex64)
     options = MLFMMOptions(max_leaf_particles=1, max_depth=2, accuracy_level=1)
     with pytest.raises(ValueError, match="either radial_lut or radial_lut_dr"):
         prepare_mlfmm_coupling(
@@ -177,7 +176,7 @@ def test_mlfmm_explicit_radial_policy_is_preserved_and_unambiguous(monkeypatch) 
     )
     assert isinstance(coupling, MLFMMCouplingOperator)
     assert coupling.radial_lut.dtype == np.dtype(np.complex128)
-    assert coupling.radial_lut.lmax == lut.lmax
+    assert coupling.radial_lut.max_degree == lut.max_degree
     assert coupling.radial_lut.interpolation == "nearest"
     assert coupling.radial_lut.dr == lut.dr
     np.testing.assert_array_equal(coupling.radial_lut.r_grid, lut.r_grid)
@@ -189,14 +188,20 @@ def test_mlfmm_explicit_radial_policy_is_preserved_and_unambiguous(monkeypatch) 
         with pytest.raises(ValueError, match="requires linear radial-table interpolation"):
             prepare(coupling)
     with pytest.raises(ValueError, match="requires linear radial-table interpolation"):
-        receiving.CuPyMLFMMRegularReception(coupling, lmax_out=2, accum_dtype=np.complex128)
+        receiving.CuPyMLFMMRegularReception(
+            coupling.hierarchy,
+            lmax_out=2,
+            compute_dtype=coupling.near_dtype,
+            accum_dtype=np.complex128,
+            radial_lut=coupling.radial_lut,
+        )
 
 
 @pytest.mark.parametrize("lut_lmax", (0, 1, 3))
 def test_cupy_host_cache_packs_near_radials_at_source_order(lut_lmax: int) -> None:
     """Host packing must match the CUDA kernel stride, independently of LUT order."""
     positions, radii, k = _adjoint_hierarchy_fixture()
-    radial_lut = RadialLUT(lmax=lut_lmax, k=k, r_max=5000.0, dr=1.0)
+    radial_lut = RadialLUT(max_degree=2 * lut_lmax, k=k, r_max=5000.0, dr=1.0)
 
     def prepare():
         return prepare_mlfmm_coupling(
@@ -221,7 +226,7 @@ def test_cupy_host_cache_packs_near_radials_at_source_order(lut_lmax: int) -> No
     assert isinstance(coupling, MLFMMCouplingOperator)
 
     cache = build_mlfmm_cupy_host_cache(coupling)
-    reference = RadialLUT(lmax=1, k=k, r_max=5000.0, dr=1.0)
+    reference = RadialLUT(max_degree=2, k=k, r_max=5000.0, dr=1.0)
     shape = (reference.r_grid.size, 2 * coupling.lmax + 1)
     np.testing.assert_array_equal(cache.near_lut_re.reshape(shape), reference.h.real.T)
     np.testing.assert_array_equal(cache.near_lut_im.reshape(shape), reference.h.imag.T)
@@ -237,7 +242,7 @@ def test_gpu_coupling_with_higher_order_lut_matches_numpy_actions(cupy_runtime, 
     # occupancy 2, without changing the small exact-near diagnostic pairs.
     positions = np.vstack((positions, positions[:1] + np.array([400.0, 200.0, 300.0])))
     radii = np.r_[radii, 1.0]
-    lut = RadialLUT(lmax=3, k=k, r_max=5000.0, dr=1.0)
+    lut = RadialLUT(max_degree=6, k=k, r_max=5000.0, dr=1.0)
     device_coupling: CuPyMLFMMCouplingOperator | CuPyPairwiseCouplingOperator
     if method == "mlfmm":
         coupling = prepare_mlfmm_coupling(
@@ -264,7 +269,7 @@ def test_gpu_coupling_with_higher_order_lut_matches_numpy_actions(cupy_runtime, 
             lmax=1,
             k=k,
             positions=positions,
-            radial_lut=lut.with_storage(lmax=1, dtype=dtype),
+            radial_lut=lut.with_storage(max_degree=2, dtype=dtype),
             dtype=np.dtype(dtype),
         )
     rng = np.random.default_rng(21)
@@ -286,7 +291,7 @@ def test_mlfmm_adjoint_matches_inner_product_across_hierarchy_depths(
     """The exact-near plus sampled-far MLFMM map has a valid Hermitian adjoint."""
 
     positions, radii, k = _adjoint_hierarchy_fixture()
-    radial_lut = RadialLUT(lmax=8, k=k, r_max=5000.0, dr=1.0, dtype=np.complex128)
+    radial_lut = RadialLUT(max_degree=16, k=k, r_max=5000.0, dr=1.0, dtype=np.complex128)
     coupling = prepare_mlfmm_coupling(
         lmax=1,
         k=k,
@@ -383,7 +388,7 @@ def transfer_operators():
         particle_circumscribing_radii=radii,
         depth=3,
     )
-    operators = build_multilevel_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -492,12 +497,12 @@ def test_single_level_exact_near_matches_pairwise_near_subset() -> None:
         options=MLFMMOptions(max_leaf_particles=1, max_depth=2),
     )
     lut = RadialLUT(
-        lmax=12,
+        max_degree=24,
         k=k,
         r_max=float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2))),
         dr=5.0,
     )
-    operators = build_single_level_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -506,8 +511,6 @@ def test_single_level_exact_near_matches_pairwise_near_subset() -> None:
     )
 
     y_near, _y_far = apply_sampled_mlfmm(
-        k=k,
-        positions=positions,
         x=x,
         operators=operators,
         radial_lut=lut,
@@ -536,7 +539,7 @@ def test_single_level_grouped_far_apply_is_finite() -> None:
         particle_circumscribing_radii=radii,
         options=MLFMMOptions(max_leaf_particles=1, max_depth=2),
     )
-    operators = build_single_level_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -545,8 +548,6 @@ def test_single_level_grouped_far_apply_is_finite() -> None:
     )
 
     y_near, y_far = apply_sampled_mlfmm(
-        k=k,
-        positions=positions,
         x=x,
         operators=operators,
         radial_lut=None,
@@ -565,7 +566,7 @@ def test_multilevel_build_produces_sensible_levels_and_offset_batches() -> None:
         particle_circumscribing_radii=radii,
         depth=3,
     )
-    operators = build_multilevel_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -575,12 +576,10 @@ def test_multilevel_build_produces_sensible_levels_and_offset_batches() -> None:
 
     assert operators.leaf_level == 3
     assert operators.hf_start_level == 2
-    assert [level.coords.shape[0] for level in operators.levels] == [1, 8, 8, 8]
+    assert tuple(operators.levels) == (2, 3)
+    assert [len(level.coords) for level in operators.levels.values()] == [8, 8]
     assert len(operators.transfers) == 1
-    assert all(
-        len(level.far_offset_batches) == 0 for level in operators.levels[: operators.hf_start_level]
-    )
-    assert any(len(level.far_offset_batches) > 0 for level in operators.levels[2:])
+    assert any(len(level.far_offset_batches) > 0 for level in operators.levels.values())
 
 
 def test_multilevel_retains_coarse_far_ownership_for_short_wavelength() -> None:
@@ -591,7 +590,7 @@ def test_multilevel_retains_coarse_far_ownership_for_short_wavelength() -> None:
         particle_circumscribing_radii=radii,
         depth=4,
     )
-    operators = build_multilevel_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k_small_wavelength,
         positions=positions,
@@ -601,7 +600,7 @@ def test_multilevel_retains_coarse_far_ownership_for_short_wavelength() -> None:
 
     assert operators.hf_start_level == 2
     assert operators.leaf_level == 4
-    assert any(len(level.far_offset_batches) > 0 for level in operators.levels[2:])
+    assert any(len(level.far_offset_batches) > 0 for level in operators.levels.values())
 
 
 @pytest.mark.parametrize("depth", [2, 3, 4])
@@ -617,7 +616,7 @@ def test_multilevel_owns_each_directed_particle_pair_exactly_once(
     partition = build_uniform_mlfmm_partition(
         positions, particle_circumscribing_radii=np.ones(len(positions)), depth=depth
     )
-    operators = build_multilevel_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=1,
         k=2.0 * np.pi / 550.0,
         positions=positions,
@@ -634,7 +633,7 @@ def test_multilevel_owns_each_directed_particle_pair_exactly_once(
         counts[np.ix_(particles_right, particles_left)] += 1
         if left != right:
             counts[np.ix_(particles_left, particles_right)] += 1
-    for level in operators.levels[2:]:
+    for level in operators.levels.values():
         assert level.far_offset_batches
         # Independently map particle positions to this level instead of using
         # the sampled hierarchy's leaf-derived ancestor coordinates.
@@ -673,31 +672,60 @@ def test_multilevel_owns_each_directed_particle_pair_exactly_once(
 def test_single_level_offset_batches_are_strictly_increasing() -> None:
     positions = np.random.default_rng(20261210).uniform(-300.0, 300.0, (80, 3))
     partition = build_uniform_mlfmm_partition(
-        positions, particle_circumscribing_radii=np.ones(len(positions)), depth=3
+        positions, particle_circumscribing_radii=np.ones(len(positions)), depth=2
     )
-    operators = build_single_level_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=1,
         k=2.0 * np.pi / 550.0,
         positions=positions,
         partition=partition,
         translator_order=4,
     )
-    assert operators.far_offset_batches
-    for source_ids, destination_ids in operators.far_offset_batches.values():
+    assert not operators.transfers
+    far = operators.levels[2].far_offset_batches
+    assert far
+    for source_ids, destination_ids in far.values():
         assert np.all(source_ids[1:] > source_ids[:-1])
         assert np.all(destination_ids[1:] > destination_ids[:-1])
 
 
-@pytest.mark.parametrize(
-    "builder", [build_single_level_mlfmm_operators, build_multilevel_mlfmm_operators]
-)
+def test_far_offset_schedule_handles_coordinates_beyond_packed_range():
+    from pyceles.core.operators.mlfmm import _far_offset_batches
+
+    shift = 2**40
+    coords = np.array(
+        [
+            [0, 0, 0],
+            [1, 1, 1],
+            [2, 1, 0],
+            [3, 0, 0],
+            [shift, shift, shift],
+            [shift, shift, shift + 2],
+            [shift + 1, shift, shift + 3],
+        ],
+        dtype=np.int64,
+    )
+    expected: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+    for source, src in enumerate(coords):
+        for target, dst in enumerate(coords):
+            delta = dst - src
+            if np.max(abs(delta)) > 1 and np.max(abs(dst // 2 - src // 2)) <= 1:
+                x, y, z = (int(value) for value in delta)
+                expected.setdefault((x, y, z), []).append((source, target))
+    actual = _far_offset_batches(coords)
+    assert actual.keys() == expected.keys()
+    for offset, (sources, targets) in actual.items():
+        np.testing.assert_array_equal(np.column_stack((sources, targets)), expected[offset])
+
+
+@pytest.mark.parametrize("depth", [2, 3])
 @pytest.mark.parametrize("malformed", ["ids", "coordinates"])
-def test_sampled_builders_reject_noncanonical_leaf_order(builder, malformed):
+def test_sampled_builder_rejects_noncanonical_leaf_order(depth, malformed):
     from dataclasses import replace
 
     positions = np.array([[-3.0, -3.0, -3.0], [3.0, 3.0, 3.0]])
     partition = build_uniform_mlfmm_partition(
-        positions, particle_circumscribing_radii=np.full(2, 0.1), depth=3
+        positions, particle_circumscribing_radii=np.full(2, 0.1), depth=depth
     )
     first, second = partition.leaves
     leaves = (
@@ -709,7 +737,7 @@ def test_sampled_builders_reject_noncanonical_leaf_order(builder, malformed):
         )
     )
     with pytest.raises(ValueError, match="increasing coordinate order"):
-        builder(
+        build_sampled_mlfmm_hierarchy(
             lmax=1,
             k=1.0,
             positions=positions,
@@ -722,22 +750,26 @@ def test_sampled_builders_reject_noncanonical_leaf_order(builder, malformed):
 @pytest.mark.parametrize("depth", [2, 4])
 def test_resident_propagation_matches_explicit_level_accumulation(adjoint, depth):
     """Compare the compact recurrence to an explicit all-level construction."""
-    from pyceles.core.operators.mlfmm import _propagate_multilevel_directions
+    from pyceles.core.operators.mlfmm import _propagate_sampled_directions
 
     rng = np.random.default_rng(763)
     positions = rng.uniform(-3, 3, (31, 3))
     partition = build_uniform_mlfmm_partition(
         positions, particle_circumscribing_radii=np.full(len(positions), 0.01), depth=depth
     )
-    operators = build_multilevel_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=1, k=1.1 + 0.08j, positions=positions, partition=partition, translator_order=3
     )
-    shapes = [(len(level.coords), 2, len(level.grid.directions), 2) for level in operators.levels]
-    leaf = rng.normal(size=shapes[-1]) + 1j * rng.normal(size=shapes[-1])
+    shapes = {
+        level.level: (len(level.coords), 2, len(level.grid.directions), 2)
+        for level in operators.levels.values()
+    }
+    leaf = rng.normal(size=shapes[depth]) + 1j * rng.normal(size=shapes[depth])
     saved = leaf.copy()
     leaf.setflags(write=False)
-    outgoing = [np.zeros(shape, dtype=np.complex128) for shape in shapes[:-1]] + [leaf]
-    incoming = [np.zeros(shape, dtype=np.complex128) for shape in shapes]
+    outgoing = {level: np.zeros(shape, dtype=np.complex128) for level, shape in shapes.items()}
+    outgoing[depth] = leaf
+    incoming = {level: np.zeros(shape, dtype=np.complex128) for level, shape in shapes.items()}
     for transfer in reversed(operators.transfers):
         mapping = transfer.anterpolation.transpose() if adjoint else transfer.interpolation
         for shift, (children, parents) in transfer.batches_by_shift.items():
@@ -748,7 +780,7 @@ def test_resident_propagation_matches_explicit_level_accumulation(adjoint, depth
             )
             mapped = apply_directional_transfer(outgoing[transfer.child_level][children], mapping)
             np.add.at(outgoing[transfer.parent_level], parents, mapped * phase[None, None, :, None])
-    for level in operators.levels:
+    for level in operators.levels.values():
         for offset, (source, target) in level.far_offset_batches.items():
             diagonal = level.offset_diagonals[offset]
             if adjoint:
@@ -773,8 +805,8 @@ def test_resident_propagation_matches_explicit_level_accumulation(adjoint, depth
                 children,
                 apply_directional_transfer(shifted, mapping),
             )
-    actual = _propagate_multilevel_directions(leaf, operators, adjoint=adjoint)
-    np.testing.assert_allclose(actual, incoming[-1], rtol=2e-12, atol=2e-12)
+    actual = _propagate_sampled_directions(leaf, operators, adjoint=adjoint)
+    np.testing.assert_allclose(actual, incoming[depth], rtol=2e-12, atol=2e-12)
     np.testing.assert_array_equal(leaf, saved)
 
 
@@ -810,9 +842,10 @@ def test_unrepresentable_sampled_translator_is_rejected_before_particle_basis(mo
         pytest.fail("Catastrophic translators must be rejected before preparing particle patterns")
 
     monkeypatch.setattr(mlfmm, "sampled_particle_basis", unexpected_particle_basis)
-    builder = build_single_level_mlfmm_operators if depth == 2 else build_multilevel_mlfmm_operators
     with pytest.raises(ValueError, match="dynamic range"):
-        builder(lmax=1, k=1.1, positions=positions, partition=partition, translator_order=13)
+        build_sampled_mlfmm_hierarchy(
+            lmax=1, k=1.1, positions=positions, partition=partition, translator_order=13
+        )
 
 
 def test_single_level_full_apply_stays_in_expected_small_fixture_ballpark() -> None:
@@ -828,12 +861,12 @@ def test_single_level_full_apply_stays_in_expected_small_fixture_ballpark() -> N
         options=MLFMMOptions(max_leaf_particles=1, max_depth=2),
     )
     lut = RadialLUT(
-        lmax=12,
+        max_degree=24,
         k=k,
         r_max=float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2))),
         dr=5.0,
     )
-    operators = build_single_level_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -841,8 +874,6 @@ def test_single_level_full_apply_stays_in_expected_small_fixture_ballpark() -> N
         translator_order=6,
     )
     y_near, y_far = apply_sampled_mlfmm(
-        k=k,
-        positions=positions,
         x=x,
         operators=operators,
         radial_lut=lut,
@@ -870,7 +901,7 @@ def test_multilevel_apply_runs_and_produces_finite_output() -> None:
         particle_circumscribing_radii=radii,
         depth=3,
     )
-    operators = build_multilevel_mlfmm_operators(
+    operators = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k,
         positions=positions,
@@ -878,8 +909,6 @@ def test_multilevel_apply_runs_and_produces_finite_output() -> None:
         translator_order=4,
     )
     y_near, y_far = apply_sampled_mlfmm(
-        k=k,
-        positions=positions,
         x=x,
         operators=operators,
         radial_lut=None,
@@ -899,29 +928,24 @@ def test_mlfmm_populate_warms_exact_leaf_near_cache_directly() -> None:
         options=MLFMMOptions(max_leaf_particles=1, max_depth=2),
     )
     radial_lut = RadialLUT(
-        lmax=12,
+        max_degree=24,
         k=k,
         r_max=float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2))),
         dr=5.0,
     )
-    single_level = build_single_level_mlfmm_operators(
+    single_level = build_sampled_mlfmm_hierarchy(
         lmax=lmax,
         k=k,
         positions=positions,
         partition=plan.partition,
         translator_order=6,
-        accuracy_level=3,
-        order_additive=2,
     )
     coupling = MLFMMCouplingOperator(
-        lmax=lmax,
-        k=k,
-        positions=np.asarray(positions, dtype=float),
+        hierarchy=single_level,
         radial_lut=radial_lut,
         resolved_plan=plan,
         dtype=np.dtype(np.complex128),
         cache_translation_blocks=True,
-        single_level=single_level,
     )
 
     assert isinstance(coupling, MLFMMCouplingOperator)
@@ -1008,7 +1032,7 @@ def test_mlfmm_resolved_plan_summary_uses_canonical_vocabulary() -> None:
 def test_mlfmm_coupling_hierarchy_diagnostics_align_with_cupy_vocabulary() -> None:
     positions, radii, lmax, k = _resolved_multilevel_stage_fixture()
     radial_lut = RadialLUT(
-        lmax=12,
+        max_degree=24,
         k=k,
         r_max=float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2))),
         dr=5.0,
@@ -1030,8 +1054,7 @@ def test_mlfmm_coupling_hierarchy_diagnostics_align_with_cupy_vocabulary() -> No
 
     assert isinstance(coupling, MLFMMCouplingOperator)
     assert str(coupling.resolved_plan.stage) == "multilevel"
-    assert coupling.multilevel is not None
-    multilevel = coupling.multilevel
+    multilevel = coupling.hierarchy
 
     plan_summary = coupling.plan_summary()
     hierarchy = coupling.hierarchy_diagnostics()
@@ -1049,23 +1072,27 @@ def test_mlfmm_coupling_hierarchy_diagnostics_align_with_cupy_vocabulary() -> No
     assert isinstance(levels_diag, dict)
     assert levels_diag["n_levels"] == len(multilevel.levels)
     assert levels_diag["translator_orders"] == [
-        int(level.translator_order) for level in multilevel.levels
+        int(level.translator_order) for level in multilevel.levels.values()
     ]
-    assert levels_diag["grid_orders"] == [int(level.grid.order) for level in multilevel.levels]
+    assert levels_diag["grid_orders"] == [
+        int(level.grid.order) for level in multilevel.levels.values()
+    ]
     assert levels_diag["direction_counts"] == sorted(
-        {int(level.grid.directions.shape[0]) for level in multilevel.levels}
+        {int(level.grid.directions.shape[0]) for level in multilevel.levels.values()}
     )
 
     level_rows = levels_diag["levels"]
     assert isinstance(level_rows, list)
     assert len(level_rows) == len(multilevel.levels)
     assert level_rows[-1]["level"] == int(multilevel.leaf_level)
-    assert level_rows[-1]["n_boxes"] == int(multilevel.levels[-1].coords.shape[0])
+    assert level_rows[-1]["n_boxes"] == int(
+        multilevel.levels[multilevel.leaf_level].coords.shape[0]
+    )
 
     memory = coupling.memory_diagnostics()
     workspace = memory["workspace_bytes"]
     assert isinstance(workspace, dict)
-    active = multilevel.levels[multilevel.hf_start_level :]
+    active = multilevel.levels.values()
     level_bytes = [len(level.coords) * 2 * len(level.grid.directions) * 16 for level in active]
     assert workspace["outgoing_hierarchy_bytes"] == sum(level_bytes)
     assert workspace["incoming_adjacent_levels_peak_bytes"] == max(
@@ -1250,7 +1277,7 @@ def test_transfer_phases_do_not_depend_on_absolute_root_position() -> None:
             points, particle_circumscribing_radii=np.ones(len(points)), depth=3
         )
         operators.append(
-            build_multilevel_mlfmm_operators(
+            build_sampled_mlfmm_hierarchy(
                 lmax=1, k=0.1 + 0.01j, positions=points, partition=partition, translator_order=4
             )
         )
@@ -1330,22 +1357,10 @@ def test_exact_near_blocks_share_pair_ownership_and_cache(monkeypatch) -> None:
 
 
 def test_far_schedule_preparation_preserves_canonical_pair_order() -> None:
-    from pyceles.core.operators.mlfmm import (
-        _build_multilevel_far_offset_batches,
-        _coords_near_neighbors,
-    )
+    from pyceles.core.operators.mlfmm import _far_offset_batches
 
     rng = np.random.default_rng(42)
     coords = np.unique(rng.integers(0, 8, size=(100, 3)), axis=0)
-    parents, parent_indices = np.unique(coords // 2, axis=0, return_inverse=True)
-    parent_indices = parent_indices.reshape(-1)
-    children = [np.flatnonzero(parent_indices == i).tolist() for i in range(len(parents))]
-    near = _coords_near_neighbors(coords)
-    for dst in range(len(coords)):
-        np.testing.assert_array_equal(
-            near[1][near[0][dst] : near[0][dst + 1]],
-            np.flatnonzero(np.max(np.abs(coords - coords[dst]), axis=1) <= 1),
-        )
     expected: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
     for dst, dst_coord in enumerate(coords):
         for src, src_coord in enumerate(coords):
@@ -1355,16 +1370,19 @@ def test_far_schedule_preparation_preserves_canonical_pair_order() -> None:
             if np.max(np.abs(dst_coord // 2 - src_coord // 2)) <= 1:
                 offset = (int(delta[0]), int(delta[1]), int(delta[2]))
                 expected.setdefault(offset, []).append((src, dst))
-    actual = _build_multilevel_far_offset_batches(
-        coords=coords,
-        parent_indices=parent_indices,
-        near_neighbors=near,
-        parent_near_neighbors=_coords_near_neighbors(parents),
-        children_by_parent=children,
-    )
+    actual = _far_offset_batches(coords)
     assert list(actual) == list(expected)
     for offset, pairs in expected.items():
         np.testing.assert_array_equal(np.column_stack(actual[offset]), pairs)
+        source_rows, target_rows = actual[offset]
+        x, y, z = offset
+        opposite = (-x, -y, -z)
+        assert source_rows is actual[opposite][1] and target_rows is actual[opposite][0]
+        assert source_rows.dtype == target_rows.dtype == np.dtype(np.int32)
+        assert not source_rows.flags.writeable and not target_rows.flags.writeable
+    from pyceles.core.operators.mlfmm import _far_offset_index_bytes
+
+    assert _far_offset_index_bytes(actual) == 4 * sum(len(src) for src, _ in actual.values())
 
 
 def test_sampled_stage_must_match_its_only_prepared_payload(monkeypatch) -> None:
@@ -1386,26 +1404,16 @@ def test_sampled_stage_must_match_its_only_prepared_payload(monkeypatch) -> None
         assert isinstance(coupling, MLFMMCouplingOperator)
         assert coupling.resolved_plan.selected_depth == depth
         couplings.append(coupling)
-    single, multi = couplings[0].single_level, couplings[1].multilevel
-    assert single is not None and multi is not None
-    for coupling in couplings:
-        with pytest.raises(ValueError, match="matching sampled payload"):
-            replace(coupling, single_level=single, multilevel=multi)
-        with pytest.raises(ValueError, match="matching sampled payload"):
-            replace(coupling, single_level=None, multilevel=None)
-
     for coupling in couplings:
         other_partition = replace(coupling.resolved_plan.partition)
         with pytest.raises(ValueError, match="share the resolved leaf partition"):
             replace(
                 coupling, resolved_plan=replace(coupling.resolved_plan, partition=other_partition)
             )
-        with pytest.raises(ValueError, match="source order must match"):
-            replace(coupling, lmax=coupling.lmax + 1)
+        with pytest.raises(ValueError, match="must cover the requested order"):
+            replace(coupling, hierarchy=replace(coupling.hierarchy, source_order=coupling.lmax + 1))
 
     caches = [build_mlfmm_cupy_host_cache(coupling) for coupling in couplings]
-    single_cache, multi_cache = caches[0].single_level, caches[1].multilevel
-    assert single_cache is not None and multi_cache is not None
 
     def unexpected_upload(*args, **kwargs):
         raise AssertionError("Contradictory stage reached device preparation")
@@ -1414,12 +1422,8 @@ def test_sampled_stage_must_match_its_only_prepared_payload(monkeypatch) -> None
     for cache in caches:
         with pytest.raises(ValueError, match="source order must match"):
             runtime.prepare_mlfmm_cupy_data(replace(cache, lmax=cache.lmax + 1))
-        for invalid in (
-            replace(cache, single_level=single_cache, multilevel=multi_cache),
-            replace(cache, single_level=None, multilevel=None),
-        ):
-            with pytest.raises(ValueError, match="matching sampled payload"):
-                runtime.prepare_mlfmm_cupy_data(invalid)
+    with pytest.raises(ValueError, match="stage must match the sampled leaf depth"):
+        runtime.prepare_mlfmm_cupy_data(replace(caches[0], hierarchy=caches[1].hierarchy))
 
 
 @pytest.mark.parametrize("depth", (2, 3))

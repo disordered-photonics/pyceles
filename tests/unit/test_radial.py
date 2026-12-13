@@ -28,9 +28,12 @@ def test_passive_wavenumber_normalizes_signed_imaginary_zero():
         passive_wavenumber(complex(1.5, -smallest_absorption))
 
 
-@pytest.mark.parametrize("factory", [RadialLUT, NearFieldRadialLUT])
-def test_radial_storage_cast_follows_double_precision_sampling(factory):
-    options = dict(lmax=3, k=1.3 + 0.5j, r_max=2.0, dr=0.03)
+@pytest.mark.parametrize(
+    "factory, degree",
+    [(RadialLUT, {"max_degree": 6}), (NearFieldRadialLUT, {"lmax": 3})],
+)
+def test_radial_storage_cast_follows_double_precision_sampling(factory, degree):
+    options = dict(**degree, k=1.3 + 0.5j, r_max=2.0, dr=0.03)
     single = factory(**options, dtype=np.complex64)
     double = factory(**options, dtype=np.complex128)
     np.testing.assert_array_equal(np.asarray(single.h), np.asarray(double.h).astype(np.complex64))
@@ -42,7 +45,7 @@ def test_radial_storage_cast_follows_double_precision_sampling(factory):
 
 
 def test_finite_singular_prefix_is_outside_physical_query_interval():
-    lut = RadialLUT(5, 2 * np.pi * (1.33 + 0.5j), 0.1, 1 / 16384, dtype=np.complex64)
+    lut = RadialLUT(10, 2 * np.pi * (1.33 + 0.5j), 0.1, 1 / 16384, dtype=np.complex64)
     assert np.isfinite(lut.h).all()
     assert lut.minimum_hankel_radius > lut.dr
     with pytest.raises(ValueError, match="padding"):
@@ -63,7 +66,7 @@ def test_outgoing_radial_use_defers_regular_sampling_until_requested(monkeypatch
         return original(*args, **kwargs)
 
     monkeypatch.setattr(translation, "spherical_bessel_j", sample_regular)
-    lut = RadialLUT(2, 1.3 + 0.2j, 2.0, 0.125, dtype=dtype)
+    lut = RadialLUT(4, 1.3 + 0.2j, 2.0, 0.125, dtype=dtype)
     outgoing = lut.h.copy()
     lut.validate_interval(0.25, 2.0)
     lut.hankel_all_p(0.7)
@@ -81,7 +84,7 @@ def test_outgoing_radial_use_defers_regular_sampling_until_requested(monkeypatch
 def test_unrepresentable_regular_samples_do_not_reject_outgoing_only_table():
     # At the far end Im(k*r) > 100: regular j grows beyond complex64 storage,
     # while the outgoing Hankel family decays and remains finite.
-    lut = RadialLUT(1, 1.3 + 4j, 30.0, 0.05, dtype=np.complex64)
+    lut = RadialLUT(2, 1.3 + 4j, 30.0, 0.05, dtype=np.complex64)
     lut.validate_interval(0.1, 30.0)
     assert np.isfinite(lut.h).all()
     with (
@@ -93,24 +96,27 @@ def test_unrepresentable_regular_samples_do_not_reject_outgoing_only_table():
 
 @pytest.mark.parametrize("k", [1.3, 1.3 + 0.5j])
 def test_last_translation_sample_is_preserved_at_upper_endpoint(k):
-    lut = RadialLUT(2, k, 2.0, 0.125)
+    lut = RadialLUT(4, k, 2.0, 0.125)
     np.testing.assert_array_equal(lut.hankel_all_p(lut.r_grid[-1]), lut.h[:, -1])
     np.testing.assert_array_equal(lut.bessel_j_all_p(lut.r_grid[-1]), lut.j[:, -1])
 
 
-@pytest.mark.parametrize("factory", [RadialLUT, NearFieldRadialLUT])
+@pytest.mark.parametrize(
+    "factory, degree",
+    [(RadialLUT, {"max_degree": 2}), (NearFieldRadialLUT, {"lmax": 1})],
+)
 @pytest.mark.parametrize("k", [0, -1, 1 - 0.1j, complex(1, np.nan), np.inf])
-def test_radial_sampling_rejects_invalid_passive_wavenumber(factory, k):
+def test_radial_sampling_rejects_invalid_passive_wavenumber(factory, degree, k):
     with pytest.raises(ValueError, match="finite"):
-        factory(lmax=1, k=k, r_max=1, dr=0.01)
+        factory(**degree, k=k, r_max=1, dr=0.01)
 
 
 def test_rectangular_translation_preserves_complex_k_when_expanding_table():
     k = 1.3 + 0.5j
-    lut = RadialLUT(1, k, 2.0, 0.001)
+    lut = RadialLUT(2, k, 2.0, 0.001)
     displacement = np.array([0.4, -0.3, 0.7])
     actual = translation_block_rect(
-        2, 2, k, displacement, radial_lut=lut.with_storage(lmax=2, dtype=lut.dtype)
+        2, 2, k, displacement, radial_lut=lut.with_storage(max_degree=4, dtype=lut.dtype)
     )
     expected = translation_block(2, k, displacement, ab5=translation_ab5_table(2))
     np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=1e-10)
@@ -124,11 +130,11 @@ def test_rectangular_radial_extension_preserves_interpolation_and_grid(family):
     # Prepare the extension explicitly; a per-pair operation must not create
     # another grid or silently add it to a process-global cache.
     for interpolation in ("nearest", "linear", "nearest"):
-        small = RadialLUT(1, k, 3.0, 0.5, interpolation=interpolation)
-        full = RadialLUT(3, k, 3.0, 0.5, interpolation=interpolation)
-        with pytest.raises(ValueError, match="covering both orders"):
+        small = RadialLUT(2, k, 3.0, 0.5, interpolation=interpolation)
+        full = RadialLUT(6, k, 3.0, 0.5, interpolation=interpolation)
+        with pytest.raises(ValueError, match="covering the sum of the orders"):
             translation_block_rect(3, 1, k, displacement, radial_lut=small, family=family)
-        extended = small.with_storage(lmax=3, dtype=small.dtype)
+        extended = small.with_storage(max_degree=4, dtype=small.dtype)
         np.testing.assert_array_equal(extended.r_grid, small.r_grid)
         actual = translation_block_rect(3, 1, k, displacement, radial_lut=extended, family=family)
         expected = translation_block_rect(3, 1, k, displacement, radial_lut=full, family=family)
@@ -144,7 +150,7 @@ def test_rectangular_translation_preserves_explicit_coefficient_precision(dtype)
         1,
         1.3 + 0.5j,
         np.array([0.4, -0.3, 0.7]),
-        ab5=translation_ab5_table(2, dtype=dtype),
+        ab5=translation_ab5_table(2, dtype=dtype, lmax_in=1),
     )
     assert actual.dtype == dtype
 
@@ -174,6 +180,47 @@ def test_scattered_field_uses_only_active_physical_lut_queries(k, backend, reque
     ):
         with pytest.raises(ValueError, match="match k and lmax"):
             compute_scattered_field(points[1:], positions, coeffs, lut=wrong, **options)
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_scattered_fields_use_the_guard_in_requested_compute_precision(backend):
+    k, order, radius = 1.3, 10, 0.001
+    wide = NearFieldRadialLUT(lmax=order, k=k, r_max=1, dr=radius)
+    native = NearFieldRadialLUT(lmax=order, k=k, r_max=1, dr=radius, dtype=np.complex64)
+    assert wide.minimum_hankel_radius <= radius < native.minimum_hankel_radius
+    options = dict(
+        k=k, lmax=order, backend=backend, compute_dtype=np.complex64, show_progress=False
+    )
+    points = np.array([[radius, 0, 0], [0.2, 0, 0]])
+    positions = np.zeros((1, 3))
+    coefficients = np.ones((1, 2 * order * (order + 2)), dtype=np.complex64)
+    with pytest.raises(ValueError, match="padding"):
+        compute_scattered_field(points, positions, coefficients, lut=wide, **options)
+    options["active_mask"] = np.array([False, True])
+    expected = compute_scattered_field(points, positions, coefficients, lut=native, **options)
+    actual = compute_scattered_field(points, positions, coefficients, lut=wide, **options)
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.gpu
+def test_scattered_field_rejects_native_radius_overflow_within_the_host_grid():
+    points = np.array([[1e20, 0, 0]])
+    positions = np.zeros((1, 3))
+    coefficients = np.ones((1, 6), dtype=np.complex64)
+    table = NearFieldRadialLUT(lmax=1, k=1e-20, r_max=1e20, dr=1e19, dtype=np.complex64)
+    table.validate_interval(1e20, 1e20)
+    with pytest.raises(ValueError, match="Scattered field radial query interval"):
+        compute_scattered_field(
+            points,
+            positions,
+            coefficients,
+            lut=table,
+            k=table.k,
+            lmax=1,
+            backend="cupy",
+            compute_dtype=np.complex64,
+            show_progress=False,
+        )
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
@@ -232,9 +279,9 @@ def test_supplied_field_table_can_cover_actual_distances_below_the_aabb_bound():
 def test_guarded_storage_reuses_wide_samples_and_preserves_degree_guards(monkeypatch):
     import pyceles.core.translation as translation
 
-    wide = RadialLUT(6, 1.3, 0.1, 0.001)
-    expected = RadialLUT(6, 1.3, 0.1, 0.001, dtype=np.complex64)
-    lower_order = RadialLUT(2, 1.3, 0.1, 0.001, dtype=np.complex64)
+    wide = RadialLUT(12, 1.3, 0.1, 0.001)
+    expected = RadialLUT(12, 1.3, 0.1, 0.001, dtype=np.complex64)
+    lower_order = RadialLUT(4, 1.3, 0.1, 0.001, dtype=np.complex64)
     before = wide.h.copy()
     regular = wide.j
 
@@ -242,8 +289,8 @@ def test_guarded_storage_reuses_wide_samples_and_preserves_degree_guards(monkeyp
         raise AssertionError("Narrowing must reuse the prepared outgoing samples.")
 
     monkeypatch.setattr(translation, "sph_hankel1", no_resampling)
-    narrow = wide.with_storage(lmax=6, dtype=np.complex64)
-    smaller = narrow.with_storage(lmax=2, dtype=np.complex64)
+    narrow = wide.with_storage(max_degree=12, dtype=np.complex64)
+    smaller = narrow.with_storage(max_degree=4, dtype=np.complex64)
     assert narrow.r_grid is wide.r_grid
     assert narrow.minimum_hankel_radius == expected.minimum_hankel_radius
     assert narrow.minimum_hankel_radius > wide.minimum_hankel_radius
@@ -257,9 +304,35 @@ def test_guarded_storage_reuses_wide_samples_and_preserves_degree_guards(monkeyp
 
 
 def test_widening_radial_storage_recovers_samples_on_same_grid():
-    narrow = RadialLUT(6, 1.3, 0.1, 0.001, dtype=np.complex64)
-    wide = narrow.with_storage(lmax=6, dtype=np.complex128)
-    expected = RadialLUT(6, 1.3, 0.1, 0.001)
+    narrow = RadialLUT(12, 1.3, 0.1, 0.001, dtype=np.complex64)
+    wide = narrow.with_storage(max_degree=12, dtype=np.complex128)
+    expected = RadialLUT(12, 1.3, 0.1, 0.001)
     assert wide.r_grid is narrow.r_grid
     assert wide.minimum_hankel_radius < narrow.minimum_hankel_radius
     np.testing.assert_array_equal(wide.h, expected.h)
+
+
+@pytest.mark.parametrize("family", ["hankel_all_p", "bessel_j_all_p"])
+def test_radial_lookup_rejects_unprepared_degrees(family):
+    lut = RadialLUT(0, 1.3, 2.0, 0.1)
+    lookup = getattr(lut, family)
+    assert lookup(0.7, max_degree=0).shape == (1,)
+    for degree in (-1, 1):
+        with pytest.raises(ValueError, match="prepared degree range"):
+            lookup(0.7, max_degree=degree)
+
+
+def test_translation_rejects_degree_zero_broadcast_and_mismatched_tables():
+    delta = np.array([0.3, 0.4, 0.5])
+    with pytest.raises(ValueError, match="covering the sum of the orders"):
+        translation_block(
+            1,
+            1.3,
+            delta,
+            ab5=translation_ab5_table(1),
+            radial_lut=RadialLUT(0, 1.3, 2.0, 0.1),
+        )
+    with pytest.raises(ValueError, match="wavenumber must match"):
+        translation_block_rect(2, 1, 1.3, delta, radial_lut=RadialLUT(3, 1.4, 2.0, 0.1))
+    with pytest.raises(ValueError, match="angular table must have shape"):
+        translation_block_rect(2, 1, 1.3, delta, ab5=translation_ab5_table(2))

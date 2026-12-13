@@ -5,9 +5,9 @@ import pytest
 
 from pyceles.core.indexing import iter_modes, n_modes
 from pyceles.core.operators.mode_metadata import (
+    compact_translation_data,
     mode_m_table,
     mode_metadata_tables,
-    mode_pair_p_range_tables,
     mode_tau_l_tables,
 )
 
@@ -44,11 +44,14 @@ def test_mode_metadata_tables_are_read_only_and_cached() -> None:
         first_tau[0] = 99
 
 
-def test_mode_pair_p_range_tables_match_translation_formula() -> None:
+def test_compact_pair_ranges_match_translation_formula() -> None:
     lmax = 3
     mode_tau, mode_l, mode_m = mode_metadata_tables(lmax)
 
-    pair_offset, pair_pmin, pair_pcount = mode_pair_p_range_tables(lmax)
+    tables = compact_translation_data(lmax, lmax, np.dtype(np.complex128))
+    pair_offset, pair_pmin, pair_pcount = (
+        array.reshape(n_modes(lmax), n_modes(lmax)) for array in tables[2:5]
+    )
 
     assert pair_offset.shape == (n_modes(lmax), n_modes(lmax))
     assert pair_pmin.shape == pair_offset.shape
@@ -72,12 +75,16 @@ def test_mode_pair_p_range_tables_match_translation_formula() -> None:
             offset += len(expected)
 
 
-def test_mode_pair_p_range_tables_are_read_only_and_cached() -> None:
-    first_offset, first_pmin, first_pcount = mode_pair_p_range_tables(2)
-    second_offset, second_pmin, second_pcount = mode_pair_p_range_tables(2)
+def test_compact_pair_ranges_are_read_only_and_cached() -> None:
+    first_offset, first_pmin, first_pcount = compact_translation_data(
+        2, 2, np.dtype(np.complex128)
+    )[2:5]
+    second_offset, second_pmin, second_pcount = compact_translation_data(
+        2, 2, np.dtype(np.complex128)
+    )[2:5]
 
     assert first_offset is second_offset
     assert first_pmin is second_pmin
     assert first_pcount is second_pcount
     with pytest.raises(ValueError):
-        first_offset[0, 0] = 99
+        first_offset[0] = 99

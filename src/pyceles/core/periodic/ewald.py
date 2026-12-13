@@ -1165,7 +1165,7 @@ def _shifted_real_sum(
         shifted = shifted[mask]
         radii = radii[mask]
         ct = shifted[:, 2] / radii
-        st = np.sqrt(np.maximum(0.0, 1.0 - ct * ct))
+        st = np.hypot(shifted[:, 0], shifted[:, 1]) / radii
         phi = np.arctan2(shifted[:, 1], shifted[:, 0])
 
         angular = np.zeros_like(radii, dtype=np.complex128)
@@ -1626,7 +1626,7 @@ def ewald_structural_sums_2d_batch(
             shifted_valid = shifted[point_idx, shell_idx, :]
             radii_valid = radii[point_idx, shell_idx]
             ct = shifted_valid[:, 2] / radii_valid
-            st = np.sqrt(np.maximum(0.0, 1.0 - ct * ct))
+            st = np.hypot(shifted_valid[:, 0], shifted_valid[:, 1]) / radii_valid
             phi = np.arctan2(shifted_valid[:, 1], shifted_valid[:, 0])
             plm = np.asarray(legendre_normalized_trigon(ct, st, max(1, order)), dtype=np.float64)
             phase_shell = np.asarray(shell_data.phase_xy[shell_idx], dtype=np.complex128)

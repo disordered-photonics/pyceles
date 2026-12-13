@@ -8,7 +8,7 @@ import pytest
 
 import pyceles as pcl
 from pyceles._optional import asnumpy, import_cupy
-from pyceles.core.indexing import n_modes
+from pyceles.core.indexing import index_vswf, n_modes
 from pyceles.core.operators import (
     AdjointCouplingOperator,
     CuPyMLFMMCouplingOperator,
@@ -27,7 +27,7 @@ from pyceles.core.operators.mlfmm_cupy import (
     _upload_offset_batches,
 )
 from pyceles.core.particles import Particle, ParticleCollection, spheres_from_arrays
-from pyceles.core.translation import RadialLUT
+from pyceles.core.translation import RadialLUT, translation_ab5_table, translation_block
 from pyceles.io import far_field_intensity
 from pyceles.postprocessing.farfield import (
     compute_far_field_patterns,
@@ -124,6 +124,57 @@ def test_cupy_pairwise_scalar_mode_blocks_match_numpy(
     np.testing.assert_allclose(actual_block, reference_block, rtol=tolerance, atol=tolerance)
 
 
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_pairwise_high_order_angular_action_matches_reference(dtype):
+    # Oblique and axial directions at a representable radial range.
+    lmax = 10
+    positions = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 14.0], [0.0, 0.0, 30.0]])
+    particles = spheres_from_arrays(
+        positions=positions, radii=np.full(len(positions), 0.1), refractive_indices=1.5
+    )
+    kwargs = dict(
+        lmax=lmax,
+        k=1.1 + 0.01j,
+        particles=particles,
+        radial_lut_dr=0.01,
+        operator_dtype=dtype,
+        coupling_backend="pairwise",
+    )
+    host = cast(AdjointCouplingOperator, prepare_matvec(**kwargs, backend="numpy").coupling)
+    device = cast(AdjointCouplingOperator, prepare_matvec(**kwargs, backend="cupy").coupling)
+    rng = np.random.default_rng(128)
+    shape = (len(positions) * n_modes(lmax), 2)
+    x = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(dtype)
+    for action in ("apply", "apply_adjoint"):
+        expected = np.asarray(getattr(host, action)(x), dtype=np.complex128)
+        actual = np.asarray(asnumpy(getattr(device, action)(x)), dtype=np.complex128)
+        assert np.isfinite(actual).all()
+        tolerance = 5e-5 if dtype == np.complex64 else 2e-12
+        assert np.linalg.norm(actual - expected) <= tolerance * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("dtype, transverse", [(np.complex64, 1e-3), (np.complex128, 1e-9)])
+def test_pairwise_preserves_small_transverse_displacement(dtype, transverse):
+    k = 1.1 + 0.01j
+    positions = np.array([[0.0, 0.0, 0.0], [transverse, 0.0, 10.0]])
+    radius = np.linalg.norm(positions[1])
+    lut = RadialLUT(max_degree=2, k=k, r_max=11.0, dr=0.01, dtype=dtype)
+    lut.validate_interval(radius, radius)
+    op = CuPyPairwiseCouplingOperator(1, k, positions, lut, np.dtype(dtype))
+    source = index_vswf(1, 0, 1, 1)
+    target = index_vswf(1, 1, 1, 1)
+    x = np.zeros(2 * n_modes(1), dtype=dtype)
+    x[source] = 1
+    expected = translation_block(1, k, positions[1], ab5=translation_ab5_table(1), radial_lut=lut)[
+        target, source
+    ]
+    actual = asnumpy(op.apply(x))[n_modes(1) + target]
+    assert abs(expected) > 0
+    np.testing.assert_allclose(
+        actual, expected, rtol=2e-6 if dtype == np.complex64 else 2e-12, atol=0
+    )
+
+
 @pytest.mark.parametrize("compute_dtype", (np.complex64, np.complex128))
 @pytest.mark.parametrize("count", [0, 1])
 @pytest.mark.parametrize("coupling_backend", ("pairwise", "mlfmm"))
@@ -155,7 +206,7 @@ def test_cupy_without_particle_pairs_has_zero_coupling(
     coupling = cast(CuPyPairwiseCouplingOperator, prepared.coupling)
     np.testing.assert_array_equal(asnumpy(coupling.apply_adjoint(x)), np.zeros_like(x))
     assert coupling.radial_lut is None
-    assert coupling._positions_gpu is None
+    assert coupling._table_args is None
     np.testing.assert_array_equal(asnumpy(prepared.apply_A(x)), x)
     np.testing.assert_array_equal(asnumpy(prepared.apply_adjoint(x)), x)
 
@@ -440,7 +491,7 @@ def test_cupy_host_cache_preserves_shared_particle_basis_and_geometry() -> None:
     radii = particles.circumscribing_radii
     k = 2.0 * np.pi / 550.0
     radial_lut = RadialLUT(
-        lmax=3,
+        max_degree=6,
         k=k,
         r_max=float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2))),
         dr=0.5,
@@ -458,12 +509,12 @@ def test_cupy_host_cache_preserves_shared_particle_basis_and_geometry() -> None:
     )
     if not isinstance(coupling, MLFMMCouplingOperator):
         raise AssertionError("Transition fixture unexpectedly resolved to direct stage.")
-    native = coupling.single_level if coupling.single_level is not None else coupling.multilevel
+    native = coupling.hierarchy
     assert native is not None
     assert native.particle_basis.shape[-1] == n_modes(coupling.lmax)
     host_cache = build_mlfmm_cupy_host_cache(coupling)
     prepared = prepare_mlfmm_cupy_data(host_cache)
-    device = prepared.single_level if prepared.single_level is not None else prepared.multilevel
+    device = prepared.hierarchy
     assert device is not None
     np.testing.assert_array_equal(asnumpy(device.boundary.basis), native.particle_basis)
     assert sum(group.particle_indices.size for group in device.leaf_groups) == len(positions)
@@ -523,9 +574,7 @@ def test_cupy_prepare_coupling_detaches_host_cache_by_default(
     for cpu_edge, gpu_edge in zip(reference_edges, edges, strict=True):
         assert {key: gpu_edge[key] for key in cpu_edge} == cpu_edge
     assert runtime.host_cache_summary["plan_summary"] == coupling.plan_summary()
-    if runtime.prepared_data.multilevel is not None:
-        multilevel = runtime.prepared_data.multilevel
-        assert multilevel.boundary.basis.shape[-1] == n_modes(coupling.lmax)
+    assert runtime.prepared_data.hierarchy.boundary.basis.shape[-1] == n_modes(coupling.lmax)
 
 
 def test_cupy_prepare_coupling_can_retain_host_cache_when_requested(
@@ -821,7 +870,7 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
     )
 
     diag = runtime.memory_diagnostics()
-    streaming = diag.get("multilevel_streaming")
+    streaming = diag.get("sampled_streaming")
     assert isinstance(streaming, dict)
     assert streaming["execution_mode"] == "streamed_chunk_local"
     if not collect_stream_stats:
@@ -839,7 +888,7 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
     )
     _ = asnumpy(runtime.apply(x))
     diag = runtime.memory_diagnostics()
-    streaming = diag.get("multilevel_streaming")
+    streaming = diag.get("sampled_streaming")
     assert isinstance(streaming, dict)
     device_pool = diag.get("device_pool")
     device_mem_info = diag.get("device_mem_info")
@@ -940,9 +989,7 @@ def test_cupy_mlfmm_workspace_cache_keeps_only_active_rhs_shape(
         cupy.cuda.Stream.null.synchronize()
         entries = runtime.memory_diagnostics()["workspace_cache_entries"]
         assert isinstance(entries, dict)
-        assert entries["near"] == 1
-        assert entries["single_level"] == 0
-        assert entries["multilevel"] == 1
+        assert entries == {"near": 1, "far": 1}
 
 
 def test_cupy_mlfmm_accepts_strided_vectors_and_rhs(
@@ -1373,9 +1420,9 @@ def test_cupy_mlfmm_complex64_request_matches_numpy_with_far_complex128() -> Non
     assert isinstance(prepared_cupy.coupling, CuPyMLFMMCouplingOperator)
     assert prepared_numpy.coupling.near_dtype == np.dtype(np.complex64)
     assert prepared_cupy.coupling.near_dtype == np.dtype(np.complex64)
-    cpu_stage = prepared_numpy.coupling.single_level or prepared_numpy.coupling.multilevel
+    cpu_stage = prepared_numpy.coupling.hierarchy
     device = prepared_cupy.coupling.prepared_data
-    gpu_stage = device.single_level or device.multilevel
+    gpu_stage = device.hierarchy
     assert cpu_stage is not None and gpu_stage is not None
     assert cpu_stage.particle_basis.dtype == np.dtype(np.complex128)
     assert gpu_stage.boundary.basis.dtype == np.dtype(np.complex128)
@@ -1669,7 +1716,7 @@ def test_pairwise_prepares_only_the_requested_kernel(cupy_runtime, monkeypatch, 
 
     cupy, _ = cupy_runtime
     positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-    lut = RadialLUT(1, 1.3, 2.0, 0.01, dtype=np.complex64)
+    lut = RadialLUT(2, 1.3, 2.0, 0.01, dtype=np.complex64)
     operator = CuPyPairwiseCouplingOperator(1, 1.3, positions, lut, np.dtype(np.complex64))
     values = cupy.ones((2 * n_modes(1), 2), dtype=cupy.complex64)
     original = device._source_parallel_kernel
@@ -1688,9 +1735,9 @@ def test_pairwise_prepares_only_the_requested_kernel(cupy_runtime, monkeypatch, 
     elif action == "rows":
         result = operator.apply_rows(values, np.array([1, 0]), accum_dtype=np.dtype(np.complex128))
     else:
-        result = operator._apply_points_gpu(
+        result = operator._apply_gpu(
             values,
-            np.array([[0.5, 1.0, 0.0], [0.5, -1.0, 0.0]]),
+            points=np.array([[0.5, 1.0, 0.0], [0.5, -1.0, 0.0]]),
             accum_dtype=np.dtype(np.complex128),
         )
     assert len(calls) == 1
@@ -1698,19 +1745,23 @@ def test_pairwise_prepares_only_the_requested_kernel(cupy_runtime, monkeypatch, 
     assert bool(cupy.all(cupy.isfinite(result)))
 
 
-def test_pairwise_preparation_does_not_request_unused_host_ab5(monkeypatch, cupy_runtime):
+@pytest.mark.parametrize("coupling_name", ("pairwise", "mlfmm"))
+def test_pairwise_preparation_does_not_request_unused_host_ab5(monkeypatch, coupling_name):
+    from pyceles.core.operators import mlfmm
     from pyceles.core.operators import prepare as preparation
 
     def unexpected_ab5(*args, **kwargs):
         raise AssertionError("CuPy pairwise preparation does not consume a dense host table.")
 
     monkeypatch.setattr(preparation, "translation_ab5_table", unexpected_ab5)
+    monkeypatch.setattr(mlfmm, "translation_ab5_table", unexpected_ab5)
     prepared = preparation.prepare_matvec(
         lmax=1,
         k=1.3 / 100,
         particles=_small_cluster_particles(),
         radial_lut_dr=0.0,
         backend="cupy",
-        coupling_backend="pairwise",
+        coupling_backend=coupling_name,
+        mlfmm_options=MLFMMOptions(max_leaf_particles=1, max_depth=1),
     )
     assert isinstance(prepared.coupling, CuPyPairwiseCouplingOperator)

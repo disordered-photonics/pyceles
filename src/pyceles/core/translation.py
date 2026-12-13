@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from copy import copy
 from functools import cache, cached_property
+from operator import index
 
 import numpy as np
 import numpy.typing as npt
@@ -14,7 +15,7 @@ from pyceles._arrays import expose_read_only_view
 
 from .indexing import _translation_orders, index_vswf, iter_modes, n_modes
 from .radial import _cast_radial_table_with_finite_guard, passive_wavenumber, sph_hankel1
-from .spherical import _legendre_scalar_tables, legendre_normalized_trigon_scalar
+from .spherical import legendre_normalized_trigon_scalar
 from .wigner import wigner_3j
 
 
@@ -53,7 +54,7 @@ def spherical_bessel_j(lmax: int, z: np.ndarray) -> np.ndarray:
 
 
 class RadialLUT:
-    """Lookup table for radial spherical families up to `p=2*lmax`.
+    """Lookup table for radial spherical families through `max_degree`.
 
     Samples are evaluated in double precision before the storage cast.
     Outgoing Hankel samples are prepared eagerly for particle coupling.
@@ -70,14 +71,16 @@ class RadialLUT:
 
     def __init__(
         self,
-        lmax: int,
+        max_degree: int,
         k: complex,
         r_max: float,
         dr: float,
         interpolation: str = "linear",
         dtype: npt.DTypeLike = np.complex128,
     ):
-        self.lmax = int(lmax)
+        self.max_degree = index(max_degree)
+        if self.max_degree < 0:
+            raise ValueError("Radial degree must be nonnegative.")
         self.k = passive_wavenumber(k)
         self.dr = float(dr)
         if not np.isfinite(dr) or dr <= 0 or not np.isfinite(r_max) or r_max < 0:
@@ -103,13 +106,13 @@ class RadialLUT:
         if z.size > 1:
             z = z.copy()
             z[0] = z[1]
-        values = sph_hankel1(np.arange(2 * self.lmax + 1)[:, None], z[None, :])
+        values = sph_hankel1(np.arange(self.max_degree + 1)[:, None], z[None, :])
         self.h, self._first_hankel_indices = _cast_radial_table_with_finite_guard(
             values, self.dtype
         )
         self.minimum_hankel_radius = float(self.r_grid[self._first_hankel_indices.max()])
 
-    def with_storage(self, *, lmax: int, dtype: npt.DTypeLike) -> RadialLUT:
+    def with_storage(self, *, max_degree: int, dtype: npt.DTypeLike) -> RadialLUT:
         """Use the same radial grid with a different degree or storage precision.
 
         Narrowing reuses existing double-precision samples. Keep each degree's
@@ -118,20 +121,20 @@ class RadialLUT:
         than promoting rounded samples or extending the requested interval.
         Regular samples remain lazy and belong to the new storage policy.
         """
-        lmax = int(lmax)
+        max_degree = index(max_degree)
         target = np.dtype(dtype)
-        if lmax < 0 or target not in (np.dtype(np.complex64), np.dtype(np.complex128)):
-            raise ValueError("Require nonnegative radial order and complex64/complex128 storage.")
-        if lmax == self.lmax and target == self.dtype:
+        if max_degree < 0 or target not in (np.dtype(np.complex64), np.dtype(np.complex128)):
+            raise ValueError("Require nonnegative radial degree and complex64/complex128 storage.")
+        if max_degree == self.max_degree and target == self.dtype:
             return self
         result = copy(self)
-        result.lmax = lmax
+        result.max_degree = max_degree
         result.dtype = target
         result.__dict__.pop("j", None)
-        if lmax > self.lmax or target.itemsize > self.dtype.itemsize:
+        if max_degree > self.max_degree or target.itemsize > self.dtype.itemsize:
             result._prepare_hankel_samples()
         else:
-            n_orders = 2 * lmax + 1
+            n_orders = max_degree + 1
             result.h, guard = _cast_radial_table_with_finite_guard(self.h[:n_orders], target)
             result._first_hankel_indices = np.maximum(guard, self._first_hankel_indices[:n_orders])
             result.minimum_hankel_radius = float(result.r_grid[result._first_hankel_indices.max()])
@@ -145,7 +148,7 @@ class RadialLUT:
         remain representable. Their storage check belongs to regular use, not
         to preparation of an outgoing-only particle coupling table.
         """
-        samples = spherical_bessel_j(2 * self.lmax, self.k * self.r_grid).astype(
+        samples = spherical_bessel_j(self.max_degree, self.k * self.r_grid).astype(
             self.dtype, copy=False
         )
         if not np.all(np.isfinite(samples)):
@@ -180,13 +183,22 @@ class RadialLUT:
         frac = t - i0
         return (1.0 - frac) * samples[:, i0] + frac * samples[:, i0 + 1]
 
-    def hankel_all_p(self, r: float) -> np.ndarray:
-        """Return interpolated `h_p^(1)(k r)` for all `p=0..2*lmax` at radius `r`."""
-        return self._lookup(float(r), self.h)
+    def _degree_slice(self, max_degree: int | None) -> slice:
+        degree = self.max_degree if max_degree is None else index(max_degree)
+        if not 0 <= degree <= self.max_degree:
+            raise ValueError("Radial lookup degree is outside the prepared degree range.")
+        return slice(0, degree + 1)
 
-    def bessel_j_all_p(self, r: float) -> np.ndarray:
-        """Return interpolated `j_p(k r)` for all `p=0..2*lmax` at radius `r`."""
-        return self._lookup(float(r), self.j)
+    def hankel_all_p(self, r: float, *, max_degree: int | None = None) -> np.ndarray:
+        """Return interpolated `h_p^(1)(k r)` through the requested degree."""
+        samples = self.h[self._degree_slice(max_degree)]
+        return self._lookup(float(r), samples)
+
+    def bessel_j_all_p(self, r: float, *, max_degree: int | None = None) -> np.ndarray:
+        """Return interpolated `j_p(k r)` through the requested degree."""
+        degrees = self._degree_slice(max_degree)
+        samples = self.j[degrees]
+        return self._lookup(float(r), samples)
 
 
 @cache
@@ -222,12 +234,12 @@ def _translation_pair_coefficients(
 
 
 @cache
-def _translation_ab5_table_cached(lmax: int, dtype_str: str) -> np.ndarray:
+def _translation_ab5_table_cached(lmax_out: int, lmax_in: int, dtype_str: str) -> np.ndarray:
     """CELES-order dense angular table, indexed (destination, source, degree)."""
-    size = n_modes(lmax)
-    ab5 = np.zeros((size, size, 2 * lmax + 1), dtype=np.dtype(dtype_str))
-    for tau1, l1, m1, source in iter_modes(lmax):
-        for tau2, l2, m2, destination in iter_modes(lmax):
+    shape = (n_modes(lmax_out), n_modes(lmax_in), lmax_out + lmax_in + 1)
+    ab5 = np.zeros(shape, dtype=np.dtype(dtype_str))
+    for tau1, l1, m1, source in iter_modes(lmax_in):
+        for tau2, l2, m2, destination in iter_modes(lmax_out):
             for p, value in _translation_pair_coefficients(tau1, l1, m1, tau2, l2, m2):
                 ab5[destination, source, p] = value
     return expose_read_only_view(ab5)
@@ -300,14 +312,17 @@ def translate_coefficients(
             ]
         return np.asarray(result, dtype=dtype)
     maximum = lmax_in + lmax_out
-    argument = wave_number * radius
-    radial = (
-        spherical_jn(np.arange(maximum + 1), argument.real if argument.imag == 0 else argument)
-        if regular
-        else sph_hankel1(np.arange(maximum + 1), argument)
+    radial = _translation_radial_values(
+        maximum,
+        wave_number,
+        radius,
+        out_dtype=np.dtype(np.complex128),
+        regular=regular,
+        radial_lut=None,
     )
     cosine = vector[2] / radius
-    plm = legendre_normalized_trigon_scalar(cosine, np.sqrt(max(0.0, 1 - cosine * cosine)), maximum)
+    sine = np.hypot(vector[0], vector[1]) / radius
+    plm = legendre_normalized_trigon_scalar(cosine, sine, maximum)
     rows, columns, degrees, orders, angular = _rectangular_translation_entries(lmax_out, lmax_in)
     weights = angular * radial[degrees] * plm[degrees, np.abs(orders)]
     weights *= np.exp(1j * np.arctan2(vector[1], vector[0]) * orders)
@@ -315,19 +330,18 @@ def translate_coefficients(
     return np.asarray(result, dtype=dtype)
 
 
-def translation_ab5_table(lmax: int, dtype=np.complex128) -> np.ndarray:
-    """Cached translation `ab5` table.
+def translation_ab5_table(
+    lmax: int, dtype=np.complex128, *, lmax_in: int | None = None
+) -> np.ndarray:
+    """Cached dense angular table for complete CELES output and input bases.
 
-    Results are cached by `(lmax, dtype)` and returned read-only.
-
-    Notes
-    -----
-    This cache is intentionally unbounded. It is safe for the intended
-    usage where `lmax` takes only a small set of values. If many distinct
-    `(lmax, dtype)` combinations are used in a single process, memory grows
-    monotonically.
+    ``lmax`` is the receiving order. Omitting ``lmax_in`` requests the
+    equal-order table. Results are read-only and cached by both orders and
+    dtype; the cache is intentionally unbounded.
     """
-    return _translation_ab5_table_cached(int(lmax), np.dtype(dtype).str)
+    out = int(lmax)
+    inc = out if lmax_in is None else int(lmax_in)
+    return _translation_ab5_table_cached(out, inc, np.dtype(dtype).str)
 
 
 def clear_caches() -> None:
@@ -340,196 +354,103 @@ def clear_caches() -> None:
     """
 
     _translation_ab5_table_cached.cache_clear()
-    _translation_ab5_compact_tables_cached.cache_clear()
-    _translation_plm_coeff_table_cached.cache_clear()
     _translation_mode_pair_tables.cache_clear()
     _rectangular_translation_entries.cache_clear()
 
 
 @cache
-def _translation_mode_pair_tables(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Precompute mode-pair tables for fast translation block assembly.
-
-    Returns
-    -------
-    dm, absdm, dm_lookup
-        dm and absdm have shape (dst, src). `dm_lookup` indexes a compact
-        phase lookup table built on m=-2*lmax..2*lmax.
-    """
-    lmax = int(lmax)
-    Nm = n_modes(lmax)
-
-    m_of_idx = np.zeros((Nm,), dtype=np.int32)
-    for _tau, _l, m, idx in iter_modes(lmax):
-        m_of_idx[idx] = m
-
-    dm = m_of_idx[None, :] - m_of_idx[:, None]  # (dst, src): m_src - m_dst
-    absdm = np.abs(dm).astype(np.int32)
-    dm_i = dm.astype(np.int32, copy=False)
-    dm_lookup = dm_i + (2 * lmax)
-    return dm_i, absdm, dm_lookup.astype(np.int32, copy=False)
-
-
-def _poly_linear_combo(
-    lhs: np.ndarray, rhs: np.ndarray, *, lhs_scale: float, rhs_scale: float
-) -> np.ndarray:
-    """Return `lhs_scale * lhs + rhs_scale * rhs` for 1D polynomial-coefficient arrays."""
-    out_size = max(lhs.size, rhs.size)
-    out = np.zeros((out_size,), dtype=np.float64)
-    out[: lhs.size] += lhs_scale * lhs
-    out[: rhs.size] += rhs_scale * rhs
-    return out
-
-
-@cache
-def _translation_ab5_compact_tables_cached(
-    lmax: int, dtype_str: str
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return real/imag `ab5` tables packed over parity-admissible orders."""
-    lmax = int(lmax)
-    ab5 = np.asarray(_translation_ab5_table_cached(lmax, dtype_str))
-    real_dtype = np.float32 if np.dtype(dtype_str) == np.dtype(np.complex64) else np.float64
-    re_entries: list[float] = []
-    im_entries: list[float] = []
-    for tau1, l1, m1, n1 in iter_modes(lmax):
-        for tau2, l2, m2, n2 in iter_modes(lmax):
-            for p in _translation_orders(tau1, l1, m1, tau2, l2, m2):
-                entry = ab5[n1, n2, p]
-                re_entries.append(float(np.real(entry)))
-                im_entries.append(float(np.imag(entry)))
-    return (
-        np.asarray(re_entries, dtype=real_dtype),
-        np.asarray(im_entries, dtype=real_dtype),
-    )
-
-
-def _translation_ab5_compact_tables(lmax: int, dtype=np.complex64) -> tuple[np.ndarray, np.ndarray]:
-    """Return real/imag `ab5` tables packed over parity-admissible orders."""
-    return _translation_ab5_compact_tables_cached(int(lmax), np.dtype(dtype).str)
+def _translation_mode_pair_tables(lmax_out: int, lmax_in: int) -> tuple[np.ndarray, np.ndarray]:
+    """Index Legendre orders and azimuthal phases for rectangular mode pairs."""
+    m_out = np.fromiter((m for _, _, m, _ in iter_modes(lmax_out)), dtype=np.int32)
+    m_in = np.fromiter((m for _, _, m, _ in iter_modes(lmax_in)), dtype=np.int32)
+    dm = m_in[None, :] - m_out[:, None]
+    return np.abs(dm), dm + lmax_out + lmax_in
 
 
 def _translation_radial_values(
-    lmax: int,
+    max_degree: int,
     k: complex,
     r: float,
     *,
     out_dtype: np.dtype,
-    family: str,
+    regular: bool,
     radial_lut: RadialLUT | None,
 ) -> np.ndarray:
     """Return the radial sequence for one SVWF translation family."""
 
-    fam = str(family).strip().lower()
-    if fam == "outgoing_to_regular":
-        if radial_lut is None:
-            return np.asarray(sph_hankel1(np.arange(2 * lmax + 1), k * r), dtype=out_dtype)
-        return np.asarray(radial_lut.hankel_all_p(r), dtype=out_dtype)[: 2 * lmax + 1]
-    if fam in {"interior", "regular_to_regular"}:
-        if radial_lut is None:
-            return np.asarray(
-                spherical_bessel_j(2 * lmax, np.asarray(k * r, dtype=np.complex128)),
-                dtype=out_dtype,
-            ).reshape((2 * lmax + 1,))
-        return np.asarray(radial_lut.bessel_j_all_p(r), dtype=out_dtype)[: 2 * lmax + 1]
-    raise ValueError(
-        f"Unsupported translation family {family!r}. "
-        "Expected 'outgoing_to_regular', 'interior', or 'regular_to_regular'."
+    if radial_lut is not None:
+        lookup = radial_lut.bessel_j_all_p if regular else radial_lut.hankel_all_p
+        return np.asarray(lookup(r, max_degree=max_degree), dtype=out_dtype)
+    degrees = np.arange(max_degree + 1)
+    argument = k * r
+    samples = (
+        spherical_jn(degrees, argument.real if argument.imag == 0 else argument)
+        if regular
+        else sph_hankel1(degrees, argument)
     )
+    return np.asarray(samples, dtype=out_dtype)
 
 
 def _translation_block_family(
-    lmax: int,
+    lmax_out: int,
+    lmax_in: int,
     k: complex,
     rvec: np.ndarray,
     *,
     ab5: np.ndarray,
     radial_lut: RadialLUT | None,
-    family: str,
+    regular: bool,
 ) -> np.ndarray:
     """Shared SVWF translation-block assembly for one radial family."""
 
-    lmax = int(lmax)
-    out_dtype = np.asarray(ab5).dtype
+    out_dtype = ab5.dtype
     rvec = np.asarray(rvec, dtype=float).reshape(3)
-    nmodes = n_modes(lmax)
+    # Wigner selection gives |m_src - m_dst| <= p <= l_src + l_dst.
+    # Cross-polarization terms end one degree earlier by parity.
+    max_degree = lmax_out + lmax_in
+    expected_shape = (n_modes(lmax_out), n_modes(lmax_in), max_degree + 1)
+    if ab5.shape != expected_shape:
+        raise ValueError(f"Translation angular table must have shape {expected_shape}.")
+    if radial_lut is not None:
+        if radial_lut.max_degree < max_degree:
+            raise ValueError(
+                "Translation requires a radial table covering the sum of the orders; "
+                "prepare it once with RadialLUT.with_storage."
+            )
+        if radial_lut.k != complex(k):
+            raise ValueError("Radial table wavenumber must match the translation wavenumber.")
 
     r = float(np.linalg.norm(rvec))
     if r == 0.0:
-        if str(family).strip().lower() in {"interior", "regular_to_regular"}:
-            return np.eye(nmodes, dtype=out_dtype)
-        return np.zeros((nmodes, nmodes), dtype=out_dtype)
+        block = np.zeros(ab5.shape[:2], dtype=out_dtype)
+        if regular:
+            common = min(lmax_out, lmax_in)
+            rows = _mode_indices_within_larger_lmax(common, lmax_out)
+            columns = _mode_indices_within_larger_lmax(common, lmax_in)
+            block[rows, columns] = 1
+        return block
 
     ct = rvec[2] / r
-    st = np.sqrt(max(0.0, 1.0 - ct * ct))
+    st = np.hypot(rvec[0], rvec[1]) / r
     phi = np.arctan2(rvec[1], rvec[0])
     radial = _translation_radial_values(
-        lmax,
+        max_degree,
         k,
         r,
         out_dtype=out_dtype,
-        family=family,
+        regular=regular,
         radial_lut=radial_lut,
     )
 
-    plm = legendre_normalized_trigon_scalar(ct, st, 2 * lmax)
-    _dm, absdm, dm_lookup = _translation_mode_pair_tables(lmax)
+    plm = legendre_normalized_trigon_scalar(ct, st, max_degree)
+    absdm, dm_lookup = _translation_mode_pair_tables(lmax_out, lmax_in)
     g_mp = (plm * radial[:, None]).T.astype(out_dtype, copy=False)
     gp = g_mp[absdm]
     acc = np.sum(ab5 * gp, axis=2)
-    m_phase = np.arange(-2 * lmax, 2 * lmax + 1, dtype=np.int32)
+    m_phase = np.arange(-max_degree, max_degree + 1, dtype=np.int32)
     phase_lut = np.exp(1j * phi * m_phase).astype(out_dtype, copy=False)
     phase = phase_lut[dm_lookup]
     return np.asarray(acc * phase, dtype=out_dtype)
-
-
-@cache
-def _translation_plm_coeff_table_cached(lmax: int, dtype_str: str) -> np.ndarray:
-    """Return CELES-style trigonometric Legendre coefficient table up to degree `2*lmax`."""
-    lmax = int(lmax)
-    out_dtype = np.float32 if np.dtype(dtype_str) == np.dtype(np.float32) else np.float64
-    max_degree = 2 * lmax
-    max_terms = lmax + 1
-    q_poly: list[list[np.ndarray]] = [
-        [np.zeros((0,), dtype=np.float64) for _ in range(max_degree + 1)]
-        for _ in range(max_degree + 1)
-    ]
-
-    q_poly[0][0] = np.asarray([np.sqrt(2.0) / 2.0], dtype=np.float64)
-    if max_degree >= 1:
-        q_poly[1][0] = np.asarray([0.0, np.sqrt(3.0 / 2.0)], dtype=np.float64)
-
-    a0, b0, c_mm, a_lm, b_lm = _legendre_scalar_tables(max_degree)
-    for l in range(1, max_degree):
-        q_poly[l + 1][0] = _poly_linear_combo(
-            np.pad(q_poly[l][0], (1, 0)),
-            q_poly[l - 1][0],
-            lhs_scale=float(a0[l]),
-            rhs_scale=-float(b0[l]),
-        )
-
-    for m in range(1, max_degree + 1):
-        q_poly[m][m] = np.asarray([c_mm[m]], dtype=np.float64)
-        for l in range(m, max_degree):
-            q_poly[l + 1][m] = _poly_linear_combo(
-                np.pad(q_poly[l][m], (1, 0)),
-                q_poly[l - 1][m],
-                lhs_scale=float(a_lm[l, m]),
-                rhs_scale=-float(b_lm[l, m]),
-            )
-
-    coeffs = np.zeros((max_terms, max_degree + 1, max_degree + 1), dtype=out_dtype)
-    for l in range(max_degree + 1):
-        for m in range(l + 1):
-            poly = q_poly[l][m]
-            for jj, lam in enumerate(range(l - m, -1, -2)):
-                coeffs[jj, m, l] = out_dtype(poly[lam]) if lam < poly.size else out_dtype(0.0)
-    coeffs.setflags(write=False)
-    return coeffs
-
-
-def _translation_plm_coeff_table(lmax: int, dtype=np.float32) -> np.ndarray:
-    """Return CELES-style trigonometric Legendre coefficient table up to degree `2*lmax`."""
-    return _translation_plm_coeff_table_cached(int(lmax), np.dtype(dtype).str)
 
 
 def translation_block(
@@ -548,11 +469,12 @@ def translation_block(
     """
     return _translation_block_family(
         lmax,
+        lmax,
         k,
         rvec,
         ab5=ab5,
         radial_lut=radial_lut,
-        family="outgoing_to_regular",
+        regular=False,
     )
 
 
@@ -569,25 +491,14 @@ def translation_block_regular(
     different center without switching from regular to outgoing families.
     """
 
-    return translation_block_interior(lmax, k, rvec, ab5=ab5)
-
-
-def translation_block_interior(
-    lmax: int,
-    k: complex,
-    rvec: np.ndarray,
-    *,
-    ab5: np.ndarray,
-) -> np.ndarray:
-    """Return the dense interior `j_l` recentering block for two SVWF centers."""
-
     return _translation_block_family(
+        lmax,
         lmax,
         k,
         rvec,
         ab5=ab5,
         radial_lut=None,
-        family="interior",
+        regular=True,
     )
 
 
@@ -600,36 +511,33 @@ def translation_block_rect(
     ab5: np.ndarray | None = None,
     radial_lut: RadialLUT | None = None,
     family: str = "outgoing_to_regular",
+    dtype: npt.DTypeLike = np.complex128,
 ) -> np.ndarray:
     """Translate source coefficients into an independently sized receiving basis.
 
     Source and receiving degrees may differ without padding the source
     coefficients. The requested family selects outgoing-to-regular or
     regular-to-regular radial functions in the same CELES mode convention.
-    A supplied radial table must already cover both orders; prepare any
-    extension with ``RadialLUT.with_storage`` before repeated translations.
+    A supplied radial table must cover the sum of the orders. Prepare it
+    once before repeated translations. An explicit angular table controls the
+    output dtype and must match the rectangular mode and degree dimensions.
+    Prepare it with ``translation_ab5_table(lmax_out, lmax_in=lmax_in)``.
     """
 
     out_order = int(lmax_out)
     in_order = int(lmax_in)
-    full_order = max(out_order, in_order)
-    if radial_lut is not None and radial_lut.lmax < full_order:
-        raise ValueError(
-            "Rectangular translation requires a radial table covering both orders; "
-            "prepare it once with RadialLUT.with_storage."
-        )
-    full_block = _translation_block_family(
-        full_order,
+    family = str(family).strip().lower()
+    regular = family in {"interior", "regular_to_regular"}
+    if not regular and family != "outgoing_to_regular":
+        raise ValueError(f"Unsupported translation family {family!r}.")
+    if ab5 is None:
+        ab5 = translation_ab5_table(out_order, dtype=dtype, lmax_in=in_order)
+    return _translation_block_family(
+        out_order,
+        in_order,
         k,
-        np.asarray(rvec, dtype=float),
-        ab5=(
-            np.asarray(ab5)
-            if ab5 is not None
-            else translation_ab5_table(full_order, dtype=np.complex128)
-        ),
+        rvec,
+        ab5=ab5,
         radial_lut=radial_lut,
-        family=family,
+        regular=regular,
     )
-    row_idx = np.asarray(_mode_indices_within_larger_lmax(out_order, full_order), dtype=np.int64)
-    col_idx = np.asarray(_mode_indices_within_larger_lmax(in_order, full_order), dtype=np.int64)
-    return np.asarray(full_block[np.ix_(row_idx, col_idx)], dtype=full_block.dtype, copy=False)

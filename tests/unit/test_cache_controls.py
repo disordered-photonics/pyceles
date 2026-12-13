@@ -6,9 +6,8 @@ import pytest
 from pyceles.core import clear_caches as clear_core_caches
 from pyceles.core.operators.mlfmm_directional import sampled_particle_basis
 from pyceles.core.operators.mode_metadata import (
-    _rectangular_translation_data,
+    compact_translation_data,
     mode_metadata_tables,
-    mode_pair_p_range_tables,
     mode_reverse_m_indices,
 )
 from pyceles.core.periodic.structural import rectangular_projection_data
@@ -24,16 +23,15 @@ from pyceles.postprocessing.nearfield import clear_caches as clear_nearfield_cac
 
 
 def test_core_clear_caches_empties_process_global_tables() -> None:
-    _translation_ab5_table_cached(4, np.dtype(np.complex128).str)
-    _translation_mode_pair_tables(4)
+    _translation_ab5_table_cached(4, 4, np.dtype(np.complex128).str)
+    _translation_mode_pair_tables(4, 4)
     _legendre_scalar_tables(4)
     _legendre_backend_tables(4, np.dtype(np.float64).name)
     _scalar_rotation_block_cached(2, 0.1, 0.2, 0.3)
     wigner_3j(1, 1, 0, 0, 0, 0)
     rectangular_projection_data(3, 1)
     sampled_particle_basis(1, 3)
-    _rectangular_translation_data(3, (0, 1), (0, 1), np.dtype(np.complex128).str)
-    mode_pair_p_range_tables(3)
+    compact_translation_data(3, 1, np.dtype(np.complex128))
     mode_reverse_m_indices(3)
 
     assert _translation_ab5_table_cached.cache_info().currsize > 0
@@ -45,9 +43,8 @@ def test_core_clear_caches_empties_process_global_tables() -> None:
 
     assert rectangular_projection_data.cache_info().currsize > 0
     assert sampled_particle_basis.cache_info().currsize > 0
-    assert _rectangular_translation_data.cache_info().currsize > 0
+    assert compact_translation_data.cache_info().currsize > 0
     assert mode_metadata_tables.cache_info().currsize > 0
-    assert mode_pair_p_range_tables.cache_info().currsize > 0
     assert mode_reverse_m_indices.cache_info().currsize > 0
 
     clear_core_caches()
@@ -60,9 +57,8 @@ def test_core_clear_caches_empties_process_global_tables() -> None:
     assert wigner_3j.cache_info().currsize == 0
     assert rectangular_projection_data.cache_info().currsize == 0
     assert sampled_particle_basis.cache_info().currsize == 0
-    assert _rectangular_translation_data.cache_info().currsize == 0
+    assert compact_translation_data.cache_info().currsize == 0
     assert mode_metadata_tables.cache_info().currsize == 0
-    assert mode_pair_p_range_tables.cache_info().currsize == 0
     assert mode_reverse_m_indices.cache_info().currsize == 0
 
 

@@ -14,6 +14,24 @@ from .mlfmm_partition import MLFMMPartition, leaf_near_distance_bound
 from .radial_policy import NativeRadialInterval
 
 
+def make_near_radial_lut(
+    positions: np.ndarray,
+    partition: MLFMMPartition,
+    *,
+    k: complex,
+    max_degree: int,
+    dr: float,
+) -> RadialLUT:
+    """Sample outgoing radial degrees on a grid covering the leaf-near geometry."""
+    return RadialLUT(
+        max_degree=max_degree,
+        k=k,
+        r_max=min(conservative_set_diameter(positions), leaf_near_distance_bound(partition)),
+        dr=dr or 1e-2 / abs(k),
+        dtype=np.complex128,
+    )
+
+
 def _near_distance_batches(
     positions: np.ndarray, partition: MLFMMPartition
 ) -> Iterator[np.ndarray]:

@@ -177,7 +177,7 @@ def test_prepare_matvec_matches_explicit_operator_kernels():
     T_M, T_N = precompute_T_diagonal(lmax=lmax, k=k, particles=particles, n_medium=n_medium)
     ab5 = translation_ab5_table(lmax)
     rmax = float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2)))
-    lut = RadialLUT(lmax=lmax, k=k, r_max=rmax, dr=0.5)
+    lut = RadialLUT(max_degree=2 * lmax, k=k, r_max=rmax, dr=0.5)
 
     A_ref = apply_A_numpy(lmax, k, positions, x, T_M=T_M, T_N=T_N, ab5=ab5, radial_lut=lut)
     rhs_ref = rhs_Tb_numpy(lmax, b, T_M=T_M, T_N=T_N)
@@ -847,7 +847,7 @@ def test_apply_A_lookup_vs_direct_coupling_agree():
     rmax = float(np.max(np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2)))
     # Use a dense lookup spacing so interpolation error stays below strict
     # lookup-vs-direct tolerance.
-    lut = RadialLUT(lmax=lmax, k=k, r_max=rmax, dr=0.05)
+    lut = RadialLUT(max_degree=2 * lmax, k=k, r_max=rmax, dr=0.05)
 
     y_lut = apply_A_numpy(lmax, k, positions, x, T_M=T_M, T_N=T_N, ab5=ab5, radial_lut=lut)
     y_direct = apply_A_numpy(lmax, k, positions, x, T_M=T_M, T_N=T_N, ab5=ab5, radial_lut=None)

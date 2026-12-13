@@ -12,14 +12,15 @@ from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMOptions,
     _angular_grid_order,
+    _reciprocal_offset_diagonals,
     _sampled_rokhlin_translator,
-    build_multilevel_mlfmm_operators,
-    build_single_level_mlfmm_operators,
+    build_sampled_mlfmm_hierarchy,
     prepare_mlfmm_coupling,
 )
 from pyceles.core.operators.mlfmm_cupy import prepare_mlfmm_cupy_coupling
 from pyceles.core.operators.mlfmm_directional import (
     box_outgoing_to_directional,
+    directional_grid,
     directional_to_box_regular,
     structured_directional_transforms,
 )
@@ -39,30 +40,19 @@ def test_builders_preserve_translator_order_when_refining_grid(depth: int) -> No
     partition = build_uniform_mlfmm_partition(
         points, particle_circumscribing_radii=np.full(8, 0.05), depth=depth
     )
-    if depth == 2:
-        single = build_single_level_mlfmm_operators(
-            lmax=1,
-            k=1.0,
-            positions=points,
-            partition=partition,
-            translator_order=3,
-            angular_grid_factor=2.0,
-        )
-        assert single.translator_order == 3
-        assert single.grid.order == 6
-    else:
-        multi = build_multilevel_mlfmm_operators(
-            lmax=1,
-            k=1.0,
-            positions=points,
-            partition=partition,
-            translator_order=3,
-            angular_grid_factor=2.0,
-        )
-        for level in multi.levels[2:]:
-            assert level.translator_order == 3
-            assert level.grid.order == 6
-        transfer = multi.transfers[0]
+    hierarchy = build_sampled_mlfmm_hierarchy(
+        lmax=1,
+        k=1.0,
+        positions=points,
+        partition=partition,
+        translator_order=3,
+        options=MLFMMOptions(angular_grid_factor=2.0),
+    )
+    assert tuple(hierarchy.levels) == tuple(range(2, depth + 1))
+    for level in hierarchy.levels.values():
+        assert level.translator_order == 3
+        assert level.grid.order == 6
+    for transfer in hierarchy.transfers:
         np.testing.assert_array_equal(
             transfer.anterpolation.to_dense(), transfer.interpolation.to_dense().T
         )
@@ -107,7 +97,7 @@ def test_refined_grid_preserves_complex_host_gpu_actions_and_adjoint(
         k=k,
         positions=points,
         particle_circumscribing_radii=np.full(len(points), 0.05),
-        radial_lut=RadialLUT(lmax=1, k=k, r_max=20.0, dr=0.05),
+        radial_lut=RadialLUT(max_degree=2, k=k, r_max=20.0, dr=0.05),
         options=MLFMMOptions(
             max_leaf_particles=1,
             max_depth=3,
@@ -127,3 +117,26 @@ def test_refined_grid_preserves_complex_host_gpu_actions_and_adjoint(
     np.testing.assert_allclose(forward, reference.apply(x), rtol=1e-11, atol=1e-12)
     np.testing.assert_allclose(adjoint, reference.apply_adjoint(y), rtol=1e-11, atol=1e-12)
     np.testing.assert_allclose(np.vdot(forward, y), np.vdot(x, adjoint), rtol=1e-11, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "order, half_size, factor", [(5, 3.0, 1.0), (164, 60.0, 1.0), (9, 6.0, 1.3)]
+)
+@pytest.mark.parametrize("k", [1.1, 1.1 + 0.02j])
+def test_reciprocal_translators_match_independent_evaluation(order, half_size, factor, k):
+    grid = directional_grid(order, alpha_factor=factor, beta_factor=factor)
+    offsets = [(2, -3, 1), (-2, 3, -1), (-3, 0, 2), (3, 0, -2)]
+    actual = _reciprocal_offset_diagonals(
+        iter(offsets), half_size=half_size, k=k, truncation_order=order, grid=grid
+    )
+    assert list(actual) == offsets
+    for offset in offsets:
+        expected = _sampled_rokhlin_translator(
+            2 * half_size * np.asarray(offset),
+            k=k,
+            truncation_order=order,
+            directions=grid.directions,
+            weights=grid.weights,
+        )
+        assert actual[offset].flags.c_contiguous
+        assert np.linalg.norm(actual[offset] - expected) <= 5e-12 * np.linalg.norm(expected)

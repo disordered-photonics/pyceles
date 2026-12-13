@@ -74,32 +74,26 @@ def absorbing_hierarchy(request, sampled_mlfmm_positions):
     }
     if depth > 1:
         assert isinstance(coupling, MLFMMCouplingOperator)
-        if coupling.multilevel is not None:
-            assert all(level.far_offset_batches for level in coupling.multilevel.levels[2:])
-        else:
-            assert coupling.single_level is not None
-            assert coupling.single_level.far_offset_batches
+        hierarchy = coupling.hierarchy
+        assert all(level.far_offset_batches for level in hierarchy.levels.values())
         assert all(far_targets.values())
-        if coupling.multilevel:
-            for transfer in coupling.multilevel.transfers:
-                parent = coupling.multilevel.levels[transfer.parent_level]
-                child = coupling.multilevel.levels[transfer.child_level]
-                for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
-                    root_side = plan.partition.root_side_length
-                    parent_center = (parent.coords[parent_ids[0]] + 0.5) * (
-                        root_side / (1 << parent.level)
-                    )
-                    child_center = (child.coords[child_ids[0]] + 0.5) * (
-                        root_side / (1 << child.level)
-                    )
-                    delta = parent_center - child_center
-                    phase = host * (parent.grid.directions @ delta)
-                    np.testing.assert_allclose(
-                        transfer.phase_up_by_shift[shift], np.exp(1j * phase), rtol=1e-14
-                    )
-                    np.testing.assert_allclose(
-                        transfer.phase_down_by_shift[shift], np.exp(-1j * phase), rtol=1e-14
-                    )
+        for transfer in hierarchy.transfers:
+            parent = hierarchy.levels[transfer.parent_level]
+            child = hierarchy.levels[transfer.child_level]
+            for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
+                root_side = plan.partition.root_side_length
+                parent_center = (parent.coords[parent_ids[0]] + 0.5) * (
+                    root_side / (1 << parent.level)
+                )
+                child_center = (child.coords[child_ids[0]] + 0.5) * (root_side / (1 << child.level))
+                delta = parent_center - child_center
+                phase = host * (parent.grid.directions @ delta)
+                np.testing.assert_allclose(
+                    transfer.phase_up_by_shift[shift], np.exp(1j * phase), rtol=1e-14
+                )
+                np.testing.assert_allclose(
+                    transfer.phase_down_by_shift[shift], np.exp(-1j * phase), rtol=1e-14
+                )
     return reference, coupling, particles, options, far_targets
 
 

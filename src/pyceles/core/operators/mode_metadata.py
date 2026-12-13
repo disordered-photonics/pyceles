@@ -48,123 +48,64 @@ def mode_tau_l_tables(lmax: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 @cache
-def mode_pair_p_range_tables(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return compact translation-order ranges for every `(out_mode, in_mode)` pair.
-
-    The arrays encode parity-admissible orders used by compact translation
-    kernels. Every consumer must visit `p = pair_pmin + 2 * ip`:
-    - `pair_offset[n1, n2]`: starting offset into flattened compact tables,
-    - `pair_pmin[n1, n2]`: first admissible translation order,
-    - `pair_pcount[n1, n2]`: number of stride-two orders (possibly zero).
-    """
-    order = int(lmax)
-    nmodes_total = n_modes(order)
-    mode_tau, mode_l, mode_m = mode_metadata_tables(order)
-    pair_offset = np.zeros((nmodes_total, nmodes_total), dtype=np.int32)
-    pair_pmin = np.zeros_like(pair_offset)
-    pair_pcount = np.zeros_like(pair_offset)
-    offset = 0
-    for n1 in range(nmodes_total):
-        for n2 in range(nmodes_total):
-            orders = _translation_orders(
-                int(mode_tau[n1]),
-                int(mode_l[n1]),
-                int(mode_m[n1]),
-                int(mode_tau[n2]),
-                int(mode_l[n2]),
-                int(mode_m[n2]),
-            )
-            pair_offset[n1, n2] = offset
-            pair_pmin[n1, n2] = orders.start
-            pair_pcount[n1, n2] = len(orders)
-            offset += len(orders)
-    return (
-        expose_read_only_view(pair_offset),
-        expose_read_only_view(pair_pmin),
-        expose_read_only_view(pair_pcount),
-    )
-
-
-@cache
-def _rectangular_translation_data(
-    full_order: int,
-    out_indices: tuple[int, ...],
-    in_indices: tuple[int, ...],
-    dtype_str: str,
+def compact_translation_data(
+    lmax_out: int, lmax_in: int, out_dtype: np.dtype
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build only the admissible translation terms of a rectangular mode set."""
-    out_idx = np.asarray(out_indices, dtype=np.int32)
-    in_idx = np.asarray(in_indices, dtype=np.int32)
-    n_out, n_in = len(out_idx), len(in_idx)
-    if n_out == 0 or n_in == 0:
-        raise ValueError("Rectangular translation tables require non-empty mode index sets")
-    mode_tau, mode_l, mode_m = mode_metadata_tables(full_order)
-    pair_offset = np.zeros(n_out * n_in, dtype=np.int32)
-    pair_pmin = np.zeros_like(pair_offset)
-    pair_pcount = np.zeros_like(pair_offset)
+    """Prepare native translation terms in destination-major CELES mode order.
+
+    Square coupling and rectangular reception use the same compact layout.
+    No enclosing dense angular table is needed. Each pair visits its
+    parity-admissible orders p = pmin + 2 * ip, including empty ranges.
+    """
+    n_out, n_in = n_modes(lmax_out), n_modes(lmax_in)
+    if out_dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
+        raise TypeError("Compact translation tables require complex64 or complex128.")
+    real_dtype = np.empty((), dtype=out_dtype).real.dtype
+    int32_max = int(np.iinfo(np.int32).max)
+    if n_out * n_in > int32_max:
+        raise ValueError("Compact translation mode pairs exceed native int32 indexing.")
+    pair_offset = np.empty(n_out * n_in, dtype=np.int32)
+    pair_pmin = np.empty_like(pair_offset)
+    pair_pcount = np.empty_like(pair_offset)
     re_entries: list[float] = []
     im_entries: list[float] = []
-    offset = 0
-    for out_local, out_mode in enumerate(out_idx):
-        tau2, l2, m2 = int(mode_tau[out_mode]), int(mode_l[out_mode]), int(mode_m[out_mode])
-        for in_local, in_mode in enumerate(in_idx):
-            tau1, l1, m1 = int(mode_tau[in_mode]), int(mode_l[in_mode]), int(mode_m[in_mode])
+    in_modes = tuple(iter_modes(lmax_in))
+    for tau2, l2, m2, out_mode in iter_modes(lmax_out):
+        for tau1, l1, m1, in_mode in in_modes:
             orders = _translation_orders(tau1, l1, m1, tau2, l2, m2)
-            pair = out_local * n_in + in_local
+            pair = out_mode * n_in + in_mode
+            offset = len(re_entries)
+            if offset + len(orders) > int32_max:
+                raise ValueError("Compact translation terms exceed native int32 indexing.")
             pair_offset[pair] = offset
             pair_pmin[pair] = orders.start
             pair_pcount[pair] = len(orders)
             for _, entry in _translation_pair_coefficients(tau1, l1, m1, tau2, l2, m2):
-                re_entries.append(float(np.real(entry)))
-                im_entries.append(float(np.imag(entry)))
-                offset += 1
-    real_dtype = np.float32 if np.dtype(dtype_str) == np.dtype(np.complex64) else np.float64
+                re_entries.append(entry.real)
+                im_entries.append(entry.imag)
     return (
         expose_read_only_view(np.asarray(re_entries, dtype=real_dtype)),
         expose_read_only_view(np.asarray(im_entries, dtype=real_dtype)),
         expose_read_only_view(pair_offset),
         expose_read_only_view(pair_pmin),
         expose_read_only_view(pair_pcount),
-        expose_read_only_view(mode_m[out_idx]),
-        expose_read_only_view(mode_m[in_idx]),
-    )
-
-
-def rectangular_translation_data(
-    *,
-    full_order: int,
-    out_mode_indices: np.ndarray,
-    in_mode_indices: np.ndarray,
-    out_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return read-only compact coefficients and ranges for selected mode pairs.
-
-    Entries within a pair visit p=pair_pmin+2*ip, including empty ranges.
-    Independent source/receiver mode sets avoid square high-order box tables.
-    CPU sparse contractions and CUDA kernels consume this same preparation.
-    """
-    return _rectangular_translation_data(
-        int(full_order),
-        tuple(int(index) for index in np.asarray(out_mode_indices).reshape(-1)),
-        tuple(int(index) for index in np.asarray(in_mode_indices).reshape(-1)),
-        np.dtype(out_dtype).str,
+        mode_m_table(lmax_out),
+        mode_m_table(lmax_in),
     )
 
 
 def clear_caches() -> None:
-    """Release process-global mode and rectangular translation metadata."""
-    _rectangular_translation_data.cache_clear()
-    mode_pair_p_range_tables.cache_clear()
+    """Release process-global mode and compact translation metadata."""
+    compact_translation_data.cache_clear()
     mode_reverse_m_indices.cache_clear()
     mode_metadata_tables.cache_clear()
 
 
 __all__ = [
     "clear_caches",
+    "compact_translation_data",
     "mode_m_table",
     "mode_metadata_tables",
-    "mode_pair_p_range_tables",
     "mode_reverse_m_indices",
     "mode_tau_l_tables",
-    "rectangular_translation_data",
 ]

@@ -226,13 +226,10 @@ def test_embedded_mlfmm_matches_pairwise_for_coefficients_fields_and_work(host, 
     coupling = mlfmm._prepared_operator_cache.coupling
     if backend == "cupy":
         assert isinstance(coupling, CuPyMLFMMCouplingOperator)
-        multilevel = coupling.prepared_data.multilevel
-        assert multilevel is not None
-        assert len(multilevel.levels) == 4
+        assert tuple(coupling.prepared_data.hierarchy.levels) == (2, 3)
     else:
         assert isinstance(coupling, MLFMMCouplingOperator)
-        assert coupling.multilevel is not None
-        assert len(coupling.multilevel.levels) == 4
+        assert tuple(coupling.hierarchy.levels) == (2, 3)
     # Qualify at the same 1e-4 operator accuracy as the public MLFMM workflow;
     # the iterative residual alone does not measure sampled-map truncation.
     assert np.linalg.norm(actual.coeffs - expected.coeffs) / np.linalg.norm(expected.coeffs) < 1e-4

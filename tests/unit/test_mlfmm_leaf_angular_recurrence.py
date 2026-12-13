@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.special import gammaln, lpmv
 
-from pyceles.core.operators import mlfmm_cupy as kernels
+from pyceles.core.operators import translation_angular_cupy as kernels
 from pyceles.core.spherical import legendre_normalized_trigon_scalar
 
 

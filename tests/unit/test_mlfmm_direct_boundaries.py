@@ -125,7 +125,7 @@ def direct_hierarchy(sampled_mlfmm_positions):
     def build(depth, k, *, source_degree=1, target_degree=2):
         positions = sampled_mlfmm_positions(depth)
         lut = RadialLUT(
-            source_degree, k, np.linalg.norm(np.ptp(positions, axis=0)), 2 * np.pi / 8192
+            2 * source_degree, k, np.linalg.norm(np.ptp(positions, axis=0)), 2 * np.pi / 8192
         )
         host = prepare_mlfmm_coupling(
             lmax=source_degree,
@@ -164,9 +164,9 @@ def test_native_preparation_builds_only_particle_degree_patterns(
 
         monkeypatch.setattr(mlfmm_directional, name, particle_patterns)
     host = direct_hierarchy(depth, 1.3, source_degree=source_degree, target_degree=4)
-    stage = host.single_level if host.single_level is not None else host.multilevel
+    stage = host.hierarchy
     assert stage is not None
-    grid = stage.grid if host.single_level is not None else stage.levels[stage.leaf_level].grid
+    grid = stage.leaf_grid
     assert stage.particle_basis.shape == (2, len(grid.directions), n_modes(source_degree))
     # Raising receiving support affects the grid, not the physical source basis.
     assert stage.source_order == source_degree
@@ -181,9 +181,9 @@ def test_native_leaf_boundaries_fill_every_row_from_particle_patterns(
 
     k = 1.3 + 0.08j
     host = direct_hierarchy(depth, k)
-    stage = host.single_level if host.single_level is not None else host.multilevel
+    stage = host.hierarchy
     assert stage is not None
-    grid = stage.grid if host.single_level is not None else stage.levels[stage.leaf_level].grid
+    grid = stage.leaf_grid
     rng = np.random.default_rng(763)
     storage = rng.normal(size=(len(host.positions), n_modes(host.lmax), 6)) + 1j * rng.normal(
         size=(len(host.positions), n_modes(host.lmax), 6)
@@ -280,12 +280,17 @@ def test_native_receiver_rejects_unsupported_output_before_traversal(
     from pyceles.core.operators.mlfmm_reception_cupy import CuPyMLFMMRegularReception
 
     host = direct_hierarchy(depth, 1.3)
-    stage = host.single_level if host.single_level is not None else host.multilevel
+    stage = host.hierarchy
     assert stage is not None
-    grid = stage.grid if host.single_level is not None else stage.levels[stage.leaf_level].grid
+    grid = stage.leaf_grid
     receiver_type: Any = CuPyMLFMMRegularReception if backend == "cupy" else MLFMMRegularReception
     with pytest.raises(ValueError, match="angular grid"):
-        receiver_type(host, lmax_out=grid.order + 1, accum_dtype=np.complex128)
+        receiver_type(
+            host.hierarchy,
+            lmax_out=grid.order + 1,
+            compute_dtype=host.near_dtype,
+            accum_dtype=np.complex128,
+        )
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
@@ -299,8 +304,7 @@ def test_native_added_degree_far_shell_preserves_qualified_direct_accuracy(
 
     k = 1.3 + 0.08j
     host = direct_hierarchy(3, k)
-    assert host.multilevel is not None
-    partition = host.multilevel.partition
+    partition = host.hierarchy.partition
     owners = np.empty(len(host.positions), dtype=np.intp)
     for leaf in partition.leaves:
         owners[leaf.particle_indices] = leaf.id
@@ -332,10 +336,22 @@ def test_native_added_degree_far_shell_preserves_qualified_direct_accuracy(
     receiver: Any
     if backend == "cupy":
         cp, _ = request.getfixturevalue("cupy_runtime")
-        receiver = CuPyMLFMMRegularReception(host, lmax_out=2, accum_dtype=np.complex128)
+        receiver = CuPyMLFMMRegularReception(
+            host.hierarchy,
+            lmax_out=2,
+            compute_dtype=host.near_dtype,
+            accum_dtype=np.complex128,
+            radial_lut=host.radial_lut,
+        )
         values = cp.asarray(values)
     else:
-        receiver = MLFMMRegularReception(host, lmax_out=2, accum_dtype=np.complex128)
+        receiver = MLFMMRegularReception(
+            host.hierarchy,
+            lmax_out=2,
+            compute_dtype=host.near_dtype,
+            accum_dtype=np.complex128,
+            radial_lut=host.radial_lut,
+        )
     actual = asnumpy(receiver.apply(values, targets))
     added = [index for _, degree, _, index in iter_modes(2) if degree == 2]
     error = np.linalg.norm(actual[:, added] - reference[:, added]) / np.linalg.norm(
@@ -345,14 +361,17 @@ def test_native_added_degree_far_shell_preserves_qualified_direct_accuracy(
 
 
 @pytest.mark.gpu
-def test_native_leaf_chunk_budget_preserves_forward_and_adjoint(direct_hierarchy, cupy_runtime):
+@pytest.mark.parametrize("depth", [2, 3])
+def test_native_leaf_chunk_budget_preserves_forward_and_adjoint(
+    direct_hierarchy, cupy_runtime, depth
+):
     from pyceles.core.operators.mlfmm_cupy import (
         CuPyMLFMMHostCachePolicy,
         prepare_mlfmm_cupy_coupling,
     )
 
     cp, _ = cupy_runtime
-    host = direct_hierarchy(3, 1.3 + 0.08j)
+    host = direct_hierarchy(depth, 1.3 + 0.08j)
     operator = prepare_mlfmm_cupy_coupling(
         host,
         host_cache_policy=CuPyMLFMMHostCachePolicy(
@@ -364,16 +383,20 @@ def test_native_leaf_chunk_budget_preserves_forward_and_adjoint(direct_hierarchy
     values = cp.asarray(rng.normal(size=count) + 1j * rng.normal(size=count))
     expected = operator.apply(values)
     expected_adjoint = operator.apply_adjoint(values)
+    budget = 1 if depth == 2 else 128 * 1024
     operator.host_cache_policy = replace(
-        operator.host_cache_policy, streamed_far_chunk_bytes_budget=128 * 1024
+        operator.host_cache_policy, streamed_far_chunk_bytes_budget=budget
     )
     actual = operator.apply(values)
     actual_adjoint = operator.apply_adjoint(values)
     for candidate, reference in ((actual, expected), (actual_adjoint, expected_adjoint)):
         assert float(cp.linalg.norm(candidate - reference) / cp.linalg.norm(reference)) < 2e-11
-    streaming = operator.memory_diagnostics()["multilevel_streaming"]
+    streaming = operator.memory_diagnostics()["sampled_streaming"]
     assert isinstance(streaming, dict)
-    assert streaming["resolved_streamed_far_chunk_bytes_budget"] <= 128 * 1024
+    assert streaming["resolved_streamed_far_chunk_bytes_budget"] <= budget
+    if depth == 2:
+        assert operator.prepared_data.hierarchy.levels[depth].n_boxes > 1
+        assert streaming["resolved_streamed_far_chunk_box_cap"] == 1
 
 
 @pytest.mark.gpu
@@ -445,25 +468,26 @@ def test_forward_descendant_reservation_preserves_native_action_and_adjoint(
     cp, _ = cupy_runtime
     host = direct_hierarchy(4, 1.3 + 0.08j)
     operator = runtime.prepare_mlfmm_cupy_coupling(host)
-    multi = operator.prepared_data.multilevel
+    multi = operator.prepared_data.hierarchy
     assert multi is not None
     # Force a budget near the sum of incoming ancestor states. The source
     # budget remains sufficiently large for the small reference hierarchy.
     budget = sum(
         level.n_boxes * runtime._level_group_bytes_per_box(level=level, nrhs=2)
-        for level in multi.levels[multi.hf_start_level : multi.leaf_level]
+        for level in multi.levels.values()
+        if level.level < multi.leaf_level
     ) + runtime._level_group_bytes_per_box(level=multi.levels[multi.leaf_level], nrhs=2)
     rng = np.random.default_rng(20261209)
     n = len(host.positions) * n_modes(1)
     x = cp.asarray(rng.normal(size=(n, 2)) + 1j * rng.normal(size=(n, 2)))
     y = cp.asarray(rng.normal(size=(n, 2)) + 1j * rng.normal(size=(n, 2)))
-    original_plan = runtime._resolve_multilevel_stream_runtime_plan
+    original_plan = runtime._resolve_sampled_stream_plan
 
     def limited_plan(*args, **kwargs):
         snapshot, plan, chunk, frontier = original_plan(*args, **kwargs)
         return snapshot, replace(plan, frontier_bytes_budget=budget), chunk, frontier
 
-    monkeypatch.setattr(runtime, "_resolve_multilevel_stream_runtime_plan", limited_plan)
+    monkeypatch.setattr(runtime, "_resolve_sampled_stream_plan", limited_plan)
     actual = operator.apply(x)
     adjoint = operator.apply_adjoint(y)
 

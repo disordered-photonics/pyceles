@@ -26,14 +26,14 @@ from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, coerce_array, import_cupy, is_cupy_array
 from pyceles.core.geometry_bounds import snapshot_particle_positions
 from pyceles.core.indexing import n_modes
-from pyceles.core.translation import (
-    RadialLUT,
-    _translation_ab5_compact_tables,
-    _translation_plm_coeff_table,
-)
+from pyceles.core.translation import RadialLUT
 
-from .mode_metadata import mode_metadata_tables, mode_pair_p_range_tables
+from .mode_metadata import compact_translation_data
 from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
+from .translation_angular_cupy import (
+    _TRANSLATION_LEGENDRE_COLUMN_SOURCE,
+    _translation_legendre_coefficients,
+)
 
 COMPLEX128_DTYPE = np.dtype(np.complex128)
 
@@ -47,6 +47,7 @@ def _source_parallel_kernel(
     selected_rows: bool = False,
     accum_dtype_str: str | None = None,
     separate_points: bool = False,
+    lmax_out: int | None = None,
 ):
     """Compile one fixed scalar-mode kernel for ``W`` or ``W^H``."""
 
@@ -63,7 +64,7 @@ def _source_parallel_kernel(
         math = {
             "atan2": "atan2f",
             "floor": "floorf",
-            "max": "fmaxf",
+            "hypot": "hypotf",
             "sincos": "sincosf",
             "sqrt": "sqrtf",
         }
@@ -73,7 +74,7 @@ def _source_parallel_kernel(
         math = {
             "atan2": "atan2",
             "floor": "floor",
-            "max": "fmax",
+            "hypot": "hypot",
             "sincos": "sincos",
             "sqrt": "sqrt",
         }
@@ -81,16 +82,24 @@ def _source_parallel_kernel(
         raise TypeError(f"Unsupported CuPy raw-kernel dtype {dtype!r}.")
 
     lmax_i = int(lmax)
+    lmax_o = lmax_i if lmax_out is None else int(lmax_out)
     rhs_tile = index(rhs_tile_size)
     if rhs_tile < 1:
         raise ValueError("rhs_tile_size must be positive.")
-    nmodes = n_modes(lmax_i)
-    scalar_modes = nmodes // 2
-    n_orders = 2 * lmax_i + 1
+    nmodes_source = n_modes(lmax_i)
+    nmodes_target = n_modes(lmax_o)
+    modes_in, modes_out = (
+        (nmodes_target, nmodes_source) if adjoint else (nmodes_source, nmodes_target)
+    )
+    scalar_in, scalar_out = modes_in // 2, modes_out // 2
+    max_degree = lmax_i + lmax_o
+    n_orders = max_degree + 1
     n_p_pdm = n_orders * (n_orders + 1) // 2
     n_phase = 2 * n_orders - 1
     action = "adjoint" if adjoint else "forward"
     name = f"pairwise_source_parallel_{action}_{real_type}_l{lmax_i}_r{rhs_tile}"
+    if lmax_o != lmax_i:
+        name += f"_out{lmax_o}"
     accum_real_type = "float" if accum_dtype == np.dtype(np.complex64) else "double"
     accum_complex_type = f"complex<{accum_real_type}>"
     if selected_rows:
@@ -118,28 +127,19 @@ def _source_parallel_kernel(
 
     # W^H reverses the displacement, transposes the mode pair, and conjugates
     # the scalar translation coefficient.
-    delta = "m1 - mode_m[n2]" if adjoint else "mode_m[n2] - m1"
-    pair = f"n2 * {nmodes} + n1" if adjoint else f"n1 * {nmodes} + n2"
+    mode_in, mode_out = (
+        ("mode_m_target", "mode_m_source") if adjoint else ("mode_m_source", "mode_m_target")
+    )
+    delta = f"m1 - {mode_in}[n2]" if adjoint else f"{mode_in}[n2] - m1"
+    pair = f"n2 * {nmodes_source} + n1" if adjoint else f"n1 * {nmodes_source} + n2"
+    cross_offset = scalar_in * nmodes_source if adjoint else scalar_in
     geom_dst, geom_src = ("source_idx", "s1") if adjoint else ("s1", "source_idx")
     imag_sign = "-" if adjoint else ""
 
     source = f"""
 #include <cupy/complex.cuh>
 
-__device__ {real_type} assoc_legendre_function(
-    const int l, const int m, const {real_type}* ct_powers,
-    const {real_type}* st_powers, const {real_type}* plm_coeffs
-) {{
-    {real_type} plm = 0;
-    const {real_type} st_pow = st_powers[m];
-    int jj = 0;
-    for (int lambda = l - m; lambda >= 0; lambda -= 2) {{
-        const int idx = jj * ({n_orders} * {n_orders}) + m * {n_orders} + l;
-        plm += st_pow * ct_powers[lambda] * plm_coeffs[idx];
-        ++jj;
-    }}
-    return plm;
-}}
+{_TRANSLATION_LEGENDRE_COLUMN_SOURCE}
 
 extern "C" __global__ void {name}(
     const int ns, const int nrhs,
@@ -147,10 +147,11 @@ extern "C" __global__ void {name}(
     const {real_type}* __restrict__ re_h,
     const {real_type}* __restrict__ im_h,
     const {real_type} inv_dr, const int last_index,
-    const {real_type}* __restrict__ plm_coeffs,
+    const {real_type}* __restrict__ legendre_coeffs,
     const {real_type}* __restrict__ re_ab,
     const {real_type}* __restrict__ im_ab,
-    const int* __restrict__ mode_m,
+    const int* __restrict__ mode_m_source,
+    const int* __restrict__ mode_m_target,
     const int* __restrict__ pair_offset,
     const int* __restrict__ pair_pmin,
     const int* __restrict__ pair_pcount,
@@ -159,11 +160,11 @@ extern "C" __global__ void {name}(
     {accum_complex_type}* __restrict__ wx
 ) {{
     const int n1 = blockIdx.y;
-    if (n1 >= {scalar_modes}) return;
+    if (n1 >= {scalar_out}) return;
 
-    __shared__ {real_type} x_re_shared[{nmodes * rhs_tile}];
-    __shared__ {real_type} x_im_shared[{nmodes * rhs_tile}];
-    const int m1 = mode_m[n1];
+    __shared__ {real_type} x_re_shared[{modes_in * rhs_tile}];
+    __shared__ {real_type} x_im_shared[{modes_in * rhs_tile}];
+    const int m1 = {mode_out}[n1];
 
     for (int rhs_base = blockIdx.z * {rhs_tile}; rhs_base < nrhs;
          rhs_base += gridDim.z * {rhs_tile}) {{
@@ -179,12 +180,12 @@ extern "C" __global__ void {name}(
             {accum_real_type} total_n_re[{rhs_tile}] = {{}};
             {accum_real_type} total_n_im[{rhs_tile}] = {{}};
             for (int source_idx = 0; source_idx < ns; ++source_idx) {{
-                for (int entry = threadIdx.x; entry < {nmodes * rhs_tile};
+                for (int entry = threadIdx.x; entry < {modes_in * rhs_tile};
                      entry += blockDim.x) {{
                     const int n2 = entry / {rhs_tile};
                     const int rhs = rhs_base + entry % {rhs_tile};
                     const long long x_idx =
-                        (((long long)source_idx * {nmodes} + n2) * nrhs) + rhs;
+                        (((long long)source_idx * {modes_in} + n2) * nrhs) + rhs;
                     const {complex_type} value =
                         rhs < nrhs ? x[x_idx] : {complex_type}(0, 0);
                     x_re_shared[entry] = value.real();
@@ -202,23 +203,14 @@ extern "C" __global__ void {name}(
                     const {real_type} r = {math["sqrt"]}(
                         x21 * x21 + y21 * y21 + z21 * z21);
                     const {real_type} ct = z21 / r;
-                    const {real_type} st = {math["sqrt"]}({math["max"]}(
-                        ({real_type})0, ({real_type})1 - ct * ct));
+                    const {real_type} st = {math["hypot"]}(x21, y21) / r;
                     const {real_type} phi = {math["atan2"]}(y21, x21);
 
-                    {real_type} ct_powers[{n_orders}];
-                    {real_type} st_powers[{n_orders}];
                     {real_type} re_h_local[{n_orders}];
                     {real_type} im_h_local[{n_orders}];
                     {real_type} p_pdm[{n_p_pdm}];
                     {real_type} cos_mphi[{n_phase}];
                     {real_type} sin_mphi[{n_phase}];
-                    ct_powers[0] = ({real_type})1;
-                    st_powers[0] = ({real_type})1;
-                    for (int p = 1; p < {n_orders}; ++p) {{
-                        ct_powers[p] = ct_powers[p - 1] * ct;
-                        st_powers[p] = st_powers[p - 1] * st;
-                    }}
                     int i0 = 0;
                     {real_type} frac = ({real_type})0;
                     if (r > ({real_type})0) {{
@@ -238,14 +230,13 @@ extern "C" __global__ void {name}(
                             one_minus_frac * re_h[lo] + frac * re_h[hi];
                         im_h_local[p] = r <= ({real_type})0 ? im_h[p] :
                             one_minus_frac * im_h[lo] + frac * im_h[hi];
-                        for (int abs_m = 0; abs_m <= p; ++abs_m) {{
-                            p_pdm[p * (p + 1) / 2 + abs_m] =
-                                assoc_legendre_function(
-                                    p, abs_m, ct_powers, st_powers, plm_coeffs);
-                        }}
+                    }}
+                    for (int m = 0; m < {n_orders}; ++m) {{
+                        translation_legendre_column<{real_type}>(
+                            m, {max_degree}, ct, st, legendre_coeffs, p_pdm);
                     }}
                     for (int idx = 0; idx < {n_phase}; ++idx) {{
-                        const int dm = idx - 2 * {lmax_i};
+                        const int dm = idx - {max_degree};
                         {math["sincos"]}(({real_type})dm * phi,
                             &sin_mphi[idx], &cos_mphi[idx]);
                     }}
@@ -254,12 +245,12 @@ extern "C" __global__ void {name}(
                     {accum_real_type} im_m[{rhs_tile}] = {{}};
                     {accum_real_type} re_n[{rhs_tile}] = {{}};
                     {accum_real_type} im_n[{rhs_tile}] = {{}};
-                    for (int n2 = 0; n2 < {scalar_modes}; ++n2) {{
+                    for (int n2 = 0; n2 < {scalar_in}; ++n2) {{
                         const int delta_m = {delta};
                         const int abs_dm = delta_m < 0 ? -delta_m : delta_m;
-                        const int phase_idx = delta_m + 2 * {lmax_i};
+                        const int phase_idx = delta_m + {max_degree};
                         const int pair_a = {pair};
-                        const int pair_b = pair_a + {scalar_modes};
+                        const int pair_b = pair_a + {cross_offset};
                         {real_type} a_re = 0, a_im = 0;
                         {real_type} b_re = 0, b_im = 0;
                         const int base_a = pair_offset[pair_a];
@@ -289,7 +280,7 @@ extern "C" __global__ void {name}(
                         #pragma unroll
                         for (int rr = 0; rr < {rhs_tile}; ++rr) {{
                             const int xm = n2 * {rhs_tile} + rr;
-                            const int xn = (n2 + {scalar_modes}) * {rhs_tile} + rr;
+                            const int xn = (n2 + {scalar_in}) * {rhs_tile} + rr;
                             const {real_type} xm_re = x_re_shared[xm];
                             const {real_type} xm_im = x_im_shared[xm];
                             const {real_type} xn_re = x_re_shared[xn];
@@ -322,8 +313,8 @@ extern "C" __global__ void {name}(
                     const int rhs = rhs_base + rr;
                     if (rhs < nrhs) {{
                         const long long ym =
-                            ({output_target} * {nmodes} + n1) * nrhs + rhs;
-                        const long long yn = ym + (long long){scalar_modes} * nrhs;
+                            ({output_target} * {modes_out} + n1) * nrhs + rhs;
+                        const long long yn = ym + (long long){scalar_out} * nrhs;
                         wx[ym] = {accum_complex_type}(total_m_re[rr], total_m_im[rr]);
                         wx[yn] = {accum_complex_type}(total_n_re[rr], total_n_im[rr]);
                     }}
@@ -350,16 +341,8 @@ class CuPyPairwiseCouplingOperator:
     positions: np.ndarray
     radial_lut: RadialLUT | None
     dtype: np.dtype = COMPLEX128_DTYPE
-    _positions_gpu: Any | None = field(default=None, init=False, repr=False)
-    _compact_re_ab_gpu: Any | None = field(default=None, init=False, repr=False)
-    _compact_im_ab_gpu: Any | None = field(default=None, init=False, repr=False)
-    _plm_coeff_gpu: Any | None = field(default=None, init=False, repr=False)
-    _lut_re_gpu: Any | None = field(default=None, init=False, repr=False)
-    _lut_im_gpu: Any | None = field(default=None, init=False, repr=False)
-    _mode_m_gpu: Any | None = field(default=None, init=False, repr=False)
-    _pair_offset_gpu: Any | None = field(default=None, init=False, repr=False)
-    _pair_pmin_gpu: Any | None = field(default=None, init=False, repr=False)
-    _pair_pcount_gpu: Any | None = field(default=None, init=False, repr=False)
+    lmax_out: int | None = field(default=None, kw_only=True)
+    _table_args: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.positions = snapshot_particle_positions(self.positions)
@@ -371,7 +354,7 @@ class CuPyPairwiseCouplingOperator:
             )
         if self.radial_lut is not None:
             require_linear_radial_lut(self.radial_lut)
-            if self.radial_lut.lmax < self.lmax:
+            if self.radial_lut.max_degree < self.lmax + self.receiving_order:
                 raise ValueError("CuPy radial table must cover the requested order.")
             if self.radial_lut.k != complex(self.k):
                 raise ValueError("CuPy radial table wavenumber must match the coupling wavenumber.")
@@ -386,6 +369,10 @@ class CuPyPairwiseCouplingOperator:
         return n_modes(self.lmax)
 
     @property
+    def receiving_order(self) -> int:
+        return self.lmax if self.lmax_out is None else self.lmax_out
+
+    @property
     def n_particles(self) -> int:
         return int(self.positions.shape[0])
 
@@ -395,72 +382,61 @@ class CuPyPairwiseCouplingOperator:
 
     def _raw_kernel_table_args(self) -> tuple[Any, ...]:
         """Prepare this operator's geometry and tables in native argument order."""
+        if self._table_args is not None:
+            return self._table_args
         radial_lut = self.radial_lut
         if radial_lut is None:
             raise ValueError("CuPy pairwise translation requires a radial LUT.")
         cupy, _ = import_cupy()
         real_dtype = self.real_dtype
-        if self._positions_gpu is None:
-            self._positions_gpu = cupy.asarray(
-                np.ascontiguousarray(self.positions, dtype=np.float64).reshape(-1)
-            )
-        if self._compact_re_ab_gpu is None or self._compact_im_ab_gpu is None:
-            re_ab, im_ab = _translation_ab5_compact_tables(self.lmax, dtype=self.dtype)
-            self._compact_re_ab_gpu = cupy.asarray(re_ab, dtype=real_dtype)
-            self._compact_im_ab_gpu = cupy.asarray(im_ab, dtype=real_dtype)
-        if self._plm_coeff_gpu is None:
-            coeff = _translation_plm_coeff_table(self.lmax, dtype=real_dtype).reshape(-1)
-            self._plm_coeff_gpu = cupy.asarray(coeff, dtype=real_dtype)
-        if self._lut_re_gpu is None or self._lut_im_gpu is None:
-            re_h, im_h = pack_linear_radial_lut(radial_lut, lmax=self.lmax, real_dtype=real_dtype)
-            self._lut_re_gpu = cupy.asarray(re_h, dtype=real_dtype)
-            self._lut_im_gpu = cupy.asarray(im_h, dtype=real_dtype)
-        if self._mode_m_gpu is None:
-            _, _, mode_m = mode_metadata_tables(self.lmax)
-            self._mode_m_gpu = cupy.asarray(mode_m)
-        if (
-            self._pair_offset_gpu is None
-            or self._pair_pmin_gpu is None
-            or self._pair_pcount_gpu is None
-        ):
-            pair_offset, pair_pmin, pair_pcount = mode_pair_p_range_tables(self.lmax)
-            self._pair_offset_gpu = cupy.asarray(pair_offset.reshape(-1))
-            self._pair_pmin_gpu = cupy.asarray(pair_pmin.reshape(-1))
-            self._pair_pcount_gpu = cupy.asarray(pair_pcount.reshape(-1))
-        return (
-            self._positions_gpu,
-            self._lut_re_gpu,
-            self._lut_im_gpu,
+        max_degree = self.lmax + self.receiving_order
+        re_ab, im_ab, offsets, starts, counts, m_out, m_in = compact_translation_data(
+            self.receiving_order, self.lmax, self.dtype
+        )
+        mode_in = cupy.asarray(m_in)
+        mode_out = mode_in if self.receiving_order == self.lmax else cupy.asarray(m_out)
+        coeff = _translation_legendre_coefficients(max_degree, dtype=real_dtype)
+        re_h, im_h = pack_linear_radial_lut(
+            radial_lut, max_degree=max_degree, real_dtype=real_dtype
+        )
+        self._table_args = (
+            cupy.asarray(np.ascontiguousarray(self.positions, dtype=np.float64).reshape(-1)),
+            cupy.asarray(re_h),
+            cupy.asarray(im_h),
             real_dtype.type(radial_lut._inv_dr),
             np.int32(radial_lut._last_index),
-            self._plm_coeff_gpu,
-            self._compact_re_ab_gpu,
-            self._compact_im_ab_gpu,
-            self._mode_m_gpu,
-            self._pair_offset_gpu,
-            self._pair_pmin_gpu,
-            self._pair_pcount_gpu,
+            cupy.asarray(coeff.reshape(-1)),
+            cupy.asarray(re_ab),
+            cupy.asarray(im_ab),
+            mode_in,
+            mode_out,
+            cupy.asarray(offsets.reshape(-1)),
+            cupy.asarray(starts.reshape(-1)),
+            cupy.asarray(counts.reshape(-1)),
         )
+        return self._table_args
 
-    def _array(self, x: np.ndarray | object):
+    def _array(self, x: np.ndarray | object, modes: int):
         cupy, _ = import_cupy()
         raw = coerce_array(x, dtype=self.dtype, prefer_cupy=True)
-        expected = self.n_particles * self.n_modes
+        expected = self.n_particles * modes
         if int(raw.ndim) == 1:
             if int(raw.size) != expected:
                 raise ValueError(f"Input length must be {expected}; got {int(raw.size)}.")
-            return cupy.ascontiguousarray(raw.reshape(self.n_particles, self.n_modes, 1)), True
+            return cupy.ascontiguousarray(raw.reshape(self.n_particles, modes, 1)), True
         if int(raw.ndim) == 2:
             if int(raw.shape[0]) != expected:
                 raise ValueError(
                     f"Input first dimension must be {expected}; got {int(raw.shape[0])}."
                 )
             return cupy.ascontiguousarray(
-                raw.reshape(self.n_particles, self.n_modes, int(raw.shape[1]))
+                raw.reshape(self.n_particles, modes, int(raw.shape[1]))
             ), False
         raise ValueError(f"Input must be 1D or 2D. Got shape {tuple(raw.shape)}.")
 
-    def _launch_config(self, nrhs: int, n_targets: int | None = None) -> tuple[int, int, int, int]:
+    def _launch_config(
+        self, nrhs: int, n_targets: int, modes_out: int
+    ) -> tuple[int, int, int, int]:
         cupy, _ = import_cupy()
         props = cupy.cuda.runtime.getDeviceProperties(cupy.cuda.runtime.getDevice())
         max_threads = int(props["maxThreadsPerBlock"])
@@ -468,9 +444,9 @@ class CuPyPairwiseCouplingOperator:
         threads = min(max_threads, target)
         blocks_x = min(
             int(props["maxGridSize"][0]),
-            ((self.n_particles if n_targets is None else n_targets) + threads - 1) // threads,
+            (n_targets + threads - 1) // threads,
         )
-        grid_y = self.n_modes // 2
+        grid_y = modes_out // 2
         rhs_tile = 1 if nrhs == 1 else min(4, nrhs)
         grid_z = min(
             int(props["maxGridSize"][2]),
@@ -484,36 +460,50 @@ class CuPyPairwiseCouplingOperator:
         *,
         adjoint: bool = False,
         targets: np.ndarray | None = None,
+        points: np.ndarray | None = None,
         accum_dtype: np.dtype | None = None,
     ):
         cupy, _ = import_cupy()
-        arr, squeezed = self._array(x)
+        input_modes = self.n_modes
+        output_modes = n_modes(self.receiving_order)
+        if adjoint:
+            input_modes, output_modes = output_modes, input_modes
+        arr, squeezed = self._array(x, input_modes)
         nrhs = int(arr.shape[2])
         rhs_tile = 1 if nrhs == 1 else min(4, nrhs)
         _, output_dtype = resolve_compute_accum_dtypes(
             compute_dtype=self.dtype,
             accum_dtype=self.dtype if accum_dtype is None else accum_dtype,
         )
-        n_targets = self.n_particles if targets is None else len(targets)
+        n_targets = self.n_particles
+        if points is not None:
+            n_targets = len(points)
+        elif targets is not None:
+            n_targets = len(targets)
         # No particle pair means W=0, with no translation tables or kernel
         # resources needed for either the forward or adjoint action.
-        output = cupy.zeros((n_targets, self.n_modes, nrhs), dtype=output_dtype)
-        if self.n_particles > 1 and nrhs and n_targets:
+        output = cupy.zeros((n_targets, output_modes, nrhs), dtype=output_dtype)
+        if self.n_particles > (0 if points is not None else 1) and nrhs and n_targets:
             table_args = self._raw_kernel_table_args()
-            kernel = (
-                _source_parallel_kernel(self.lmax, self.dtype.str, adjoint, rhs_tile)
-                if targets is None and output_dtype == self.dtype
-                else _source_parallel_kernel(
-                    self.lmax,
-                    self.dtype.str,
-                    adjoint,
-                    rhs_tile,
-                    selected_rows=targets is not None,
-                    accum_dtype_str=output_dtype.str,
-                )
+            kernel = _source_parallel_kernel(
+                self.lmax,
+                self.dtype.str,
+                adjoint,
+                rhs_tile,
+                selected_rows=targets is not None,
+                accum_dtype_str=None if output_dtype == self.dtype else output_dtype.str,
+                separate_points=points is not None,
+                lmax_out=self.lmax_out,
             )
-            blocks_x, threads, grid_y, grid_z = self._launch_config(nrhs, n_targets)
-            target_args = () if targets is None else (np.int32(n_targets), cupy.asarray(targets))
+            blocks_x, threads, grid_y, grid_z = self._launch_config(nrhs, n_targets, output_modes)
+            target_args: tuple[Any, ...] = ()
+            if points is not None:
+                target_args = (
+                    np.int32(n_targets),
+                    cupy.asarray(np.ascontiguousarray(points, dtype=np.float64).reshape(-1)),
+                )
+            elif targets is not None:
+                target_args = (np.int32(n_targets), cupy.asarray(targets, dtype=cupy.int32))
             kernel(
                 (blocks_x, grid_y, grid_z),
                 (threads,),
@@ -527,8 +517,8 @@ class CuPyPairwiseCouplingOperator:
                 ),
             )
         if squeezed:
-            return output.reshape(n_targets * self.n_modes)
-        return output.reshape(n_targets * self.n_modes, nrhs)
+            return output.reshape(n_targets * output_modes)
+        return output.reshape(n_targets * output_modes, nrhs)
 
     def apply_rows(
         self, x: np.ndarray | object, targets: np.ndarray, *, accum_dtype: np.dtype | None = None
@@ -551,45 +541,6 @@ class CuPyPairwiseCouplingOperator:
         indices = np.ascontiguousarray(indices, dtype=np.int32)
         out = self._apply_gpu(x, targets=indices, accum_dtype=accum_dtype)
         return out if is_cupy_array(x) else asnumpy(out)
-
-    def _apply_points_gpu(self, x, points: np.ndarray, *, accum_dtype: np.dtype):
-        """Receive at distinct points; the caller validates their radial domain."""
-        cupy, _ = import_cupy()
-        arr, squeezed = self._array(x)
-        nrhs = int(arr.shape[2])
-        _, output_dtype = resolve_compute_accum_dtypes(
-            compute_dtype=self.dtype, accum_dtype=accum_dtype
-        )
-        output = cupy.zeros((len(points), self.n_modes, nrhs), dtype=output_dtype)
-        if self.n_particles and len(points) and nrhs:
-            table_args = self._raw_kernel_table_args()
-            rhs_tile = 1 if nrhs == 1 else min(4, nrhs)
-            kernel = _source_parallel_kernel(
-                self.lmax,
-                self.dtype.str,
-                rhs_tile_size=rhs_tile,
-                accum_dtype_str=output_dtype.str,
-                separate_points=True,
-            )
-            blocks_x, threads, grid_y, grid_z = self._launch_config(nrhs, len(points))
-            kernel(
-                (blocks_x, grid_y, grid_z),
-                (threads,),
-                (
-                    np.int32(self.n_particles),
-                    np.int32(nrhs),
-                    *table_args,
-                    arr.reshape(-1),
-                    np.int32(len(points)),
-                    cupy.asarray(np.ascontiguousarray(points, dtype=np.float64).reshape(-1)),
-                    output.reshape(-1),
-                ),
-            )
-        return (
-            output.reshape(len(points) * self.n_modes)
-            if squeezed
-            else output.reshape(len(points) * self.n_modes, nrhs)
-        )
 
     def apply(self, x: np.ndarray | object) -> np.ndarray | object:
         out = self._apply_gpu(x)

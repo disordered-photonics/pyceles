@@ -192,31 +192,30 @@ def test_upload_rejects_leaf_id_overflow_before_narrowing() -> None:
         runtime._upload_leaf_groups((group,), partition=partition, cupy=np)
 
 
-@pytest.mark.parametrize("parent,child", [(-1, 0), (0, 2), (1, 1), (2, 3)])
+@pytest.mark.parametrize("parent,child", [(1, 2), (2, 4), (3, 3), (4, 5)])
 def test_upload_rejects_nonadjacent_transfer(parent: int, child: int) -> None:
     from types import SimpleNamespace
 
     transfer: Any = SimpleNamespace(parent_level=parent, child_level=child)
-    levels: Any = (None, None, None)
+    levels: Any = dict.fromkeys(range(2, 5))
     with pytest.raises(ValueError, match="adjacent valid levels"):
         runtime._upload_transfer(transfer, levels=levels, cupy=np)
 
 
 @pytest.mark.parametrize(
-    "leaf,edges", [(3, [0, 1]), (-1, [0, 1]), (2, [0, 0]), (2, [0]), (2, [1, 0])]
+    "leaf,edges", [(5, [2, 3]), (-1, [2, 3]), (4, [2, 2]), (4, [2]), (4, [3, 2])]
 )
 def test_upload_rejects_invalid_sampled_hierarchy(leaf: int, edges: list[int]) -> None:
     from types import SimpleNamespace
 
     hierarchy: Any = SimpleNamespace(
-        levels=tuple(SimpleNamespace(level=i) for i in range(3)),
-        hf_start_level=0,
+        levels={i: SimpleNamespace(level=i) for i in range(2, 5)},
         leaf_level=leaf,
         transfers=tuple(SimpleNamespace(parent_level=i) for i in edges),
     )
     partition: Any = None
     with pytest.raises(ValueError, match="sampled hierarchy"):
-        runtime._upload_multilevel(hierarchy, partition=partition, k=1, cupy=np)
+        runtime._upload_sampled_hierarchy(hierarchy, partition=partition, k=1, cupy=np)
 
 
 def test_full_domain_filter_borrows_validated_pairs_without_device_work() -> None:
@@ -574,10 +573,10 @@ def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> No
             np.ones(a_shape), np.ones(a_shape), np.ones(b_shape), np.ones(b_shape)
         ),
     )
-    levels: Any = (
-        SimpleNamespace(n_boxes=1, grid=parent),
-        SimpleNamespace(n_boxes=1, grid=child),
-    )
+    levels: Any = {
+        0: SimpleNamespace(n_boxes=1, grid=parent),
+        1: SimpleNamespace(n_boxes=1, grid=child),
+    }
     with pytest.raises(ValueError, match=r"must have shape|both adjacent angular grids"):
         runtime._upload_transfer(transfer, levels=levels, cupy=np)
 
@@ -585,15 +584,28 @@ def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> No
 def test_device_runtime_and_near_workspace_use_prepared_metadata() -> None:
     from types import SimpleNamespace
 
-    near = SimpleNamespace(
+    near: Any = SimpleNamespace(
         positions=np.zeros(9),
         near_dtype=np.dtype(np.complex64),
         dst_leaf_indices=np.array([0], dtype=np.int32),
     )
-    prepared: Any = SimpleNamespace(lmax=1, k=1.5 + 0.1j, near_pairs=near)
+    boundary: Any = SimpleNamespace(k=1.5 + 0.1j)
+    level: Any = SimpleNamespace(n_boxes=2)
+    hierarchy = runtime.CuPyMLFMMSampledData(
+        source_order=1,
+        boundary=boundary,
+        levels={2: level},
+        transfers={},
+        leaf_level=2,
+        leaf_groups=(),
+    )
+    prepared = runtime.CuPyMLFMMPreparedData(near_pairs=near, hierarchy=hierarchy)
     coupling = runtime.CuPyMLFMMCouplingOperator(prepared_data=prepared)
     assert coupling.lmax == 1
-    assert coupling.k == prepared.k
+    assert coupling.k == boundary.k
+    assert prepared.stage == "single_level"
+    assert hierarchy.hf_start_level == 2
+    assert hierarchy.n_leaves == 2
     assert coupling.n_particles == 3
     assert coupling.near_dtype == np.dtype(np.complex64)
     assert coupling.dtype == np.dtype(np.complex128)
@@ -615,3 +627,36 @@ def test_host_partition_requires_flat_native_positions():
     )
     with pytest.raises(ValueError, match="flat array"):
         runtime._partition_from_host_cache(cache)
+
+
+def test_reciprocal_batches_share_validated_device_index_storage() -> None:
+    class UploadCopy:
+        int32 = np.int32
+        copies = 0
+
+        def asarray(self, values: Any, *, dtype: Any) -> Any:
+            self.copies += 1
+            return np.array(values, dtype=dtype, copy=True)
+
+    src = np.array([0, 2], dtype=np.int32)
+    dst = np.array([1, 3], dtype=np.int32)
+    host = runtime._copy_batches_host({(2, 0, 0): (src, dst), (-2, 0, 0): (dst, src)})
+    cupy = UploadCopy()
+    uploaded = runtime._upload_offset_batches(
+        host, cupy=cupy, name="reciprocal", n_source_rows=4, n_destination_rows=4
+    )
+    first, second = uploaded.values()
+    assert cupy.copies == 2
+    assert first.src_indices is second.dst_indices
+    assert first.dst_indices is second.src_indices
+    with pytest.raises(ValueError, match="index out of bounds"):
+        runtime._upload_offset_batches(
+            host, cupy=cupy, name="reciprocal", n_source_rows=3, n_destination_rows=4
+        )
+
+    # Do not silently repair a malformed independently stored opposite batch.
+    host[(-2, 0, 0)] = (dst[::-1].copy(), src.copy())
+    with pytest.raises(ValueError, match="strictly increasing"):
+        runtime._upload_offset_batches(
+            host, cupy=cupy, name="reciprocal", n_source_rows=4, n_destination_rows=4
+        )

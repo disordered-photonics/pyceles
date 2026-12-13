@@ -296,7 +296,7 @@ def test_pairwise_adjoint_matches_inner_product(cache: bool) -> None:
         k=2.0 * np.pi / 550.0,
         positions=positions,
         ab5=translation_ab5_table(lmax),
-        radial_lut=RadialLUT(lmax, 2.0 * np.pi / 550.0, 250.0, 0.5),
+        radial_lut=RadialLUT(2 * lmax, 2.0 * np.pi / 550.0, 250.0, 0.5),
         cache_translation_blocks=cache,
     )
     rng = np.random.default_rng(20260912)

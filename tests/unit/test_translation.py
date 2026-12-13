@@ -3,19 +3,47 @@ import pytest
 from scipy.special import sph_harm_y
 
 from pyceles.core.indexing import index_vswf, iter_modes, n_modes
+from pyceles.core.operators.mode_metadata import compact_translation_data
 from pyceles.core.spherical import legendre_normalized_trigon
 from pyceles.core.svwf_rotation import svwf_rotation_matrix
 from pyceles.core.translation import (
     RadialLUT,
-    _translation_ab5_compact_tables,
-    _translation_plm_coeff_table,
     spherical_bessel_jy,
     translate_coefficients,
     translation_ab5_table,
     translation_block,
     translation_block_rect,
+    translation_block_regular,
 )
 from pyceles.core.wigner import wigner_3j
+
+
+@pytest.mark.parametrize("orders", [(1, 4), (4, 1)])
+@pytest.mark.parametrize("family", ["regular_to_regular", "outgoing_to_regular"])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_rectangular_block_and_adjoint_match_the_enclosing_square(orders, family, dtype):
+    out, inc = orders
+    full = max(orders)
+    k = 3.2 + 0.1j
+    delta = np.array([0.3, -0.5, 0.7])
+    square_builder = (
+        translation_block_regular if family == "regular_to_regular" else translation_block
+    )
+    square = square_builder(full, k, delta, ab5=translation_ab5_table(full, dtype=dtype))
+    rows = [index_vswf(l, m, tau, full) for tau, l, m, _ in iter_modes(out)]
+    columns = [index_vswf(l, m, tau, full) for tau, l, m, _ in iter_modes(inc)]
+    expected = square[np.ix_(rows, columns)]
+
+    block = translation_block_rect(out, inc, k, delta, family=family, dtype=dtype)
+    rng = np.random.default_rng(59)
+    receiving = rng.normal(size=n_modes(out)) + 1j * rng.normal(size=n_modes(out))
+    tolerance = 8 * np.finfo(dtype).eps
+    np.testing.assert_allclose(
+        block, expected, rtol=tolerance, atol=tolerance * np.max(abs(expected))
+    )
+    np.testing.assert_allclose(
+        block.conj().T @ receiving, expected.conj().T @ receiving, rtol=2 * tolerance
+    )
 
 
 @pytest.mark.parametrize("receiving_order", [1, 2])
@@ -49,6 +77,8 @@ def test_regular_origin_reception_preserves_each_polarization_and_rejects_outgoi
     )
     for tau, degree, m, row in iter_modes(2):
         assert actual[row] == coefficients[index_vswf(degree, m, tau, 4)]
+    matrix = translation_block_rect(2, 4, 1, np.zeros(3), family="regular_to_regular")
+    np.testing.assert_array_equal(matrix @ coefficients, actual)
     with pytest.raises(ValueError, match="singular"):
         translate_coefficients(
             coefficients,
@@ -75,6 +105,38 @@ def test_translation_z_axis_preserves_m():
             j = index_vswf(l2, m2, tau2, lmax)
             if m1 != m2:
                 assert abs(W[i, j]) < 1e-8
+
+
+@pytest.mark.parametrize("transverse", [1e-3, 1e-9])
+def test_near_axis_translation_retains_nonzero_azimuthal_coupling(transverse):
+    # For equal l=1 and polarization, m_src=0 -> m_dst=1 only uses p=2.
+    # P_2^1 = sqrt(15)/2 * cos(theta)*sin(theta) in the CELES convention.
+    delta = np.array([transverse, 0.0, 10.0])
+    radius = np.linalg.norm(delta)
+    k = 1.1 + 0.01j
+    ab5 = translation_ab5_table(1)
+    source = index_vswf(1, 0, 1, 1)
+    target = index_vswf(1, 1, 1, 1)
+    j, y = spherical_bessel_jy(2, np.asarray(k * radius))
+    expected = (
+        ab5[target, source, 2]
+        * (j[2] + 1j * y[2])
+        * (np.sqrt(15.0) / 2 * delta[2] * transverse / radius**2)
+    )
+    assert abs(expected) > 0
+    block = translation_block(1, k, delta, ab5=ab5)
+    np.testing.assert_allclose(block[target, source], expected, rtol=2e-13, atol=0)
+    x = np.zeros(n_modes(1), dtype=np.complex128)
+    x[source] = 1
+    result = translate_coefficients(
+        x,
+        lmax_in=1,
+        lmax_out=1,
+        k=k,
+        displacement=delta,
+        family="outgoing_to_regular",
+    )
+    np.testing.assert_allclose(result[target], expected, rtol=2e-13, atol=0)
 
 
 def test_translation_block_shape():
@@ -131,35 +193,9 @@ def test_translation_block_entry_matches_direct_formula():
     np.testing.assert_allclose(W[dst, src], expected, rtol=1e-12, atol=1e-12)
 
 
-def test_translation_plm_coeff_table_matches_scalar_legendre_values():
-    lmax = 3
-    max_degree = 2 * lmax
-    ct = 0.37
-    st = float(np.sqrt(1.0 - ct * ct))
-    plm = legendre_normalized_trigon(np.asarray(ct), np.asarray(st), max_degree, xp=np)
-
-    for coeff_dtype, rtol, atol in ((np.float32, 1e-6, 1e-7), (np.float64, 1e-12, 1e-12)):
-        coeff_tab = _translation_plm_coeff_table(lmax, dtype=coeff_dtype)
-        for l in range(max_degree + 1):
-            for m in range(l + 1):
-                got = 0.0
-                for jj, lam in enumerate(range(l - m, -1, -2)):
-                    got += (st**m) * (ct**lam) * float(coeff_tab[jj, m, l])
-                np.testing.assert_allclose(got, float(plm[l, m]), rtol=rtol, atol=atol)
-
-
-def test_translation_plm_coeff_table_high_order_remains_finite() -> None:
-    """Regression: high-order table build should avoid factorial-overflow paths."""
-
-    lmax = 64
-    coeff_tab = _translation_plm_coeff_table(lmax, dtype=np.float64)
-    assert coeff_tab.shape == (lmax + 1, 2 * lmax + 1, 2 * lmax + 1)
-    assert np.isfinite(coeff_tab).all()
-
-
 def test_translation_compact_ab5_tables_follow_requested_precision():
-    re64, im64 = _translation_ab5_compact_tables(3, dtype=np.complex64)
-    re128, im128 = _translation_ab5_compact_tables(3, dtype=np.complex128)
+    re64, im64 = compact_translation_data(3, 3, np.dtype(np.complex64))[:2]
+    re128, im128 = compact_translation_data(3, 3, np.dtype(np.complex128))[:2]
 
     assert re64.dtype == np.float32
     assert im64.dtype == np.float32
@@ -170,7 +206,7 @@ def test_translation_compact_ab5_tables_follow_requested_precision():
 def test_radial_lut_is_linear_interpolation_not_nearest():
     lmax = 3
     k = 2.3
-    lut = RadialLUT(lmax=lmax, k=k, r_max=5.0, dr=0.5)
+    lut = RadialLUT(max_degree=2 * lmax, k=k, r_max=5.0, dr=0.5)
 
     r = 1.35  # intentionally off-grid
     t = r / lut.dr
@@ -188,7 +224,7 @@ def test_radial_lut_is_linear_interpolation_not_nearest():
 def test_radial_lut_nearest_mode_matches_nearest_grid_sample():
     lmax = 3
     k = 2.3
-    lut = RadialLUT(lmax=lmax, k=k, r_max=5.0, dr=0.5, interpolation="nearest")
+    lut = RadialLUT(max_degree=2 * lmax, k=k, r_max=5.0, dr=0.5, interpolation="nearest")
     r = 1.35
     idx = int(np.round(r / lut.dr))
     idx = max(0, min(idx, lut.r_grid.size - 1))
@@ -198,7 +234,7 @@ def test_radial_lut_nearest_mode_matches_nearest_grid_sample():
 
 def test_radial_lut_remains_finite_near_zero():
     """Regression: singular Hankel sample at r=0 must not pollute interpolation for r<dr."""
-    lut = RadialLUT(lmax=4, k=1.0, r_max=4.0, dr=0.5)
+    lut = RadialLUT(max_degree=8, k=1.0, r_max=4.0, dr=0.5)
     for r in (0.0, 1e-12, 1e-8, 1e-4, 0.1, 0.49):
         h = lut.hankel_all_p(r)
         assert np.all(np.isfinite(h))
@@ -207,7 +243,7 @@ def test_radial_lut_remains_finite_near_zero():
 def test_high_order_float32_translation_lut_guards_origin_samples():
     """Complex64 translation tables keep valid low-order guard samples."""
     k = 2.0 * np.pi / 700.0
-    lut = RadialLUT(lmax=12, k=k, r_max=100.0, dr=0.5, dtype=np.complex64)
+    lut = RadialLUT(max_degree=24, k=k, r_max=100.0, dr=0.5, dtype=np.complex64)
     assert np.isfinite(lut.h).all()
 
     j0, y0 = spherical_bessel_jy(0, np.asarray(k * lut.r_grid[1]))
@@ -230,7 +266,7 @@ def test_translation_block_lookup_vs_direct_coupling_agree():
         dtype=float,
     )
     r_max = float(np.max(np.linalg.norm(rvecs, axis=1)))
-    lut = RadialLUT(lmax=lmax, k=k, r_max=r_max, dr=0.05)
+    lut = RadialLUT(max_degree=2 * lmax, k=k, r_max=r_max, dr=0.05)
 
     for rvec in rvecs:
         W_lut = translation_block(lmax, k, rvec, ab5=ab5, radial_lut=lut)

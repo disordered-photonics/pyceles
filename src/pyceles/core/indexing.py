@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+import numpy as np
+
 
 def n_modes(lmax: int) -> int:
     """Total number of vector spherical-wave modes up to `lmax`."""
@@ -32,6 +34,18 @@ def n_modes(lmax: int) -> int:
     if lmax < 1:
         return 0
     return 2 * lmax * (lmax + 2)
+
+
+def particle_states(x: np.ndarray, n_particles: int, source_order: int) -> np.ndarray:
+    """Normalize the linear-system vector or RHS matrix at the apply boundary."""
+    nm = n_modes(source_order)
+    values = np.asarray(x)
+    size = n_particles * nm
+    if values.ndim == 1 and values.shape == (size,):
+        return values.reshape(n_particles, nm, 1)
+    if values.ndim == 2 and values.shape[0] == size:
+        return values.reshape(n_particles, nm, values.shape[1])
+    raise ValueError(f"Coupling apply expects ({size},) or ({size}, nrhs), got {values.shape}.")
 
 
 def n_scalar(lmax: int) -> int:

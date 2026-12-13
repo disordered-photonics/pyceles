@@ -237,7 +237,7 @@ def test_streamed_child_specs_preserve_parent_child_pairs(
     parents = np.asarray(selection, dtype=np.int32)
     monkeypatch.setattr(runtime, "_level_chunk_box_cap", lambda **_kwargs: 2)
     specs = runtime._iter_child_chunk_specs_streamed(
-        levels=(level_data, level_data),
+        levels={0: level_data, 1: level_data},
         transfer_down=transfer,
         box_ids_sorted=selection,
         streamed_far_chunk_bytes_budget=1,
@@ -365,56 +365,57 @@ def test_selected_emission_overwrites_every_leaf_across_occupancy_groups(
     )
 
 
-@pytest.mark.parametrize("available_bytes", [500, 1000])
-def test_depth_two_receiver_reserves_only_angular_states(
-    monkeypatch: pytest.MonkeyPatch, available_bytes: int
+def test_depth_two_streamed_receiver_needs_no_particle_accumulator(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    allocations: list[tuple[int, ...]] = []
-
-    def allocate(shape: tuple[int, ...], *, dtype: Any) -> np.ndarray:
-        allocations.append(shape)
-        return np.empty(shape, dtype=dtype)
-
-    cupy: Any = SimpleNamespace(
-        complex128=np.complex128, int32=np.int32, empty=allocate, arange=np.arange
-    )
-    single: Any = SimpleNamespace(
-        n_leaves=2,
-        boundary=SimpleNamespace(grid=SimpleNamespace(n_directions=3)),
-        leaf_groups=(),
+    level = SimpleNamespace(
+        n_boxes=2,
+        grid=SimpleNamespace(n_directions=3),
+        transfer_scratch_directions=0,
         far_offset_batches={},
     )
-    prepared: Any = SimpleNamespace(single_level=single)
-    monkeypatch.setattr(runtime, "cupy_allocator_snapshot", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(runtime, "cupy_guarded_available_bytes", lambda _snapshot: available_bytes)
-    monkeypatch.setattr(runtime, "_emit_selected_leaves", lambda _states, **kwargs: kwargs["out"])
-    received: list[tuple[np.ndarray, np.ndarray]] = []
+    hierarchy: Any = SimpleNamespace(
+        leaf_level=2,
+        hf_start_level=2,
+        levels={2: level},
+        transfers={},
+        leaf_groups=(),
+        boundary=object(),
+    )
+    monkeypatch.setattr(runtime, "_apply_same_level_far_streamed_chunk_group", lambda **kw: None)
+    received: list[int] = []
+
+    def zeros(shape: tuple[int, ...], *, dtype: Any) -> np.ndarray:
+        assert shape == (1, 2, 3, 2)
+        return np.zeros(shape, dtype=dtype)
+
+    cupy = SimpleNamespace(
+        zeros=zeros,
+        arange=np.arange,
+        complex128=np.complex128,
+        int32=np.int32,
+    )
 
     def receive(incoming: np.ndarray, ids: np.ndarray) -> None:
-        received.append((incoming, ids))
+        assert incoming.shape == (len(ids), 2, 3, 2)
+        np.testing.assert_array_equal(incoming, 0)
+        received.extend(ids.tolist())
 
-    def apply() -> Any:
-        return runtime._apply_single_level_far(
-            prepared,
+    assert (
+        runtime._apply_sampled_far(
+            hierarchy,
             np.empty((100, 6, 2), dtype=np.complex128),
             leaf_chunk_leaves=None,
+            streamed_far_chunk_bytes_budget=576,
+            streamed_far_frontier_bytes_budget=192,
             workspace=None,
             cupy=cupy,
+            stream_stats=None,
             receive=receive,
         )
-
-    # Two angular arrays need 768 bytes. A source-shaped particle accumulator
-    # would exceed either budget; a rectangular receiver already owns its result.
-    if available_bytes == 500:
-        with pytest.raises(MemoryError, match="guarded device headroom"):
-            apply()
-        assert not allocations
-        assert not received
-    else:
-        assert apply() is None
-        assert allocations == [(2, 2, 3, 2), (2, 2, 3, 2)]
-        assert len(received) == 1
-        np.testing.assert_array_equal(received[0][1], [0, 1])
+        is None
+    )
+    assert received == [0, 1]
 
 
 def test_selected_direct_receive_does_not_gather_unused_particle_indices(
@@ -534,15 +535,13 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
                 phase_down_by_shift=dict.fromkeys(batches, None),
             )
         )
-    prepared: Any = SimpleNamespace(
-        multilevel=SimpleNamespace(
-            levels=levels,
-            transfers=tuple(transfers),
-            hf_start_level=0,
-            leaf_level=2,
-            leaf_groups=(),
-            boundary=None,
-        )
+    hierarchy: Any = SimpleNamespace(
+        levels=dict(enumerate(levels)),
+        transfers={transfer.parent_level: transfer for transfer in transfers},
+        hf_start_level=0,
+        leaf_level=2,
+        leaf_groups=(),
+        boundary=None,
     )
 
     def far(**kwargs: Any) -> None:
@@ -568,8 +567,8 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
             result[ids] = values
             visits[ids] += 1
 
-        runtime._apply_multilevel_far(
-            prepared,
+        runtime._apply_sampled_far(
+            hierarchy,
             np.zeros((64, 1, 1)),
             leaf_chunk_leaves=None,
             streamed_far_chunk_bytes_budget=100 * budget,

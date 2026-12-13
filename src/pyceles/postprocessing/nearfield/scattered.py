@@ -12,6 +12,7 @@ from tqdm.auto import tqdm
 from pyceles._optional import asnumpy, import_cupy
 from pyceles.core.geometry_bounds import conservative_cross_set_max_distance
 from pyceles.core.indexing import n_modes
+from pyceles.core.operators.radial_policy import NativeRadialInterval
 from pyceles.core.radial import (
     _cast_radial_table_with_finite_guard,
     dx_xz_hankel1,
@@ -65,6 +66,8 @@ class NearFieldRadialLUT:
     h: list[np.ndarray]
     dxxz: list[np.ndarray]
     minimum_hankel_radius: float
+    _first_index: int
+    _r_max: float
     _ri_gpu: Any
     _h_gpu: tuple[Any, ...]
     _dxxz_gpu: tuple[Any, ...]
@@ -97,12 +100,22 @@ class NearFieldRadialLUT:
             dxxz[l], d_first = _cast_radial_table_with_finite_guard(dx_xz_hankel1(l, x), self.dtype)
             first_index = max(first_index, int(h_first), int(d_first))
         object.__setattr__(self, "minimum_hankel_radius", float(ri[first_index]))
+        object.__setattr__(self, "_first_index", first_index)
+        object.__setattr__(self, "_r_max", float(r_max))
         object.__setattr__(self, "ri", ri)
         object.__setattr__(self, "h", h)
         object.__setattr__(self, "dxxz", dxxz)
         object.__setattr__(self, "_ri_gpu", None)
         object.__setattr__(self, "_h_gpu", tuple([None] * (self.lmax + 1)))
         object.__setattr__(self, "_dxxz_gpu", tuple([None] * (self.lmax + 1)))
+
+    def with_storage(self, dtype: npt.DTypeLike) -> NearFieldRadialLUT:
+        """Prepare values and derivatives on the same grid in the requested precision."""
+        if self.dtype == np.dtype(dtype):
+            return self
+        return NearFieldRadialLUT(
+            lmax=self.lmax, k=self.k, r_max=self._r_max, dr=self.dr, dtype=dtype
+        )
 
     def validate_interval(self, r_min: float, r_max: float) -> None:
         """Reject outgoing queries that use singular padding or exceed the table."""
@@ -177,6 +190,7 @@ def _field_radial_lut(
     resolution: float,
     dtype: npt.DTypeLike,
     lut: NearFieldRadialLUT | None,
+    native_lookup: bool = False,
 ) -> NearFieldRadialLUT:
     """Prepare or validate the table against active physical field queries."""
     if not np.isfinite(resolution) or resolution < 0:
@@ -192,15 +206,26 @@ def _field_radial_lut(
         )
     elif lut.k != k or lut.lmax != lmax:
         raise ValueError("Field LUT must match k and lmax")
+    else:
+        lut = lut.with_storage(dtype)
     distances, _ = cKDTree(positions).query(points, k=1)
-    if upper > lut.ri[-1]:
+    domain = None
+    if native_lookup:
+        domain = NativeRadialInterval.from_grid(
+            lut.ri, inverse_spacing=1 / lut.dr, first_index=lut._first_index, dtype=lut.dtype
+        )
+    upper_limit = lut.ri[-1] if domain is None else domain.upper
+    if upper > upper_limit:
         # A supplied table can cover every actual distance even when the AABB
         # bound is larger. Resolve that case without an all-pairs allocation.
         centers, targets = (
             (positions, points) if len(positions) <= len(points) else (points, positions)
         )
         upper = max(float(np.linalg.norm(targets - center, axis=1).max()) for center in centers)
-    lut.validate_interval(float(distances.min()), upper)
+    lower = float(distances.min())
+    lut.validate_interval(lower, upper)
+    if domain is not None:
+        domain.validate(lower, upper, context="Scattered field")
     return lut
 
 
@@ -416,6 +441,7 @@ def _compute_scattered_field_cupy(
         resolution=float(particle_distance_resolution),
         dtype=compute_dtype_np,
         lut=lut,
+        native_lookup=True,
     )
 
     from .scattered_cupy import compute_scattered_field_cupy_fused
@@ -580,11 +606,12 @@ def _compute_scattered_field_cupy_vectorized(
         resolution=float(particle_distance_resolution),
         dtype=compute_dtype_np,
         lut=lut,
+        native_lookup=True,
     )
 
-    pos_gpu = cupy.asarray(pos, dtype=real_dtype_cp)
+    pos_gpu = cupy.asarray(pos)
     coeffs_gpu = cupy.asarray(c, dtype=compute_dtype_cp)
-    pts_gpu = cupy.asarray(pts_eval, dtype=real_dtype_cp)
+    pts_gpu = cupy.asarray(pts_eval)
     e_gpu = cupy.zeros((pts_eval.shape[0], 3), dtype=accum_dtype_cp)
     h_gpu = cupy.zeros_like(e_gpu)
 
@@ -609,7 +636,7 @@ def _compute_scattered_field_cupy_vectorized(
         for s in range(0, pts_eval.shape[0], batch_size):
             e_idx = min(pts_eval.shape[0], s + batch_size)
             p = pts_gpu[s:e_idx]
-            rvec = p[None, :, :] - pos_chunk[:, None, :]
+            rvec = (p[None, :, :] - pos_chunk[:, None, :]).astype(real_dtype_cp, copy=False)
 
             r = cupy.linalg.norm(rvec, axis=2)
             e_r = rvec / r[:, :, None]

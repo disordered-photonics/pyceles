@@ -22,22 +22,16 @@ from pyceles._cupy_memory import (
     CuPyAllocatorSnapshot,
     cupy_allocator_memory_info,
     cupy_allocator_snapshot,
-    cupy_guarded_available_bytes,
 )
 from pyceles._optional import coerce_array, import_cupy
 from pyceles.core.indexing import n_modes
-from pyceles.core.spherical import _legendre_scalar_tables
-from pyceles.core.translation import (
-    _translation_ab5_compact_tables,
-    _translation_plm_coeff_table,
-)
 
 from .mlfmm import (
+    _FIRST_FAR_LEVEL,
     MLFMMCouplingOperator,
     MLFMMLeafApplyGroup,
-    MLFMMMultilevelOperators,
-    MLFMMSingleLevelOperators,
-    _validate_sampled_stage,
+    MLFMMSampledHierarchy,
+    select_mlfmm_stage,
 )
 from .mlfmm_directional import (
     _SAMPLED_DIRECTIONAL_CHANNELS,
@@ -55,18 +49,19 @@ from .mlfmm_transfer_cupy import (
     apply_directional_transfer,
     upload_directional_transfer,
 )
-from .mode_metadata import (
-    mode_m_table,
-    mode_pair_p_range_tables,
-)
+from .mode_metadata import compact_translation_data
 from .radial_cupy import pack_linear_radial_lut, validate_packed_radial_layout
+from .translation_angular_cupy import (
+    _TRANSLATION_LEGENDRE_COLUMN_SOURCE,
+    _translation_legendre_coefficients,
+)
 
 COMPLEX128_DTYPE = np.dtype(np.complex128)
 _MIB = 1024**2
 
 # Streamed CuPy MLFMM memory-policy constants.
 #
-# Automatic multilevel streaming first applies a hard CuPy pool ceiling below
+# Automatic sampled streaming first applies a hard CuPy pool ceiling below
 # physical device memory. Source/outgoing chunks and frontier incoming buffers
 # then share one transient budget inside the remaining active headroom. The
 # transient fraction is intentionally below 1.0 because the model does not
@@ -99,30 +94,6 @@ class CuPyMLFMMHostCachePolicy:
 
 
 @dataclass(frozen=True)
-class CuPyHostTranslationTablesData:
-    """Rectangular radial translation ingredients for exact-near receiving."""
-
-    full_order: int
-    nmodes_in: int
-    nmodes_out: int
-    nmodes_full: int
-    out_mode_indices: np.ndarray
-    in_mode_indices: np.ndarray
-    mode_m_out: np.ndarray
-    mode_m_in: np.ndarray
-    pair_offset: np.ndarray
-    pair_pmin: np.ndarray
-    pair_pcount: np.ndarray
-    legendre_coeffs: np.ndarray
-    compact_re_ab: np.ndarray
-    compact_im_ab: np.ndarray
-    re_radial: np.ndarray
-    im_radial: np.ndarray
-    inv_dr: float
-    last_index: int
-
-
-@dataclass(frozen=True)
 class CuPyHostLevelData:
     """Compact host per-level payload for sampled translation upload."""
 
@@ -147,30 +118,15 @@ class CuPyHostTransferData:
 
 
 @dataclass(frozen=True)
-class CuPyHostSingleLevelData:
-    """One occupied leaf level with direct physical angular boundaries."""
-
-    source_order: int
-    translator_order: int
-    grid: DirectionalGridShape
-    particle_basis: np.ndarray
-    directions: np.ndarray
-    leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
-    far_offset_batches: dict[Offset3, tuple[np.ndarray, np.ndarray]]
-    offset_diagonals: dict[Offset3, np.ndarray]
-
-
-@dataclass(frozen=True)
-class CuPyHostMultilevelData:
+class CuPyHostSampledHierarchy:
     """Occupied hierarchy and one shared direct particle angular basis."""
 
     source_order: int
     particle_basis: np.ndarray
     directions: np.ndarray
-    levels: tuple[CuPyHostLevelData, ...]
+    levels: dict[int, CuPyHostLevelData]
     transfers: tuple[CuPyHostTransferData, ...]
     leaf_level: int
-    hf_start_level: int
     leaf_groups: tuple[MLFMMLeafApplyGroup, ...]
 
 
@@ -196,8 +152,7 @@ class CuPyMLFMMHostCacheData:
     near_lut_im: np.ndarray
     near_inv_dr: float
     near_last_index: int
-    single_level: CuPyHostSingleLevelData | None = None
-    multilevel: CuPyHostMultilevelData | None = None
+    hierarchy: CuPyHostSampledHierarchy
     plan_summary: dict[str, int | float | str] | None = None
 
 
@@ -232,30 +187,6 @@ class CuPyLeafApplyGroupData:
 
 
 @dataclass(frozen=True)
-class CuPyTranslationTablesData:
-    """Device rectangular radial translation data for exact-near receiving."""
-
-    full_order: int
-    nmodes_in: int
-    nmodes_out: int
-    nmodes_full: int
-    out_mode_indices: Any
-    in_mode_indices: Any
-    mode_m_out: Any
-    mode_m_in: Any
-    pair_offset: Any
-    pair_pmin: Any
-    pair_pcount: Any
-    legendre_coeffs: Any
-    compact_re_ab: Any
-    compact_im_ab: Any
-    re_radial: Any
-    im_radial: Any
-    inv_dr: float
-    last_index: int
-
-
-@dataclass(frozen=True)
 class CuPyMLFMMLevelData:
     """Device sampled translation data for one occupied level."""
 
@@ -286,19 +217,6 @@ class CuPyMLFMMTransferData:
 
 
 @dataclass(frozen=True)
-class CuPyMLFMMSingleLevelData:
-    """Prepared depth-two sampled interactions and particle boundary."""
-
-    source_order: int
-    translator_order: int
-    n_leaves: int
-    boundary: CuPyLeafBoundaryData
-    leaf_groups: tuple[CuPyLeafApplyGroupData, ...]
-    far_offset_batches: dict[Offset3, CuPyOffsetBatchData]
-    offset_diagonals: dict[Offset3, Any]
-
-
-@dataclass(frozen=True)
 class CuPyMLFMMNearPairData:
     """Device-ready exact-near schedule and translation tables."""
 
@@ -312,7 +230,7 @@ class CuPyMLFMMNearPairData:
     lut_im: Any
     inv_dr: float
     last_index: int
-    plm_coeffs: Any
+    legendre_coeffs: Any
     compact_re_ab: Any
     compact_im_ab: Any
     mode_m: Any
@@ -322,52 +240,47 @@ class CuPyMLFMMNearPairData:
 
 
 @dataclass(frozen=True)
-class CuPyMLFMMMultilevelData:
+class CuPyMLFMMSampledData:
     """Prepared sampled hierarchy and its direct particle boundary."""
 
     source_order: int
     boundary: CuPyLeafBoundaryData
-    levels: tuple[CuPyMLFMMLevelData, ...]
-    transfers: tuple[CuPyMLFMMTransferData, ...]
+    levels: dict[int, CuPyMLFMMLevelData]
+    transfers: dict[int, CuPyMLFMMTransferData]
     leaf_level: int
-    hf_start_level: int
-    n_leaves: int
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...]
+
+    @property
+    def hf_start_level(self) -> int:
+        return next(iter(self.levels))
+
+    @property
+    def n_leaves(self) -> int:
+        return self.levels[self.leaf_level].n_boxes
 
 
 @dataclass(frozen=True)
 class CuPyMLFMMPreparedData:
     """Top-level CuPy representation of a CPU-built MLFMM plan."""
 
-    lmax: int
-    k: complex
-    stage: str
     near_pairs: CuPyMLFMMNearPairData
-    single_level: CuPyMLFMMSingleLevelData | None = None
-    multilevel: CuPyMLFMMMultilevelData | None = None
+    hierarchy: CuPyMLFMMSampledData
 
-    def __post_init__(self) -> None:
-        _validate_sampled_stage(
-            self.stage, single_level=self.single_level, multilevel=self.multilevel
-        )
-        sampled = self.single_level if self.single_level is not None else self.multilevel
-        assert sampled is not None
-        if sampled.source_order != self.lmax:
-            raise ValueError("MLFMM sampled source order must match the coupling order.")
+    @property
+    def lmax(self) -> int:
+        return self.hierarchy.source_order
 
+    @property
+    def k(self) -> complex:
+        return self.hierarchy.boundary.k
 
-@dataclass
-class CuPyMLFMMSingleLevelWorkspace:
-    """Reusable angular states and particle accumulator for one RHS width."""
-
-    nrhs: int
-    outgoing: Any
-    incoming: Any
-    y_states: Any
+    @property
+    def stage(self) -> str:
+        return select_mlfmm_stage(self.hierarchy.leaf_level)
 
 
 @dataclass
-class CuPyMLFMMMultilevelWorkspace:
+class CuPyMLFMMFarWorkspace:
     """Particle accumulator; directional hierarchy states are streamed."""
 
     nrhs: int
@@ -394,19 +307,8 @@ class _ExactLeafLaunchContext:
 
 
 @dataclass(frozen=True)
-class CuPyMLFMMSingleLevelWorkspaceKey:
-    """Cache key for reusable single-level far workspaces."""
-
-    nrhs: int
-    n_particles: int
-    nm: int
-    n_leaves: int
-    n_directions: int
-
-
-@dataclass(frozen=True)
-class CuPyMLFMMMultilevelWorkspaceKey:
-    """Cache key for reusable multilevel far workspaces."""
+class CuPyMLFMMFarWorkspaceKey:
+    """Cache key for reusable sampled far workspaces."""
 
     nrhs: int
     n_particles: int
@@ -447,237 +349,6 @@ def _pack_index_lists(
     return offsets.astype(np.int32), _validated_host_indices(
         flat, n_rows=n_particles, name="leaf particle indices"
     )
-
-
-def _translation_legendre_coefficients(max_degree: int, dtype: Any = np.float64) -> np.ndarray:
-    """Pack canonical angular recurrences once for rectangular near translations."""
-    degree = int(max_degree)
-    a0, b0, diagonal, a, b = _legendre_scalar_tables(degree)
-    rows, columns = np.tril_indices(degree + 1)
-    alpha = a[rows, columns]
-    beta = b[rows, columns]
-    zonal = columns == 0
-    alpha[zonal] = a0[rows[zonal]]
-    beta[zonal] = b0[rows[zonal]]
-    if degree:
-        alpha[0] = np.sqrt(3.0)  # P_1^0 from P_0^0; the CPU special-cases this step.
-    return np.asarray(np.concatenate((diagonal, alpha, beta)), dtype=dtype)
-
-
-# CELES/Doicu normalized P_l^m, without the Condon--Shortley phase.
-# One thread owns one m column, so no inter-thread recurrence dependency exists.
-# This avoids cancellation between large monomial coefficients at high l.
-_TRANSLATION_LEGENDRE_COLUMN_SOURCE = r"""
-template <typename Real>
-__device__ void translation_legendre_column(
-    const int m, const int max_degree, const Real ct, const Real st,
-    const Real* coefficients, Real* values
-) {
-    const int n = max_degree + 1;
-    const int triangle = n * (n + 1) / 2;
-    Real st_power = Real(1);
-    for (int j = 0; j < m; ++j) st_power *= st;
-    Real current = coefficients[m] * st_power;
-    values[m * (m + 1) / 2 + m] = current;
-    Real previous = Real(0);
-    for (int l = m; l < max_degree; ++l) {
-        const int index = l * (l + 1) / 2 + m;
-        const Real a = coefficients[n + index];
-        const Real b = coefficients[n + triangle + index];
-        const Real next = a * ct * current - b * previous;
-        values[(l + 1) * (l + 2) / 2 + m] = next;
-        previous = current;
-        current = next;
-    }
-}
-"""
-
-
-@cache
-def _translation_blocks_rect_raw_kernel(full_order: int, dtype_name: str) -> Any:
-    """Return a cached RawKernel for rectangular exact-near translation blocks.
-
-    Launch policy is one CUDA block per source-target pair. This keeps the
-    expensive spherical precompute (radial, `P_p^m`, `exp(i m phi)`) shared once
-    per pair instead of duplicating it across `(out_mode, in_mode)` tiles.
-    """
-
-    cupy, _ = import_cupy()
-    order = int(full_order)
-    out_dtype = np.dtype(dtype_name)
-    if out_dtype == np.dtype(np.complex64):
-        real_t = "float"
-        complex_t = "complex<float>"
-    elif out_dtype == np.dtype(np.complex128):
-        real_t = "double"
-        complex_t = "complex<double>"
-    else:
-        raise ValueError(
-            "Translation GPU kernel supports only complex64/complex128 output dtypes. "
-            f"Got {out_dtype!r}."
-        )
-    n_orders = 2 * order + 1
-    n_p_pdm = n_orders * (n_orders + 1) // 2
-    n_phase = 2 * n_orders - 1
-    sincos_fn = "sincosf" if real_t == "float" else "sincos"
-    source = f"""
-    #include <cupy/complex.cuh>
-    {_TRANSLATION_LEGENDRE_COLUMN_SOURCE}
-
-    __device__ {complex_t} bessel_lookup_linear(
-        const int p,
-        const {real_t} r,
-        const {real_t}* re_table,
-        const {real_t}* im_table,
-        const {real_t} inv_dr,
-        const int last_index
-    ) {{
-        if (r <= ({real_t})0.0) {{
-            return {complex_t}(re_table[p], im_table[p]);
-        }}
-        {real_t} t = r * inv_dr;
-        int i0 = (int)floor(t);
-        {real_t} frac = t - ({real_t})i0;
-        if (i0 < 0) {{
-            i0 = 0;
-            frac = ({real_t})0.0;
-        }}
-        if (i0 >= last_index) {{
-            i0 = last_index - 1;
-            frac = ({real_t})1.0;
-        }}
-        const int base0 = i0 * {n_orders} + p;
-        const int base1 = (i0 + 1) * {n_orders} + p;
-        const {real_t} re_val = (({real_t})1.0 - frac) * re_table[base0] + frac * re_table[base1];
-        const {real_t} im_val = (({real_t})1.0 - frac) * im_table[base0] + frac * im_table[base1];
-        return {complex_t}(re_val, im_val);
-    }}
-
-    extern "C" __global__ void mlfmm_translation_blocks_rect(
-        const int n_pairs,
-        const int n_out_modes,
-        const int n_in_modes,
-        const {real_t}* pair_deltas,
-        const int* out_mode_indices,
-        const int* in_mode_indices,
-        const int* mode_m_out,
-        const int* mode_m_in,
-        const {real_t}* re_radial,
-        const {real_t}* im_radial,
-        const {real_t} inv_dr,
-        const int last_index,
-        const {real_t}* legendre_coeffs,
-        const {real_t}* re_ab,
-        const {real_t}* im_ab,
-        const int* pair_offset,
-        const int* pair_pmin,
-        const int* pair_pcount,
-        {complex_t}* out_blocks
-    ) {{
-        const int pair_idx = blockIdx.x;
-        if (pair_idx >= n_pairs) {{
-            return;
-        }}
-        const int tid = threadIdx.x;
-        const int n_threads = blockDim.x;
-        const int n_mode_pairs = n_out_modes * n_in_modes;
-
-        __shared__ {real_t} r_shared;
-        __shared__ {real_t} ct_shared;
-        __shared__ {real_t} st_shared;
-        __shared__ {real_t} phi_shared;
-        __shared__ {real_t} re_radial_shared[{n_orders}];
-        __shared__ {real_t} im_radial_shared[{n_orders}];
-        __shared__ {real_t} p_pdm_shared[{n_p_pdm}];
-        __shared__ {real_t} cos_mphi_shared[{n_phase}];
-        __shared__ {real_t} sin_mphi_shared[{n_phase}];
-
-        if (tid == 0) {{
-            const {real_t} dx = pair_deltas[3 * pair_idx + 0];
-            const {real_t} dy = pair_deltas[3 * pair_idx + 1];
-            const {real_t} dz = pair_deltas[3 * pair_idx + 2];
-            const {real_t} rr = sqrt(dx * dx + dy * dy + dz * dz);
-            r_shared = rr;
-            if (rr > ({real_t})0.0) {{
-                ct_shared = dz / rr;
-                st_shared = sqrt(fmax(({real_t})0.0, ({real_t})1.0 - ct_shared * ct_shared));
-                phi_shared = atan2(dy, dx);
-            }} else {{
-                ct_shared = ({real_t})1.0;
-                st_shared = ({real_t})0.0;
-                phi_shared = ({real_t})0.0;
-            }}
-        }}
-        __syncthreads();
-
-        if (r_shared <= ({real_t})0.0) {{
-            for (int flat = tid; flat < n_mode_pairs; flat += n_threads) {{
-                const int out_idx = flat / n_in_modes;
-                const int in_idx = flat - out_idx * n_in_modes;
-                const int n1_zero = out_mode_indices[out_idx];
-                const int n2_zero = in_mode_indices[in_idx];
-                const long long flat_idx = (long long)pair_idx * (long long)n_mode_pairs + (long long)flat;
-                if (n1_zero == n2_zero) {{
-                    out_blocks[flat_idx] = {complex_t}(({real_t})1.0, ({real_t})0.0);
-                }} else {{
-                    out_blocks[flat_idx] = {complex_t}(({real_t})0.0, ({real_t})0.0);
-                }}
-            }}
-            return;
-        }}
-
-        for (int p = tid; p < {n_orders}; p += n_threads) {{
-            const {complex_t} radial = bessel_lookup_linear(p, r_shared, re_radial, im_radial, inv_dr, last_index);
-            re_radial_shared[p] = radial.real();
-            im_radial_shared[p] = radial.imag();
-        }}
-        for (int m = tid; m < {n_orders}; m += n_threads) {{
-            translation_legendre_column<{real_t}>(m, {n_orders} - 1, ct_shared, st_shared, legendre_coeffs, p_pdm_shared);
-        }}
-        if (tid == 0) {{
-            for (int dm = -2 * {order}; dm <= 2 * {order}; ++dm) {{
-                const int phase_idx = dm + 2 * {order};
-                {real_t} s_val;
-                {real_t} c_val;
-                {sincos_fn}(({real_t})dm * phi_shared, &s_val, &c_val);
-                cos_mphi_shared[phase_idx] = c_val;
-                sin_mphi_shared[phase_idx] = s_val;
-            }}
-        }}
-        __syncthreads();
-
-        for (int flat = tid; flat < n_mode_pairs; flat += n_threads) {{
-            const int out_idx = flat / n_in_modes;
-            const int in_idx = flat - out_idx * n_in_modes;
-            const int delta_m = mode_m_in[in_idx] - mode_m_out[out_idx];
-            const int phase_idx = delta_m + 2 * {order};
-            const int table_idx = flat;
-            const int base = pair_offset[table_idx];
-            const int p_min = pair_pmin[table_idx];
-            const int p_count = pair_pcount[table_idx];
-            {real_t} re_acc = ({real_t})0.0;
-            {real_t} im_acc = ({real_t})0.0;
-            for (int ip = 0; ip < p_count; ++ip) {{
-                const int p = p_min + 2 * ip;
-                const int ab_idx = base + ip;
-                const {real_t} plm = p_pdm_shared[p * (p + 1) / 2 + abs(delta_m)];
-                const {real_t} re_abp = re_ab[ab_idx] * plm;
-                const {real_t} im_abp = im_ab[ab_idx] * plm;
-                const {real_t} re_abpr = re_abp * re_radial_shared[p] - im_abp * im_radial_shared[p];
-                const {real_t} im_abpr = re_abp * im_radial_shared[p] + im_abp * re_radial_shared[p];
-                const {real_t} re_phase =
-                    re_abpr * cos_mphi_shared[phase_idx] - im_abpr * sin_mphi_shared[phase_idx];
-                const {real_t} im_phase =
-                    re_abpr * sin_mphi_shared[phase_idx] + im_abpr * cos_mphi_shared[phase_idx];
-                re_acc += re_phase;
-                im_acc += im_phase;
-            }}
-            const long long flat_idx = (long long)pair_idx * (long long)n_mode_pairs + (long long)flat;
-            out_blocks[flat_idx] = {complex_t}(re_acc, im_acc);
-        }}
-    }}
-    """
-    return cupy.RawKernel(source, "mlfmm_translation_blocks_rect")
 
 
 def _validated_host_indices(indices: np.ndarray, *, n_rows: int, name: str) -> np.ndarray:
@@ -734,17 +405,30 @@ def _upload_offset_batches(
 ) -> dict[Offset3, CuPyOffsetBatchData]:
     """Upload grouped source/target batches and enforce strict ordering."""
 
-    return {
-        offset: _upload_sorted_index_batch(
-            src_idx,
-            dst_idx,
-            cupy=cupy,
-            name=f"{name}[{offset}]",
-            n_source_rows=n_source_rows,
-            n_destination_rows=n_destination_rows,
-        )
-        for offset, (src_idx, dst_idx) in batches.items()
-    }
+    uploaded: dict[Offset3, CuPyOffsetBatchData] = {}
+    for offset, (src, dst) in batches.items():
+        dx, dy, dz = offset
+        opposite = (-dx, -dy, -dz)
+        reverse = uploaded.get(opposite)
+        # Only borrow a genuinely shared, already validated pair. Independent
+        # host-cache arrays still take the ordinary validation/upload path.
+        if (
+            reverse is not None
+            and n_source_rows == n_destination_rows
+            and src is batches[opposite][1]
+            and dst is batches[opposite][0]
+        ):
+            uploaded[offset] = CuPyOffsetBatchData(reverse.dst_indices, reverse.src_indices)
+        else:
+            uploaded[offset] = _upload_sorted_index_batch(
+                src,
+                dst,
+                cupy=cupy,
+                name=f"{name}[{offset}]",
+                n_source_rows=n_source_rows,
+                n_destination_rows=n_destination_rows,
+            )
+    return uploaded
 
 
 def _partition_from_host_cache(cache: CuPyMLFMMHostCacheData) -> CuPyMLFMMPartitionData:
@@ -791,31 +475,14 @@ def _copy_batches_host(
     return out
 
 
-def _build_host_single_level(single: MLFMMSingleLevelOperators) -> CuPyHostSingleLevelData:
-    """Retain only direct-boundary geometry and sampled translation payloads."""
-    return CuPyHostSingleLevelData(
-        source_order=single.source_order,
-        translator_order=single.translator_order,
-        grid=DirectionalGridShape.from_grid(single.grid),
-        particle_basis=single.particle_basis,
-        directions=single.grid.directions,
-        leaf_groups=single.leaf_groups,
-        far_offset_batches=_copy_batches_host(single.far_offset_batches),
-        offset_diagonals={
-            key: np.ascontiguousarray(value, dtype=np.complex128)
-            for key, value in single.offset_diagonals.items()
-        },
-    )
-
-
-def _build_host_multilevel(multilevel: MLFMMMultilevelOperators) -> CuPyHostMultilevelData:
+def _build_host_sampled_hierarchy(hierarchy: MLFMMSampledHierarchy) -> CuPyHostSampledHierarchy:
     """Build the compact upload view for the sampled hierarchy."""
-    return CuPyHostMultilevelData(
-        source_order=multilevel.source_order,
-        particle_basis=multilevel.particle_basis,
-        directions=multilevel.levels[multilevel.leaf_level].grid.directions,
-        levels=tuple(
-            CuPyHostLevelData(
+    return CuPyHostSampledHierarchy(
+        source_order=hierarchy.source_order,
+        particle_basis=hierarchy.particle_basis,
+        directions=hierarchy.leaf_grid.directions,
+        levels={
+            level.level: CuPyHostLevelData(
                 level=level.level,
                 n_boxes=len(level.coords),
                 translator_order=level.translator_order,
@@ -826,8 +493,8 @@ def _build_host_multilevel(multilevel: MLFMMMultilevelOperators) -> CuPyHostMult
                     for key, value in level.offset_diagonals.items()
                 },
             )
-            for level in multilevel.levels
-        ),
+            for level in hierarchy.levels.values()
+        },
         transfers=tuple(
             CuPyHostTransferData(
                 child_level=transfer.child_level,
@@ -837,11 +504,10 @@ def _build_host_multilevel(multilevel: MLFMMMultilevelOperators) -> CuPyHostMult
                 phase_up_by_shift=transfer.phase_up_by_shift,
                 phase_down_by_shift=transfer.phase_down_by_shift,
             )
-            for transfer in multilevel.transfers
+            for transfer in hierarchy.transfers
         ),
-        leaf_level=multilevel.leaf_level,
-        hf_start_level=multilevel.hf_start_level,
-        leaf_groups=multilevel.leaf_groups,
+        leaf_level=hierarchy.leaf_level,
+        leaf_groups=hierarchy.leaf_groups,
     )
 
 
@@ -937,9 +603,9 @@ def _build_mlfmm_cupy_host_cache(
     # The CPU coupling has already certified the native physical query domain.
     # Derive guarded storage from its double samples, not an unchecked cast of
     # the (possibly unrepresentable) singular prefix.
-    native_lut = coupling.radial_lut.with_storage(lmax=coupling.lmax, dtype=near_dtype)
+    native_lut = coupling.radial_lut.with_storage(max_degree=2 * coupling.lmax, dtype=near_dtype)
     near_lut_re, near_lut_im = pack_linear_radial_lut(
-        native_lut, lmax=int(coupling.lmax), real_dtype=real_dtype
+        native_lut, max_degree=2 * coupling.lmax, real_dtype=real_dtype
     )
     partition = coupling.resolved_plan.partition
     leaf_offsets, leaf_indices = _pack_index_lists(
@@ -965,68 +631,8 @@ def _build_mlfmm_cupy_host_cache(
         near_lut_im=near_lut_im,
         near_inv_dr=float(native_lut._inv_dr),
         near_last_index=int(native_lut._last_index),
-        single_level=(
-            _build_host_single_level(coupling.single_level)
-            if coupling.single_level is not None
-            else None
-        ),
-        multilevel=(
-            _build_host_multilevel(coupling.multilevel) if coupling.multilevel is not None else None
-        ),
+        hierarchy=_build_host_sampled_hierarchy(coupling.hierarchy),
         plan_summary=coupling.plan_summary(),
-    )
-
-
-def _upload_translation_tables(
-    tables: CuPyHostTranslationTablesData,
-    *,
-    cupy: Any,
-    dtype: np.dtype = COMPLEX128_DTYPE,
-) -> CuPyTranslationTablesData:
-    """Upload compact rectangular translation ingredients to device memory."""
-
-    validate_packed_radial_layout(
-        tables.re_radial,
-        tables.im_radial,
-        lmax=tables.full_order,
-        real_dtype=np.empty((), dtype=dtype).real.dtype,
-        inv_dr=tables.inv_dr,
-        last_index=tables.last_index,
-    )
-    real_dtype = cupy.float32 if np.dtype(dtype) == np.dtype(np.complex64) else cupy.float64
-    return CuPyTranslationTablesData(
-        full_order=int(tables.full_order),
-        nmodes_in=int(tables.nmodes_in),
-        nmodes_out=int(tables.nmodes_out),
-        nmodes_full=int(tables.nmodes_full),
-        out_mode_indices=cupy.asarray(
-            np.ascontiguousarray(tables.out_mode_indices, dtype=np.int32), dtype=cupy.int32
-        ),
-        in_mode_indices=cupy.asarray(
-            np.ascontiguousarray(tables.in_mode_indices, dtype=np.int32), dtype=cupy.int32
-        ),
-        mode_m_out=cupy.asarray(
-            np.ascontiguousarray(tables.mode_m_out, dtype=np.int32), dtype=cupy.int32
-        ),
-        mode_m_in=cupy.asarray(
-            np.ascontiguousarray(tables.mode_m_in, dtype=np.int32), dtype=cupy.int32
-        ),
-        pair_offset=cupy.asarray(
-            np.ascontiguousarray(tables.pair_offset, dtype=np.int32), dtype=cupy.int32
-        ),
-        pair_pmin=cupy.asarray(
-            np.ascontiguousarray(tables.pair_pmin, dtype=np.int32), dtype=cupy.int32
-        ),
-        pair_pcount=cupy.asarray(
-            np.ascontiguousarray(tables.pair_pcount, dtype=np.int32), dtype=cupy.int32
-        ),
-        legendre_coeffs=cupy.asarray(tables.legendre_coeffs, dtype=real_dtype),
-        compact_re_ab=cupy.asarray(np.ascontiguousarray(tables.compact_re_ab), dtype=real_dtype),
-        compact_im_ab=cupy.asarray(np.ascontiguousarray(tables.compact_im_ab), dtype=real_dtype),
-        re_radial=cupy.asarray(np.ascontiguousarray(tables.re_radial), dtype=real_dtype),
-        im_radial=cupy.asarray(np.ascontiguousarray(tables.im_radial), dtype=real_dtype),
-        inv_dr=float(tables.inv_dr),
-        last_index=int(tables.last_index),
     )
 
 
@@ -1123,45 +729,6 @@ def _upload_leaf_boundary(
     )
 
 
-def _upload_single_level(
-    single: CuPyHostSingleLevelData,
-    partition: CuPyMLFMMPartitionData,
-    *,
-    k: complex,
-    cupy: Any,
-) -> CuPyMLFMMSingleLevelData:
-    grid = single.grid
-    n_leaves = int(partition.leaf_particle_offsets_host.size - 1)
-    _validate_sampled_vectors(
-        single.far_offset_batches,
-        single.offset_diagonals,
-        n_directions=grid.n_directions,
-        name="single_level.diagonals",
-    )
-    return CuPyMLFMMSingleLevelData(
-        source_order=single.source_order,
-        translator_order=single.translator_order,
-        n_leaves=n_leaves,
-        boundary=_upload_leaf_boundary(
-            grid=grid,
-            source_order=single.source_order,
-            basis=single.particle_basis,
-            directions=single.directions,
-            k=k,
-            cupy=cupy,
-        ),
-        leaf_groups=_upload_leaf_groups(single.leaf_groups, partition=partition, cupy=cupy),
-        far_offset_batches=_upload_offset_batches(
-            single.far_offset_batches,
-            cupy=cupy,
-            name="single_level.far_offset_batches",
-            n_source_rows=n_leaves,
-            n_destination_rows=n_leaves,
-        ),
-        offset_diagonals=_upload_sampled_vectors(single.offset_diagonals, cupy=cupy),
-    )
-
-
 def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
     grid = level.grid
     _validate_sampled_vectors(
@@ -1206,11 +773,12 @@ def _validate_transfer_child_coverage(
 
 
 def _upload_transfer(
-    transfer: CuPyHostTransferData, *, levels: tuple[CuPyMLFMMLevelData, ...], cupy: Any
+    transfer: CuPyHostTransferData, *, levels: dict[int, CuPyMLFMMLevelData], cupy: Any
 ) -> CuPyMLFMMTransferData:
     """Upload physical spectral factors and preserve their exact transpose pairing."""
     if not (
-        0 <= transfer.parent_level < len(levels) - 1
+        transfer.parent_level in levels
+        and transfer.child_level in levels
         and transfer.child_level == transfer.parent_level + 1
     ):
         raise ValueError("MLFMM transfer must connect adjacent valid levels.")
@@ -1261,53 +829,49 @@ def _upload_transfer(
     )
 
 
-def _upload_multilevel(
-    multilevel: CuPyHostMultilevelData,
+def _upload_sampled_hierarchy(
+    hierarchy: CuPyHostSampledHierarchy,
     partition: CuPyMLFMMPartitionData,
     *,
     k: complex,
     cupy: Any,
-) -> CuPyMLFMMMultilevelData:
-    if any(level.level != idx for idx, level in enumerate(multilevel.levels)):
+) -> CuPyMLFMMSampledData:
+    if any(level.level != idx for idx, level in hierarchy.levels.items()):
         raise ValueError("MLFMM levels must be indexed by their level ids.")
-    if not (0 <= multilevel.hf_start_level <= multilevel.leaf_level == len(multilevel.levels) - 1):
+    expected_levels = tuple(range(_FIRST_FAR_LEVEL, hierarchy.leaf_level + 1))
+    if not expected_levels or tuple(hierarchy.levels) != expected_levels:
         raise ValueError("MLFMM sampled hierarchy level bounds are inconsistent.")
-    expected_edges = tuple(range(multilevel.hf_start_level, multilevel.leaf_level))
-    actual_edges = tuple(transfer.parent_level for transfer in multilevel.transfers)
-    if actual_edges != expected_edges:
+    if tuple(transfer.parent_level for transfer in hierarchy.transfers) != expected_levels[:-1]:
         raise ValueError("MLFMM sampled hierarchy requires one transfer per adjacent level pair.")
     n_leaves = int(partition.leaf_particle_offsets_host.size - 1)
-    if multilevel.levels[multilevel.leaf_level].n_boxes != n_leaves:
+    if hierarchy.levels[hierarchy.leaf_level].n_boxes != n_leaves:
         raise ValueError("MLFMM leaf level and partition row counts differ.")
-    levels = tuple(_upload_level(level, cupy=cupy) for level in multilevel.levels)
-    transfers = tuple(
-        _upload_transfer(transfer, levels=levels, cupy=cupy) for transfer in multilevel.transfers
-    )
+    levels = {idx: _upload_level(level, cupy=cupy) for idx, level in hierarchy.levels.items()}
+    transfers = {
+        transfer.parent_level: _upload_transfer(transfer, levels=levels, cupy=cupy)
+        for transfer in hierarchy.transfers
+    }
     scratch_by_level: dict[int, int] = {}
-    for transfer in transfers:
+    for transfer in transfers.values():
         scratch = max(transfer.map_up.scratch_size, transfer.map_down.scratch_size)
         for level in (transfer.child_level, transfer.parent_level):
             scratch_by_level[level] = max(scratch_by_level.get(level, 0), scratch)
-    levels = tuple(
-        replace(level, transfer_scratch_directions=scratch_by_level.get(level.level, 0))
-        for level in levels
-    )
-    return CuPyMLFMMMultilevelData(
-        source_order=multilevel.source_order,
+    for idx, scratch in scratch_by_level.items():
+        levels[idx] = replace(levels[idx], transfer_scratch_directions=scratch)
+    return CuPyMLFMMSampledData(
+        source_order=hierarchy.source_order,
         boundary=_upload_leaf_boundary(
-            grid=levels[multilevel.leaf_level].grid,
-            source_order=multilevel.source_order,
-            basis=multilevel.particle_basis,
-            directions=multilevel.directions,
+            grid=levels[hierarchy.leaf_level].grid,
+            source_order=hierarchy.source_order,
+            basis=hierarchy.particle_basis,
+            directions=hierarchy.directions,
             k=k,
             cupy=cupy,
         ),
         levels=levels,
         transfers=transfers,
-        leaf_level=multilevel.leaf_level,
-        hf_start_level=multilevel.hf_start_level,
-        n_leaves=n_leaves,
-        leaf_groups=_upload_leaf_groups(multilevel.leaf_groups, partition=partition, cupy=cupy),
+        leaf_level=hierarchy.leaf_level,
+        leaf_groups=_upload_leaf_groups(hierarchy.leaf_groups, partition=partition, cupy=cupy),
     )
 
 
@@ -1349,14 +913,18 @@ def _resolve_exact_near_static_tables_from_host_cache(
     # Static exact-near tables are intentionally omitted from host cache and
     # rebuilt on demand during upload.
     lmax = int(cache.lmax)
-    compact_re_ab_raw, compact_im_ab_raw = _translation_ab5_compact_tables(
-        lmax, dtype=np.complex128
-    )
-    plm_coeffs_raw = _translation_plm_coeff_table(lmax, dtype=np.float64).reshape(-1)
-    mode_m = mode_m_table(lmax)
-    pair_offset_raw, pair_pmin_raw, pair_pcount_raw = mode_pair_p_range_tables(lmax)
+    (
+        compact_re_ab_raw,
+        compact_im_ab_raw,
+        pair_offset_raw,
+        pair_pmin_raw,
+        pair_pcount_raw,
+        mode_m,
+        _,
+    ) = compact_translation_data(lmax, lmax, np.dtype(np.complex128))
+    legendre_coeffs_raw = _translation_legendre_coefficients(2 * lmax, dtype=real_dtype)
     return (
-        np.ascontiguousarray(plm_coeffs_raw, dtype=real_dtype),
+        np.ascontiguousarray(legendre_coeffs_raw, dtype=real_dtype),
         np.ascontiguousarray(compact_re_ab_raw, dtype=real_dtype),
         np.ascontiguousarray(compact_im_ab_raw, dtype=real_dtype),
         np.ascontiguousarray(mode_m, dtype=np.int32),
@@ -1389,13 +957,13 @@ def _upload_exact_near_pair_data_from_host_cache(
     validate_packed_radial_layout(
         cache.near_lut_re,
         cache.near_lut_im,
-        lmax=cache.lmax,
+        max_degree=2 * cache.lmax,
         real_dtype=np.empty((), dtype=near_dtype).real.dtype,
         inv_dr=cache.near_inv_dr,
         last_index=cache.near_last_index,
     )
     (
-        plm_coeffs,
+        legendre_coeffs,
         compact_re_ab,
         compact_im_ab,
         mode_m,
@@ -1442,8 +1010,8 @@ def _upload_exact_near_pair_data_from_host_cache(
         ),
         inv_dr=float(cache.near_inv_dr),
         last_index=int(cache.near_last_index),
-        plm_coeffs=cupy.asarray(
-            np.ascontiguousarray(plm_coeffs.reshape(-1)),
+        legendre_coeffs=cupy.asarray(
+            np.ascontiguousarray(legendre_coeffs.reshape(-1)),
             dtype=cupy_real_dtype,
             blocking=True,
         ),
@@ -1559,7 +1127,7 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
     math = {
         "atan2": "atan2f" if real_t == "float" else "atan2",
         "floor": "floorf" if real_t == "float" else "floor",
-        "max": "fmaxf" if real_t == "float" else "fmax",
+        "hypot": "hypotf" if real_t == "float" else "hypot",
         "sincos": "sincosf" if real_t == "float" else "sincos",
         "sqrt": "sqrtf" if real_t == "float" else "sqrt",
     }
@@ -1583,23 +1151,7 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
     )
     source = f"""
     #include <cupy/complex.cuh>
-    __device__ {real_t} assoc_legendre_function(
-        const int l,
-        const int m,
-        const {real_t}* ct_powers,
-        const {real_t}* st_powers,
-        const {real_t}* plm_coeffs
-    ) {{
-        {real_t} plm = ({real_t})0.0;
-        const {real_t} st_pow = st_powers[m];
-        int jj = 0;
-        for (int lambda = l - m; lambda >= 0; lambda -= 2) {{
-            const int idx = jj * ({n_orders} * {n_orders}) + m * {n_orders} + l;
-            plm += st_pow * ct_powers[lambda] * plm_coeffs[idx];
-            jj += 1;
-        }}
-        return plm;
-    }}
+    {_TRANSLATION_LEGENDRE_COLUMN_SOURCE}
 
     __device__ {real_t} hankel_lookup_linear(
         const int p,
@@ -1641,7 +1193,7 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
         const {real_t}* im_h,
         const {real_t} inv_dr,
         const int last_index,
-        const {real_t}* plm_coeffs,
+        const {real_t}* legendre_coeffs,
         const {real_t}* re_ab,
         const {real_t}* im_ab,
         const int* mode_m,
@@ -1666,8 +1218,6 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
         __shared__ int src_leaf_shared;
         __shared__ int dst_particle_shared;
         __shared__ int src_particle_shared;
-        __shared__ {real_t} ct_pow_shared[{n_orders}];
-        __shared__ {real_t} st_pow_shared[{n_orders}];
 
         const int m_out = active ? mode_m[n_out] : 0;
         for (int rhs = blockIdx.z; rhs < nrhs; rhs += gridDim.z) {{
@@ -1706,16 +1256,8 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
                                 positions[3 * dst_particle_shared + 2] - positions[3 * src_particle_shared + 2];
                             r_shared = {math["sqrt"]}(x21 * x21 + y21 * y21 + z21 * z21);
                             ct_shared = z21 / r_shared;
-                            st_shared = {math["sqrt"]}(
-                                {math["max"]}(({real_t})0.0, ({real_t})1.0 - ct_shared * ct_shared)
-                            );
+                            st_shared = {math["hypot"]}(x21, y21) / r_shared;
                             phi_shared = {math["atan2"]}(y21, x21);
-                            ct_pow_shared[0] = ({real_t})1.0;
-                            st_pow_shared[0] = ({real_t})1.0;
-                            for (int p = 1; p < {n_orders}; ++p) {{
-                                ct_pow_shared[p] = ct_pow_shared[p - 1] * ct_shared;
-                                st_pow_shared[p] = st_pow_shared[p - 1] * st_shared;
-                            }}
                         }}
                         __syncthreads();
 
@@ -1723,16 +1265,10 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
                             re_h_shared[p] = hankel_lookup_linear(p, r_shared, re_h, inv_dr, last_index);
                             im_h_shared[p] = hankel_lookup_linear(p, r_shared, im_h, inv_dr, last_index);
                         }}
-                        for (int table_idx = threadIdx.x; table_idx < {n_p_pdm};
-                             table_idx += blockDim.x) {{
-                            int p = 0;
-                            while (table_idx >= (p + 1) * (p + 2) / 2) {{
-                                ++p;
-                            }}
-                            const int absdm = table_idx - p * (p + 1) / 2;
-                            p_pdm_shared[table_idx] = assoc_legendre_function(
-                                p, absdm, ct_pow_shared, st_pow_shared, plm_coeffs
-                            );
+                        for (int m = threadIdx.x; m < {n_orders}; m += blockDim.x) {{
+                            translation_legendre_column<{real_t}>(
+                                m, {n_orders} - 1, ct_shared, st_shared,
+                                legendre_coeffs, p_pdm_shared);
                         }}
                         for (int idx = threadIdx.x; idx < {n_phase}; idx += blockDim.x) {{
                             const int dm = idx - 2 * {lmax};
@@ -2160,80 +1696,6 @@ def _transfer_up_adjoint_assign_complex128(
     )
 
 
-def _translation_blocks_from_pair_deltas(
-    pair_deltas: Any,
-    *,
-    tables: CuPyTranslationTablesData,
-    pair_blocks_scratch: dict[str, Any] | None,
-    cupy: Any,
-    dtype: np.dtype = COMPLEX128_DTYPE,
-) -> Any:
-    """Build rectangular exact-near blocks for one grouped pair schedule.
-
-    This helper currently materializes a dense `(n_pairs, nmodes_out, nmodes_in)`
-    tensor, so peak temporary memory scales with `n_pairs * nmodes_out * nmodes_in`.
-    """
-
-    dtype = np.dtype(dtype)
-    real_dtype = np.float32 if dtype == np.dtype(np.complex64) else np.float64
-    deltas = cupy.asarray(pair_deltas, dtype=real_dtype).reshape(-1, 3)
-    n_pairs = int(deltas.shape[0])
-    if n_pairs == 0:
-        return cupy.empty((0, int(tables.nmodes_out), int(tables.nmodes_in)), dtype=dtype)
-    nmodes_out = int(tables.nmodes_out)
-    nmodes_in = int(tables.nmodes_in)
-    required = int(n_pairs * nmodes_out * nmodes_in)
-    if pair_blocks_scratch is not None:
-        backing = pair_blocks_scratch.get("buffer")
-        if backing is None or int(backing.size) < required or backing.dtype != dtype:
-            backing = cupy.empty((required,), dtype=dtype)
-            pair_blocks_scratch["buffer"] = backing
-        blocks = backing[:required].reshape(n_pairs, nmodes_out, nmodes_in)
-    else:
-        blocks = cupy.empty((n_pairs, nmodes_out, nmodes_in), dtype=dtype)
-
-    kernel = _translation_blocks_rect_raw_kernel(int(tables.full_order), dtype.str)
-    props = cupy.cuda.runtime.getDeviceProperties(cupy.cuda.runtime.getDevice())
-    max_grid_pairs = int(props["maxGridSize"][0])
-    max_threads = int(props["maxThreadsPerBlock"])
-    if max_threads >= 256:
-        threads = 256
-    elif max_threads >= 128:
-        threads = 128
-    else:
-        threads = 64
-    chunk_pairs = max(1, min(int(max_grid_pairs), n_pairs))
-    for start in range(0, n_pairs, chunk_pairs):
-        end = min(n_pairs, start + chunk_pairs)
-        count = int(end - start)
-        kernel(
-            (int(count),),
-            (int(threads),),
-            (
-                np.int32(count),
-                np.int32(nmodes_out),
-                np.int32(nmodes_in),
-                deltas[start:end].reshape(-1),
-                tables.out_mode_indices,
-                tables.in_mode_indices,
-                tables.mode_m_out,
-                tables.mode_m_in,
-                tables.re_radial,
-                tables.im_radial,
-                real_dtype(float(tables.inv_dr)),
-                np.int32(int(tables.last_index)),
-                tables.legendre_coeffs,
-                tables.compact_re_ab,
-                tables.compact_im_ab,
-                tables.pair_offset,
-                tables.pair_pmin,
-                tables.pair_pcount,
-                blocks[start:end].reshape(-1),
-            ),
-        )
-    return blocks
-
-
 def _leaf_chunk_count(
     *,
     n_group: int,
@@ -2434,88 +1896,19 @@ def _receive_selected_leaves(
     )
 
 
-def _allocate_single_level_directions(
-    single: CuPyMLFMMSingleLevelData,
-    *,
-    nrhs: int,
-    reserved_particle_bytes: int,
-    cupy: Any,
-) -> tuple[Any, Any]:
-    """Check guarded headroom for two angular states and the supplied reserve."""
-    directions = (single.n_leaves, 2, single.boundary.grid.n_directions, nrhs)
-    required = (
-        2 * math.prod(directions) * np.dtype(np.complex128).itemsize + reserved_particle_bytes
-    )
-    snapshot = cupy_allocator_snapshot(cupy, apply_pool_limit=False)
-    available = cupy_guarded_available_bytes(snapshot)
-    if required > int(_STREAMED_FAR_TRANSIENT_FRACTION_OF_ACTIVE_HEADROOM * available):
-        raise MemoryError(
-            "Single-level MLFMM angular workspace exceeds guarded device headroom; "
-            "reduce the RHS batch or use a deeper qualified hierarchy."
-        )
-    return (
-        cupy.empty(directions, dtype=cupy.complex128),
-        cupy.empty(directions, dtype=cupy.complex128),
-    )
-
-
-def _ensure_single_level_workspace(
-    prepared: CuPyMLFMMPreparedData,
+def _ensure_far_workspace(
     *,
     n_particles: int,
     nm: int,
     nrhs: int,
-    cache: dict[CuPyMLFMMSingleLevelWorkspaceKey, CuPyMLFMMSingleLevelWorkspace],
+    cache: dict[CuPyMLFMMFarWorkspaceKey, CuPyMLFMMFarWorkspace],
     cupy: Any,
-) -> CuPyMLFMMSingleLevelWorkspace:
-    """Allocate two angular states and one particle accumulator for depth two.
-
-    Release cached workspaces of other RHS widths before checking the resident
-    angular allocation against current effective device headroom.
-    """
-    single = prepared.single_level
-    if single is None:
-        raise RuntimeError("Missing single-level prepared data.")
-    key = CuPyMLFMMSingleLevelWorkspaceKey(
-        nrhs, n_particles, nm, single.n_leaves, single.boundary.grid.n_directions
-    )
-    if key in cache:
-        return cache[key]
-    cache.clear()
-    particles = (n_particles, nm, nrhs)
-    # Also reserve the independent particle result returned by the adapter.
-    outgoing, incoming = _allocate_single_level_directions(
-        single,
-        nrhs=nrhs,
-        reserved_particle_bytes=2 * math.prod(particles) * np.dtype(np.complex128).itemsize,
-        cupy=cupy,
-    )
-    workspace = CuPyMLFMMSingleLevelWorkspace(
-        nrhs=nrhs,
-        outgoing=outgoing,
-        incoming=incoming,
-        y_states=cupy.empty(particles, dtype=cupy.complex128),
-    )
-    cache[key] = workspace
-    return workspace
-
-
-def _ensure_multilevel_workspace(
-    prepared: CuPyMLFMMPreparedData,
-    *,
-    n_particles: int,
-    nm: int,
-    nrhs: int,
-    cache: dict[CuPyMLFMMMultilevelWorkspaceKey, CuPyMLFMMMultilevelWorkspace],
-    cupy: Any,
-) -> CuPyMLFMMMultilevelWorkspace:
+) -> CuPyMLFMMFarWorkspace:
     """Retain only the particle accumulator; angular states remain streamed."""
-    if prepared.multilevel is None:
-        raise RuntimeError("Missing multilevel prepared data.")
-    key = CuPyMLFMMMultilevelWorkspaceKey(nrhs, n_particles, nm)
+    key = CuPyMLFMMFarWorkspaceKey(nrhs, n_particles, nm)
     if key not in cache:
         cache.clear()
-        cache[key] = CuPyMLFMMMultilevelWorkspace(
+        cache[key] = CuPyMLFMMFarWorkspace(
             nrhs=nrhs,
             y_states=cupy.empty((n_particles, nm, nrhs), dtype=cupy.complex128),
         )
@@ -2626,7 +2019,7 @@ def _launch_exact_leaf_pairs(
         near.lut_im,
         scalar(float(near.inv_dr)),
         np.int32(int(near.last_index)),
-        near.plm_coeffs,
+        near.legendre_coeffs,
         near.compact_re_ab,
         near.compact_im_ab,
         near.mode_m,
@@ -2683,98 +2076,6 @@ def _apply_exact_near_pairs(
         launch=launch,
     )
     return y_arr
-
-
-def _apply_single_level_far(
-    prepared: CuPyMLFMMPreparedData,
-    x_states: Any,
-    *,
-    leaf_chunk_leaves: int | None,
-    workspace: CuPyMLFMMSingleLevelWorkspace | None,
-    cupy: Any,
-    receive: Callable[[Any, Any], None] | None = None,
-    adjoint: bool = False,
-) -> Any:
-    """Apply depth-two sampled coupling or its exact algebraic reverse."""
-    single = prepared.single_level
-    if single is None:
-        raise RuntimeError("Missing single-level prepared data.")
-    if receive is not None and adjoint:
-        raise ValueError("A physical receiving callback is not an adjoint output.")
-    n_particles, nm, nrhs = (int(value) for value in x_states.shape)
-    if workspace is None and receive is not None:
-        # A receiver owns its output; this traversal only needs angular states.
-        outgoing, incoming = _allocate_single_level_directions(
-            single, nrhs=nrhs, reserved_particle_bytes=0, cupy=cupy
-        )
-    else:
-        if workspace is None:
-            workspace = _ensure_single_level_workspace(
-                prepared,
-                n_particles=n_particles,
-                nm=nm,
-                nrhs=nrhs,
-                cache={},
-                cupy=cupy,
-            )
-        outgoing, incoming = workspace.outgoing, workspace.incoming
-    ids = cupy.arange(single.n_leaves, dtype=cupy.int32)
-    emitted = _emit_selected_leaves(
-        x_states,
-        selected_leaf_ids=ids,
-        leaf_groups=single.leaf_groups,
-        leaf_boundary=single.boundary,
-        leaf_chunk_leaves=leaf_chunk_leaves,
-        nrhs=nrhs,
-        cupy=cupy,
-        conjugate_wavenumber=adjoint,
-        out=outgoing,
-    )
-    incoming.fill(0)
-    for offset, batch in single.far_offset_batches.items():
-        _weighted_gather_add_complex128(
-            incoming,
-            batch.src_indices if adjoint else batch.dst_indices,
-            emitted,
-            batch.dst_indices if adjoint else batch.src_indices,
-            cupy.conjugate(single.offset_diagonals[offset])
-            if adjoint
-            else single.offset_diagonals[offset],
-            cupy=cupy,
-        )
-    if receive is not None:
-        receive(incoming, ids)
-        return None
-    assert workspace is not None
-    result = workspace.y_states
-    result.fill(0)
-    _receive_selected_leaves(
-        incoming,
-        selected_leaf_ids=ids,
-        leaf_groups=single.leaf_groups,
-        leaf_boundary=single.boundary,
-        leaf_chunk_leaves=leaf_chunk_leaves,
-        out=result,
-        cupy=cupy,
-        conjugate_wavenumber=not adjoint,
-    )
-    return result
-
-
-def _resolve_stream_bytes_budget(
-    *,
-    explicit_budget: int | None,
-    free_bytes: int,
-    fraction: float,
-    minimum_bytes: int,
-    maximum_bytes: int,
-) -> int:
-    """Resolve one conservative streamed runtime budget in bytes."""
-
-    if explicit_budget is not None:
-        return max(1, int(explicit_budget))
-    derived = int(max(float(minimum_bytes), float(free_bytes) * float(fraction)))
-    return max(int(minimum_bytes), min(int(maximum_bytes), int(derived)))
 
 
 def _level_chunk_bytes_per_box(*, level: CuPyMLFMMLevelData, nrhs: int) -> int:
@@ -3174,7 +2475,7 @@ def _level_group_box_cap(
 
 def _forward_frontier_box_cap(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     level_idx: int,
     leaf_level: int,
     nrhs: int,
@@ -3192,8 +2493,8 @@ def _forward_frontier_box_cap(
 
     remaining = max(0, int(bytes_budget))
     descendant_bytes = sum(
-        int(level.n_boxes) * _level_group_bytes_per_box(level=level, nrhs=nrhs)
-        for level in levels[level_idx + 1 : leaf_level + 1]
+        int(levels[child].n_boxes) * _level_group_bytes_per_box(level=levels[child], nrhs=nrhs)
+        for child in range(level_idx + 1, leaf_level + 1)
     )
     reserve = min(remaining // 2, descendant_bytes)
     return _level_group_box_cap(
@@ -3259,7 +2560,7 @@ def _iter_level_far_interactions(
 
 def _apply_same_level_far_streamed_chunk_group(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_by_parent: dict[int, CuPyMLFMMTransferData],
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
@@ -3447,7 +2748,7 @@ def _apply_same_level_far_streamed_chunk_group(
 
 def _iter_child_chunk_specs_streamed(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_down: CuPyMLFMMTransferData,
     box_ids_sorted: Any,
     streamed_far_chunk_bytes_budget: int,
@@ -3504,7 +2805,7 @@ def _iter_child_chunk_specs_streamed(
 
 def _build_child_incoming_chunk_streamed(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_down: CuPyMLFMMTransferData,
     child_level: int,
     child_chunk_ids: Any,
@@ -3541,7 +2842,7 @@ def _build_child_incoming_chunk_streamed(
 
 def _build_outgoing_subset_streamed(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_by_parent: dict[int, CuPyMLFMMTransferData],
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
@@ -3794,7 +3095,7 @@ def _build_outgoing_subset_streamed(
 
 def _build_incoming_adjoint_subset_streamed(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_by_parent: dict[int, CuPyMLFMMTransferData],
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
@@ -3945,7 +3246,7 @@ def _build_incoming_adjoint_subset_streamed(
 
 def _scatter_outgoing_adjoint_subset_streamed(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_by_parent: dict[int, CuPyMLFMMTransferData],
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
@@ -4068,7 +3369,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
 
 def _apply_same_level_far_adjoint_streamed_chunk_group(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_by_parent: dict[int, CuPyMLFMMTransferData],
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
@@ -4151,22 +3452,19 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
         incoming_adjoint = None
 
 
-def _apply_multilevel_far_adjoint_streamed(
-    prepared: CuPyMLFMMPreparedData,
+def _apply_sampled_far_adjoint(
+    hierarchy: CuPyMLFMMSampledData,
     x_states: Any,
     *,
     leaf_chunk_leaves: int | None,
     streamed_far_chunk_bytes_budget: int,
     streamed_far_frontier_bytes_budget: int,
-    workspace: CuPyMLFMMMultilevelWorkspace | None,
+    workspace: CuPyMLFMMFarWorkspace | None,
     cupy: Any,
     stream_stats: dict[str, object] | None,
 ) -> Any:
-    """Apply multilevel far adjoint with a bounded reverse source frontier."""
+    """Apply the sampled far adjoint with a bounded reverse source frontier."""
 
-    multilevel = prepared.multilevel
-    if multilevel is None:
-        raise RuntimeError("Internal CuPy MLFMM error: missing multilevel prepared data.")
     n_particles, nm, nrhs = (int(v) for v in x_states.shape)
     y_far = (
         workspace.y_states
@@ -4174,19 +3472,11 @@ def _apply_multilevel_far_adjoint_streamed(
         else cupy.zeros((n_particles, int(nm), int(nrhs)), dtype=cupy.complex128)
     )
     y_far.fill(0)
-    levels = multilevel.levels
-    transfer_by_parent: dict[int, CuPyMLFMMTransferData] = {}
-    for transfer in multilevel.transfers:
-        parent_level = int(transfer.parent_level)
-        if parent_level in transfer_by_parent:
-            raise RuntimeError(
-                "Internal CuPy MLFMM error: duplicate multilevel transfer parent level "
-                f"{parent_level}."
-            )
-        transfer_by_parent[parent_level] = transfer
+    levels = hierarchy.levels
+    transfer_by_parent = hierarchy.transfers
 
-    leaf_level = int(multilevel.leaf_level)
-    for level_idx in range(int(multilevel.leaf_level), int(multilevel.hf_start_level) - 1, -1):
+    leaf_level = int(hierarchy.leaf_level)
+    for level_idx in range(int(hierarchy.leaf_level), int(hierarchy.hf_start_level) - 1, -1):
         level = levels[level_idx]
         if not level.far_offset_batches:
             continue
@@ -4250,8 +3540,8 @@ def _apply_multilevel_far_adjoint_streamed(
             _apply_same_level_far_adjoint_streamed_chunk_group(
                 levels=levels,
                 transfer_by_parent=transfer_by_parent,
-                leaf_groups=multilevel.leaf_groups,
-                leaf_boundary=multilevel.boundary,
+                leaf_groups=hierarchy.leaf_groups,
+                leaf_boundary=hierarchy.boundary,
                 leaf_chunk_leaves=leaf_chunk_leaves,
                 streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
                 level_idx=int(level_idx),
@@ -4269,8 +3559,8 @@ def _apply_multilevel_far_adjoint_streamed(
                 _scatter_outgoing_adjoint_subset_streamed(
                     levels=levels,
                     transfer_by_parent=transfer_by_parent,
-                    leaf_groups=multilevel.leaf_groups,
-                    leaf_boundary=multilevel.boundary,
+                    leaf_groups=hierarchy.leaf_groups,
+                    leaf_boundary=hierarchy.boundary,
                     leaf_chunk_leaves=leaf_chunk_leaves,
                     streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
                     outgoing_bytes_in_flight=0,
@@ -4291,9 +3581,9 @@ def _apply_multilevel_far_adjoint_streamed(
     return y_far
 
 
-def _apply_multilevel_frontier_streamed(
+def _stream_incoming_frontier(
     *,
-    levels: tuple[CuPyMLFMMLevelData, ...],
+    levels: dict[int, CuPyMLFMMLevelData],
     transfer_by_parent: dict[int, CuPyMLFMMTransferData],
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
@@ -4312,7 +3602,7 @@ def _apply_multilevel_frontier_streamed(
     receive: Callable[[Any, Any], None] | None = None,
     frontier_ranges: tuple[range, ...] | None = None,
 ) -> None:
-    """Apply one streamed multilevel frontier window recursively."""
+    """Apply one incoming frontier window recursively."""
 
     if not frontier_chunks:
         return
@@ -4381,7 +3671,7 @@ def _apply_multilevel_frontier_streamed(
     transfer_down = transfer_by_parent.get(int(level_idx))
     if transfer_down is None:
         raise RuntimeError(
-            "Internal CuPy MLFMM error: missing multilevel transfer for streamed parent level "
+            "Internal CuPy MLFMM error: missing transfer for streamed parent level "
             f"{int(level_idx)}."
         )
     child_level = int(transfer_down.child_level)
@@ -4429,7 +3719,7 @@ def _apply_multilevel_frontier_streamed(
                 )
             child_boxes = int(child_chunk_ids.shape[0])
             if child_frontier and child_frontier_boxes + child_boxes > child_frontier_box_cap:
-                _apply_multilevel_frontier_streamed(
+                _stream_incoming_frontier(
                     levels=levels,
                     transfer_by_parent=transfer_by_parent,
                     leaf_groups=leaf_groups,
@@ -4470,7 +3760,7 @@ def _apply_multilevel_frontier_streamed(
 
     if not child_frontier:
         return
-    _apply_multilevel_frontier_streamed(
+    _stream_incoming_frontier(
         levels=levels,
         transfer_by_parent=transfer_by_parent,
         leaf_groups=leaf_groups,
@@ -4491,23 +3781,20 @@ def _apply_multilevel_frontier_streamed(
     )
 
 
-def _apply_multilevel_far(
-    prepared: CuPyMLFMMPreparedData,
+def _apply_sampled_far(
+    hierarchy: CuPyMLFMMSampledData,
     x_states: Any,
     *,
     leaf_chunk_leaves: int | None,
     streamed_far_chunk_bytes_budget: int,
     streamed_far_frontier_bytes_budget: int,
-    workspace: CuPyMLFMMMultilevelWorkspace | None,
+    workspace: CuPyMLFMMFarWorkspace | None,
     cupy: Any,
     stream_stats: dict[str, object] | None,
     receive: Callable[[Any, Any], None] | None = None,
 ) -> Any:
-    """Apply multilevel far interactions by streaming selected destination frontiers."""
+    """Apply sampled far interactions by streaming selected destination frontiers."""
 
-    multilevel = prepared.multilevel
-    if multilevel is None:
-        raise RuntimeError("Internal CuPy MLFMM error: missing multilevel prepared data.")
     n_particles, nm, nrhs = (int(v) for v in x_states.shape)
     y_far = (
         None
@@ -4521,18 +3808,10 @@ def _apply_multilevel_far(
     if y_far is not None:
         y_far.fill(0)
     _record_stream_pool_peak(cupy, stream_stats)
-    levels = multilevel.levels
-    transfer_by_parent: dict[int, CuPyMLFMMTransferData] = {}
-    for transfer in multilevel.transfers:
-        parent_level = int(transfer.parent_level)
-        if parent_level in transfer_by_parent:
-            raise RuntimeError(
-                "Internal CuPy MLFMM error: duplicate multilevel transfer parent level "
-                f"{parent_level}."
-            )
-        transfer_by_parent[parent_level] = transfer
-    hf_start = int(multilevel.hf_start_level)
-    leaf_level = int(multilevel.leaf_level)
+    levels = hierarchy.levels
+    transfer_by_parent = hierarchy.transfers
+    hf_start = int(hierarchy.hf_start_level)
+    leaf_level = int(hierarchy.leaf_level)
     start_level = levels[hf_start]
     top_chunk_box_cap = _level_chunk_box_cap(
         level=start_level,
@@ -4561,11 +3840,11 @@ def _apply_multilevel_far(
         nrhs=int(nrhs),
         cupy=cupy,
     ):
-        _apply_multilevel_frontier_streamed(
+        _stream_incoming_frontier(
             levels=levels,
             transfer_by_parent=transfer_by_parent,
-            leaf_groups=multilevel.leaf_groups,
-            leaf_boundary=multilevel.boundary,
+            leaf_groups=hierarchy.leaf_groups,
+            leaf_boundary=hierarchy.boundary,
             leaf_chunk_leaves=leaf_chunk_leaves,
             streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
             streamed_far_frontier_bytes_budget=int(streamed_far_frontier_bytes_budget),
@@ -4594,7 +3873,7 @@ def _device_array_nbytes(arr: Any) -> int:
 
 @dataclass(frozen=True)
 class _StreamedFarMemoryPlan:
-    """Resolved transient-memory plan for one streamed multilevel apply."""
+    """Resolved transient-memory plan for one streamed sampled action."""
 
     device_limit_bytes: int
     active_used_bytes_before_far: int
@@ -4702,7 +3981,7 @@ def _streamed_far_memory_plan(
 
 
 def _largest_streamed_directional_allocation_bytes(
-    multilevel: CuPyMLFMMMultilevelData,
+    hierarchy: CuPyMLFMMSampledData,
     *,
     nrhs: int,
     source_outgoing_bytes_budget: int,
@@ -4710,8 +3989,8 @@ def _largest_streamed_directional_allocation_bytes(
     """Return the largest individual directional or transfer allocation."""
 
     largest = 0
-    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
-        level = multilevel.levels[level_idx]
+    for level_idx in range(int(hierarchy.hf_start_level), int(hierarchy.leaf_level) + 1):
+        level = hierarchy.levels[level_idx]
         box_cap = min(
             int(level.n_boxes),
             _level_chunk_box_cap(
@@ -4730,7 +4009,7 @@ def _largest_streamed_directional_allocation_bytes(
 def _clip_stream_plan_to_fresh_allocation_headroom(
     plan: _StreamedFarMemoryPlan,
     *,
-    multilevel: CuPyMLFMMMultilevelData,
+    hierarchy: CuPyMLFMMSampledData,
     nrhs: int,
     guaranteed_fresh_allocation_bytes: int,
 ) -> _StreamedFarMemoryPlan:
@@ -4738,7 +4017,7 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
 
     fresh_bytes = max(0, int(guaranteed_fresh_allocation_bytes))
     largest = _largest_streamed_directional_allocation_bytes(
-        multilevel,
+        hierarchy,
         nrhs=int(nrhs),
         source_outgoing_bytes_budget=int(plan.source_outgoing_bytes_budget),
     )
@@ -4747,9 +4026,9 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
     if largest > fresh_bytes:
         minimum_fresh_bytes = max(
             _level_single_allocation_bytes_per_box(
-                level=multilevel.levels[level_idx], nrhs=int(nrhs)
+                level=hierarchy.levels[level_idx], nrhs=int(nrhs)
             )
-            for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1)
+            for level_idx in range(int(hierarchy.hf_start_level), int(hierarchy.leaf_level) + 1)
         )
         if fresh_bytes < int(minimum_fresh_bytes):
             raise MemoryError(
@@ -4758,8 +4037,8 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
                 "smaller problem/box order."
             )
         safe_budgets = []
-        for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
-            level = multilevel.levels[level_idx]
+        for level_idx in range(int(hierarchy.hf_start_level), int(hierarchy.leaf_level) + 1):
+            level = hierarchy.levels[level_idx]
             allocation_bytes = _level_single_allocation_bytes_per_box(level=level, nrhs=int(nrhs))
             allocation_box_cap = max(1, int(fresh_bytes) // max(1, int(allocation_bytes)))
             safe_budgets.append(
@@ -4768,7 +4047,7 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
         source_budget = min(int(source_budget), min(safe_budgets))
         fragmentation_clipped = source_budget < int(plan.source_outgoing_bytes_budget)
         largest = _largest_streamed_directional_allocation_bytes(
-            multilevel,
+            hierarchy,
             nrhs=int(nrhs),
             source_outgoing_bytes_budget=int(source_budget),
         )
@@ -4796,7 +4075,7 @@ def _clip_stream_plan_to_fresh_allocation_headroom(
 def _resolve_streamed_far_memory_plan(
     cupy: Any,
     *,
-    multilevel: CuPyMLFMMMultilevelData,
+    hierarchy: CuPyMLFMMSampledData,
     nrhs: int,
     explicit_source_budget: int | None,
     hf_start_incoming_bytes: int,
@@ -4814,7 +4093,7 @@ def _resolve_streamed_far_memory_plan(
         full_level_incoming_bytes=int(full_level_incoming_bytes),
     )
     largest_allocation = _largest_streamed_directional_allocation_bytes(
-        multilevel,
+        hierarchy,
         nrhs=int(nrhs),
         source_outgoing_bytes_budget=int(plan.source_outgoing_bytes_budget),
     )
@@ -4850,17 +4129,17 @@ def _resolve_streamed_far_memory_plan(
         )
     plan = _clip_stream_plan_to_fresh_allocation_headroom(
         plan,
-        multilevel=multilevel,
+        hierarchy=hierarchy,
         nrhs=int(nrhs),
         guaranteed_fresh_allocation_bytes=int(snapshot.guaranteed_fresh_allocation_bytes),
     )
     return snapshot, plan
 
 
-def _resolve_multilevel_stream_runtime_plan(
+def _resolve_sampled_stream_plan(
     cupy: Any,
     *,
-    multilevel: CuPyMLFMMMultilevelData,
+    hierarchy: CuPyMLFMMSampledData,
     nrhs: int,
     explicit_source_budget: int | None,
     adjoint: bool = False,
@@ -4873,16 +4152,16 @@ def _resolve_multilevel_stream_runtime_plan(
     """
 
     n_rhs = int(nrhs)
-    full_level_live_bytes = _multilevel_stream_full_level_live_bytes_theoretical(
-        multilevel,
+    full_level_live_bytes = _sampled_full_level_live_bytes(
+        hierarchy,
         nrhs=n_rhs,
     )
-    full_level_incoming_bytes = _multilevel_stream_full_level_incoming_bytes_theoretical(
-        multilevel,
+    full_level_incoming_bytes = _sampled_full_level_incoming_bytes(
+        hierarchy,
         nrhs=n_rhs,
     )
-    hf_start_level = multilevel.levels[int(multilevel.hf_start_level)]
-    leaf = multilevel.levels[int(multilevel.leaf_level)]
+    hf_start_level = hierarchy.levels[int(hierarchy.hf_start_level)]
+    leaf = hierarchy.levels[int(hierarchy.leaf_level)]
     hf_start_incoming_bytes = (
         int(hf_start_level.n_boxes)
         * _SAMPLED_DIRECTIONAL_CHANNELS
@@ -4892,7 +4171,7 @@ def _resolve_multilevel_stream_runtime_plan(
     )
     snapshot, plan = _resolve_streamed_far_memory_plan(
         cupy,
-        multilevel=multilevel,
+        hierarchy=hierarchy,
         nrhs=n_rhs,
         explicit_source_budget=explicit_source_budget,
         hf_start_incoming_bytes=int(hf_start_incoming_bytes),
@@ -4909,9 +4188,9 @@ def _resolve_multilevel_stream_runtime_plan(
             )
             if adjoint
             else _forward_frontier_box_cap(
-                levels=multilevel.levels,
-                level_idx=int(multilevel.hf_start_level),
-                leaf_level=int(multilevel.leaf_level),
+                levels=hierarchy.levels,
+                level_idx=int(hierarchy.hf_start_level),
+                leaf_level=int(hierarchy.leaf_level),
                 nrhs=n_rhs,
                 bytes_budget=int(plan.frontier_bytes_budget),
             )
@@ -4928,16 +4207,16 @@ def _resolve_multilevel_stream_runtime_plan(
     return snapshot, plan, int(chunk_box_cap), int(frontier_box_cap)
 
 
-def _multilevel_stream_full_level_incoming_bytes_theoretical(
-    multilevel: CuPyMLFMMMultilevelData,
+def _sampled_full_level_incoming_bytes(
+    hierarchy: CuPyMLFMMSampledData,
     *,
     nrhs: int,
 ) -> int:
     """Return bytes needed to keep one full sampled incoming level resident."""
 
     peak = 0
-    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
-        level = multilevel.levels[level_idx]
+    for level_idx in range(int(hierarchy.hf_start_level), int(hierarchy.leaf_level) + 1):
+        level = hierarchy.levels[level_idx]
         incoming_bytes = (
             int(level.n_boxes)
             * _SAMPLED_DIRECTIONAL_CHANNELS
@@ -4949,16 +4228,16 @@ def _multilevel_stream_full_level_incoming_bytes_theoretical(
     return int(peak)
 
 
-def _multilevel_stream_full_level_live_bytes_theoretical(
-    multilevel: CuPyMLFMMMultilevelData,
+def _sampled_full_level_live_bytes(
+    hierarchy: CuPyMLFMMSampledData,
     *,
     nrhs: int,
 ) -> int:
     """Return bytes needed to stream one full sampled level as a single chunk."""
 
     peak = 0
-    for level_idx in range(int(multilevel.hf_start_level), int(multilevel.leaf_level) + 1):
-        level = multilevel.levels[level_idx]
+    for level_idx in range(int(hierarchy.hf_start_level), int(hierarchy.leaf_level) + 1):
+        level = hierarchy.levels[level_idx]
         live_bytes = int(level.n_boxes) * _level_chunk_bytes_per_box(level=level, nrhs=int(nrhs))
         peak = max(int(peak), int(live_bytes))
     return int(peak)
@@ -4968,8 +4247,8 @@ def _multilevel_stream_full_level_live_bytes_theoretical(
 class CuPyMLFMMCouplingOperator:
     """Device repeated actions for a canonical host-built MLFMM plan.
 
-    Particle boundaries are direct angular contractions. Depth two retains
-    its two angular states; deeper hierarchies stream bounded frontiers.
+    Particle boundaries are direct angular contractions. All sampled depths
+    stream bounded frontiers, including depth two with no transfer edges.
     Exact-near work uses near_dtype, while angular work accumulates in
     complex128. Returned arrays never expose reusable workspace storage.
     """
@@ -5006,12 +4285,9 @@ class CuPyMLFMMCouplingOperator:
     _near_workspace_cache: dict[CuPyMLFMMNearWorkspaceKey, CuPyMLFMMNearWorkspace] = field(
         default_factory=dict, init=False, repr=False
     )
-    _single_level_workspace_cache: dict[
-        CuPyMLFMMSingleLevelWorkspaceKey, CuPyMLFMMSingleLevelWorkspace
-    ] = field(default_factory=dict, init=False, repr=False)
-    _multilevel_workspace_cache: dict[
-        CuPyMLFMMMultilevelWorkspaceKey, CuPyMLFMMMultilevelWorkspace
-    ] = field(default_factory=dict, init=False, repr=False)
+    _far_workspace_cache: dict[CuPyMLFMMFarWorkspaceKey, CuPyMLFMMFarWorkspace] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def lmax(self) -> int:
@@ -5040,60 +4316,35 @@ class CuPyMLFMMCouplingOperator:
 
     def hierarchy_diagnostics(self) -> dict[str, object]:
         """Report sampled translation orders and angular grids."""
-        data = self.prepared_data
-        if data.single_level is not None:
-            single = data.single_level
-            rows = [
-                {
-                    "level": 2,
-                    "n_boxes": single.n_leaves,
-                    "translator_order": single.translator_order,
-                    "grid_order": single.boundary.grid.order,
-                    "n_directions": single.boundary.grid.n_directions,
-                    "far_offset_count": len(single.far_offset_batches),
-                }
-            ]
-            extra: dict[str, object] = {
-                "source_order": single.source_order,
-                "leaf_level": 2,
-                "hf_start_level": 2,
-                "transfer_edges": [],
+        hierarchy = self.prepared_data.hierarchy
+        rows = [
+            {
+                "level": level.level,
+                "n_boxes": level.n_boxes,
+                "translator_order": level.translator_order,
+                "grid_order": level.grid.order,
+                "n_directions": level.grid.n_directions,
+                "far_offset_count": len(level.far_offset_batches),
+                "transfer_scratch_directions": level.transfer_scratch_directions,
             }
-        else:
-            multi = data.multilevel
-            if multi is None:
-                raise RuntimeError("Prepared MLFMM data has no sampled hierarchy.")
-            rows = [
-                {
-                    "level": level.level,
-                    "n_boxes": level.n_boxes,
-                    "translator_order": level.translator_order,
-                    "grid_order": level.grid.order,
-                    "n_directions": level.grid.n_directions,
-                    "far_offset_count": len(level.far_offset_batches),
-                    "transfer_scratch_directions": level.transfer_scratch_directions,
-                }
-                for level in multi.levels
-            ]
-            extra = {
-                "source_order": multi.source_order,
-                "leaf_level": multi.leaf_level,
-                "hf_start_level": multi.hf_start_level,
-                "transfer_edges": [
-                    {
-                        "child_level": transfer.child_level,
-                        "parent_level": transfer.parent_level,
-                        "map_bytes": transfer.map_bytes,
-                        "scratch_directions": max(
-                            transfer.map_up.scratch_size, transfer.map_down.scratch_size
-                        ),
-                    }
-                    for transfer in multi.transfers
-                ],
-            }
+            for level in hierarchy.levels.values()
+        ]
         return {
-            "stage": data.stage,
-            **extra,
+            "stage": self.prepared_data.stage,
+            "source_order": hierarchy.source_order,
+            "leaf_level": hierarchy.leaf_level,
+            "hf_start_level": hierarchy.hf_start_level,
+            "transfer_edges": [
+                {
+                    "child_level": transfer.child_level,
+                    "parent_level": transfer.parent_level,
+                    "map_bytes": transfer.map_bytes,
+                    "scratch_directions": max(
+                        transfer.map_up.scratch_size, transfer.map_down.scratch_size
+                    ),
+                }
+                for transfer in hierarchy.transfers.values()
+            ],
             "levels": {
                 "n_levels": len(rows),
                 "levels": rows,
@@ -5110,18 +4361,10 @@ class CuPyMLFMMCouplingOperator:
         near_bytes = sum(
             _device_array_nbytes(ws.y_states) for ws in self._near_workspace_cache.values()
         )
-        single_bytes = sum(
-            _device_array_nbytes(ws.outgoing)
-            + _device_array_nbytes(ws.incoming)
-            + _device_array_nbytes(ws.y_states)
-            for ws in self._single_level_workspace_cache.values()
+        far_bytes = sum(
+            _device_array_nbytes(ws.y_states) for ws in self._far_workspace_cache.values()
         )
-        multi_bytes = sum(
-            _device_array_nbytes(ws.y_states) for ws in self._multilevel_workspace_cache.values()
-        )
-        stage = self.prepared_data.single_level or self.prepared_data.multilevel
-        if stage is None:
-            raise RuntimeError("Prepared MLFMM data has no sampled hierarchy.")
+        stage = self.prepared_data.hierarchy
         boundary_bytes = _device_array_nbytes(stage.boundary.basis) + _device_array_nbytes(
             stage.boundary.directions
         )
@@ -5131,37 +4374,35 @@ class CuPyMLFMMCouplingOperator:
             + _device_array_nbytes(group.pair_deltas)
             for group in stage.leaf_groups
         )
-        streaming = None
-        if self.prepared_data.multilevel is not None:
-            plan = self._last_stream_memory_plan
-            snapshot = self._last_allocator_snapshot_before_stream_plan
-            chunks = _leaf_chunk_summary(
-                leaf_groups=stage.leaf_groups,
-                leaf_chunk_leaves=self.host_cache_policy.leaf_chunk_leaves,
-            )
-            streaming = {
-                "execution_mode": "streamed_chunk_local",
-                "collect_stream_stats": self.host_cache_policy.collect_stream_stats,
-                "memory_plan": None
-                if plan is None
-                else {item.name: getattr(plan, item.name) for item in fields(plan)},
-                "allocator_before_plan": None
-                if snapshot is None
-                else {item.name: getattr(snapshot, item.name) for item in fields(snapshot)},
-                "resolved_streamed_far_chunk_box_cap": self._last_resolved_streamed_far_chunk_box_cap,
-                "resolved_streamed_far_frontier_box_cap": self._last_resolved_streamed_far_frontier_box_cap,
-                "resolved_streamed_far_chunk_bytes_budget": self._last_resolved_streamed_far_chunk_bytes_budget,
-                "resolved_streamed_far_frontier_bytes_budget": self._last_resolved_streamed_far_frontier_bytes_budget,
-                "resolved_leaf_chunk_leaves_by_occupancy": None
-                if chunks is None
-                else chunks["by_occupancy"],
-                "last_apply_stats": None
-                if self._last_stream_stats is None
-                else dict(self._last_stream_stats),
-                "last_apply_timing_seconds": None
-                if self._last_apply_timing_seconds is None
-                else dict(self._last_apply_timing_seconds),
-            }
+        plan = self._last_stream_memory_plan
+        snapshot = self._last_allocator_snapshot_before_stream_plan
+        chunks = _leaf_chunk_summary(
+            leaf_groups=stage.leaf_groups,
+            leaf_chunk_leaves=self.host_cache_policy.leaf_chunk_leaves,
+        )
+        streaming = {
+            "execution_mode": "streamed_chunk_local",
+            "collect_stream_stats": self.host_cache_policy.collect_stream_stats,
+            "memory_plan": None
+            if plan is None
+            else {item.name: getattr(plan, item.name) for item in fields(plan)},
+            "allocator_before_plan": None
+            if snapshot is None
+            else {item.name: getattr(snapshot, item.name) for item in fields(snapshot)},
+            "resolved_streamed_far_chunk_box_cap": self._last_resolved_streamed_far_chunk_box_cap,
+            "resolved_streamed_far_frontier_box_cap": self._last_resolved_streamed_far_frontier_box_cap,
+            "resolved_streamed_far_chunk_bytes_budget": self._last_resolved_streamed_far_chunk_bytes_budget,
+            "resolved_streamed_far_frontier_bytes_budget": self._last_resolved_streamed_far_frontier_bytes_budget,
+            "resolved_leaf_chunk_leaves_by_occupancy": None
+            if chunks is None
+            else chunks["by_occupancy"],
+            "last_apply_stats": None
+            if self._last_stream_stats is None
+            else dict(self._last_stream_stats),
+            "last_apply_timing_seconds": None
+            if self._last_apply_timing_seconds is None
+            else dict(self._last_apply_timing_seconds),
+        }
         return {
             "host_cache_retention": self.host_cache_policy.host_cache_retention,
             "host_cache_retained": self.host_cache is not None,
@@ -5189,16 +4430,14 @@ class CuPyMLFMMCouplingOperator:
             },
             "workspace_cache_entries": {
                 "near": len(self._near_workspace_cache),
-                "single_level": len(self._single_level_workspace_cache),
-                "multilevel": len(self._multilevel_workspace_cache),
+                "far": len(self._far_workspace_cache),
             },
             "workspace_bytes": {
                 "near_total_bytes": near_bytes,
-                "single_level_total_bytes": single_bytes,
-                "multilevel_total_bytes": multi_bytes,
-                "total_bytes": near_bytes + single_bytes + multi_bytes,
+                "far_total_bytes": far_bytes,
+                "total_bytes": near_bytes + far_bytes,
             },
-            "multilevel_streaming": streaming,
+            "sampled_streaming": streaming,
         }
 
     def _apply(self, x: Any, *, adjoint: bool) -> Any:
@@ -5257,66 +4496,41 @@ class CuPyMLFMMCouplingOperator:
         near_seconds = elapsed(near_started)
         stats: dict[str, object] | None = None
         setup_started = start_timer()
-        if self.prepared_data.stage == "single_level":
-            single_ws = _ensure_single_level_workspace(
-                self.prepared_data,
-                n_particles=n_particles,
-                nm=nm,
-                nrhs=nrhs,
-                cache=self._single_level_workspace_cache,
-                cupy=cupy,
-            )
-            setup_seconds += elapsed(setup_started)
-            far_started = start_timer()
-            far = _apply_single_level_far(
-                self.prepared_data,
-                states,
-                leaf_chunk_leaves=self.host_cache_policy.leaf_chunk_leaves,
-                workspace=single_ws,
-                cupy=cupy,
-                adjoint=adjoint,
-            )
-        elif self.prepared_data.stage == "multilevel":
-            multi = self.prepared_data.multilevel
-            if multi is None:
-                raise RuntimeError("Missing multilevel prepared data.")
-            multi_ws = _ensure_multilevel_workspace(
-                self.prepared_data,
-                n_particles=n_particles,
-                nm=nm,
-                nrhs=nrhs,
-                cache=self._multilevel_workspace_cache,
-                cupy=cupy,
-            )
-            snapshot, plan, chunk_cap, frontier_cap = _resolve_multilevel_stream_runtime_plan(
-                cupy,
-                multilevel=multi,
-                nrhs=nrhs,
-                explicit_source_budget=self.host_cache_policy.streamed_far_chunk_bytes_budget,
-                adjoint=adjoint,
-            )
-            self._last_stream_memory_plan = plan
-            self._last_allocator_snapshot_before_stream_plan = snapshot
-            self._last_resolved_streamed_far_chunk_box_cap = chunk_cap
-            self._last_resolved_streamed_far_frontier_box_cap = frontier_cap
-            self._last_resolved_streamed_far_chunk_bytes_budget = plan.source_outgoing_bytes_budget
-            self._last_resolved_streamed_far_frontier_bytes_budget = plan.frontier_bytes_budget
-            stats = {"action": "adjoint" if adjoint else "forward"} if collect else None
-            setup_seconds += elapsed(setup_started)
-            far_started = start_timer()
-            action = _apply_multilevel_far_adjoint_streamed if adjoint else _apply_multilevel_far
-            far = action(
-                self.prepared_data,
-                states,
-                leaf_chunk_leaves=self.host_cache_policy.leaf_chunk_leaves,
-                streamed_far_chunk_bytes_budget=plan.source_outgoing_bytes_budget,
-                streamed_far_frontier_bytes_budget=plan.frontier_bytes_budget,
-                workspace=multi_ws,
-                cupy=cupy,
-                stream_stats=stats,
-            )
-        else:
-            raise RuntimeError(f"Unsupported CuPy MLFMM stage {self.prepared_data.stage!r}.")
+        hierarchy = self.prepared_data.hierarchy
+        far_ws = _ensure_far_workspace(
+            n_particles=n_particles,
+            nm=nm,
+            nrhs=nrhs,
+            cache=self._far_workspace_cache,
+            cupy=cupy,
+        )
+        snapshot, plan, chunk_cap, frontier_cap = _resolve_sampled_stream_plan(
+            cupy,
+            hierarchy=hierarchy,
+            nrhs=nrhs,
+            explicit_source_budget=self.host_cache_policy.streamed_far_chunk_bytes_budget,
+            adjoint=adjoint,
+        )
+        self._last_stream_memory_plan = plan
+        self._last_allocator_snapshot_before_stream_plan = snapshot
+        self._last_resolved_streamed_far_chunk_box_cap = chunk_cap
+        self._last_resolved_streamed_far_frontier_box_cap = frontier_cap
+        self._last_resolved_streamed_far_chunk_bytes_budget = plan.source_outgoing_bytes_budget
+        self._last_resolved_streamed_far_frontier_bytes_budget = plan.frontier_bytes_budget
+        stats = {"action": "adjoint" if adjoint else "forward"} if collect else None
+        setup_seconds += elapsed(setup_started)
+        far_started = start_timer()
+        action = _apply_sampled_far_adjoint if adjoint else _apply_sampled_far
+        far = action(
+            hierarchy,
+            states,
+            leaf_chunk_leaves=self.host_cache_policy.leaf_chunk_leaves,
+            streamed_far_chunk_bytes_budget=plan.source_outgoing_bytes_budget,
+            streamed_far_frontier_bytes_budget=plan.frontier_bytes_budget,
+            workspace=far_ws,
+            cupy=cupy,
+            stream_stats=stats,
+        )
         far_seconds = elapsed(far_started)
         if stats is not None:
             stats.pop("_internal_same_level_source_union_history", None)
@@ -5386,6 +4600,21 @@ def build_mlfmm_cupy_host_cache(
     return _build_mlfmm_cupy_host_cache(coupling)
 
 
+def prepare_mlfmm_cupy_hierarchy(hierarchy: MLFMMSampledHierarchy) -> CuPyMLFMMSampledData:
+    """Upload sampled propagation and leaf emission from a source hierarchy."""
+    cupy, _ = import_cupy()
+    offsets, indices = _pack_index_lists(
+        [leaf.particle_indices for leaf in hierarchy.partition.leaves],
+        n_particles=len(hierarchy.positions),
+    )
+    return _upload_sampled_hierarchy(
+        _build_host_sampled_hierarchy(hierarchy),
+        CuPyMLFMMPartitionData(offsets, indices),
+        k=hierarchy.k,
+        cupy=cupy,
+    )
+
+
 def prepare_mlfmm_cupy_data(
     source: MLFMMCouplingOperator | CuPyMLFMMHostCacheData,
 ) -> CuPyMLFMMPreparedData:
@@ -5417,14 +4646,10 @@ def prepare_mlfmm_cupy_data(
             "CuPy MLFMM preparation supports only complex64/complex128 near dtypes. "
             f"Got {near_dtype!r}."
         )
-    stage = str(host_cache.stage)
-    _validate_sampled_stage(
-        stage, single_level=host_cache.single_level, multilevel=host_cache.multilevel
-    )
-    sampled = (
-        host_cache.single_level if host_cache.single_level is not None else host_cache.multilevel
-    )
-    assert sampled is not None
+    sampled = host_cache.hierarchy
+    stage = select_mlfmm_stage(sampled.leaf_level)
+    if stage == "direct" or stage != host_cache.stage:
+        raise ValueError("MLFMM stage must match the sampled leaf depth.")
     if sampled.source_order != host_cache.lmax:
         raise ValueError("MLFMM sampled source order must match the coupling order.")
 
@@ -5433,26 +4658,9 @@ def prepare_mlfmm_cupy_data(
     near_pairs = _upload_exact_near_pair_data_from_host_cache(
         host_cache, partition=partition_data, cupy=cupy
     )
-    single_level_data: CuPyMLFMMSingleLevelData | None = None
-    multilevel_data: CuPyMLFMMMultilevelData | None = None
-    if stage == "single_level":
-        assert host_cache.single_level is not None
-        single_level_data = _upload_single_level(
-            host_cache.single_level, partition_data, k=host_cache.k, cupy=cupy
-        )
-    else:
-        assert host_cache.multilevel is not None
-        multilevel_data = _upload_multilevel(
-            host_cache.multilevel, partition_data, k=host_cache.k, cupy=cupy
-        )
-
     return CuPyMLFMMPreparedData(
-        lmax=int(host_cache.lmax),
-        k=complex(host_cache.k),
-        stage=stage,
         near_pairs=near_pairs,
-        single_level=single_level_data,
-        multilevel=multilevel_data,
+        hierarchy=_upload_sampled_hierarchy(sampled, partition_data, k=host_cache.k, cupy=cupy),
     )
 
 
@@ -5462,11 +4670,10 @@ __all__ = [
     "CuPyMLFMMHostCacheData",
     "CuPyMLFMMHostCachePolicy",
     "CuPyMLFMMLevelData",
-    "CuPyMLFMMMultilevelData",
     "CuPyMLFMMNearPairData",
     "CuPyMLFMMPartitionData",
     "CuPyMLFMMPreparedData",
-    "CuPyMLFMMSingleLevelData",
+    "CuPyMLFMMSampledData",
     "CuPyMLFMMTransferData",
     "build_mlfmm_cupy_host_cache",
     "prepare_mlfmm_cupy_coupling",

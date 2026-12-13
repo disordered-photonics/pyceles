@@ -149,11 +149,11 @@ def test_prepare_matvec_accepts_numpy_mlfmm_complex64_operator_dtype() -> None:
     coupling = prepared.coupling
     assert coupling.dtype == np.dtype(np.complex64)
     assert coupling.near_dtype == np.dtype(np.complex64)
-    assert coupling.single_level is not None
-    assert coupling.single_level.particle_basis.dtype == np.dtype(np.complex128)
+    assert tuple(coupling.hierarchy.levels) == (2,)
+    assert coupling.hierarchy.particle_basis.dtype == np.dtype(np.complex128)
     assert all(
         diagonal.dtype == np.dtype(np.complex128)
-        for diagonal in coupling.single_level.offset_diagonals.values()
+        for diagonal in coupling.hierarchy.levels[2].offset_diagonals.values()
     )
 
 
@@ -176,18 +176,11 @@ def test_prepare_matvec_mlfmm_internal_arrays_stay_complex128(
     assert coupling.dtype == np.dtype(np.complex128)
     assert coupling.radial_lut.dtype == np.dtype(np.complex128)
 
-    if coupling.single_level is not None:
-        data = coupling.single_level
-        assert data.particle_basis.dtype == np.dtype(np.complex128)
-        assert data.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)
-        assert next(iter(data.offset_diagonals.values())).dtype == np.dtype(np.complex128)
-
-    if coupling.multilevel is not None:
-        multi = coupling.multilevel
-        assert multi.particle_basis.dtype == np.dtype(np.complex128)
-        assert multi.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)
-        leaf = multi.levels[multi.leaf_level]
-        assert next(iter(leaf.offset_diagonals.values())).dtype == np.dtype(np.complex128)
+    hierarchy = coupling.hierarchy
+    assert hierarchy.particle_basis.dtype == np.dtype(np.complex128)
+    assert hierarchy.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)
+    leaf = hierarchy.levels[hierarchy.leaf_level]
+    assert next(iter(leaf.offset_diagonals.values())).dtype == np.dtype(np.complex128)
 
 
 def test_prepare_matvec_mlfmm_complex64_keeps_far_internal_complex128() -> None:
@@ -215,6 +208,5 @@ def test_prepare_matvec_mlfmm_complex64_keeps_far_internal_complex128() -> None:
     assert coupling.near_dtype == np.dtype(np.complex64)
     assert coupling.radial_lut.dtype == np.dtype(np.complex128)
 
-    assert coupling.multilevel is not None
-    assert coupling.multilevel.particle_basis.dtype == np.dtype(np.complex128)
-    assert coupling.multilevel.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)
+    assert coupling.hierarchy.particle_basis.dtype == np.dtype(np.complex128)
+    assert coupling.hierarchy.leaf_groups[0].pair_deltas.dtype == np.dtype(np.float64)

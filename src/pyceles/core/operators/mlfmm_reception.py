@@ -3,39 +3,61 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import cached_property
 
 import numpy as np
 import numpy.typing as npt
 
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles.core.indexing import n_modes
-from pyceles.core.translation import RadialLUT, translation_ab5_table, translation_block_rect
+from pyceles.core.translation import RadialLUT, translation_block_rect
 
 from .mlfmm import (
-    MLFMMCouplingOperator,
-    MLFMMSingleLevelOperators,
+    MLFMMSampledHierarchy,
     _sampled_incoming_directions,
 )
 from .mlfmm_directional import receive_particle_directions, sampled_particle_basis
 from .mlfmm_partition import leaf_reception_schedule
+from .mlfmm_radial import make_near_radial_lut
 from .radial_policy import NativeRadialInterval
 from .reception import ReceivingCallback, _receiving_targets
 
 
-def _near_reception_radial_lut(
-    coupling: MLFMMCouplingOperator,
-    lmax_out: int,
-    *,
-    dtype: npt.DTypeLike,
-) -> RadialLUT:
-    """Reuse the coupling grid and derive guarded receiving storage.
+class _MLFMMReceptionGeometry:
+    """Source geometry and near-leaf lookup for selected reception."""
 
-    Extend the degree in double precision only when needed. A narrowed table
-    keeps its own physical guard; it never changes the radial grid or policy.
-    """
-    full_order = max(coupling.lmax, lmax_out)
-    wide = coupling.radial_lut.with_storage(lmax=full_order, dtype=np.complex128)
-    return wide.with_storage(lmax=full_order, dtype=dtype)
+    def __init__(
+        self,
+        hierarchy: MLFMMSampledHierarchy,
+        *,
+        lmax_out: int,
+        lut_dr: float,
+        radial_lut: RadialLUT | None,
+    ) -> None:
+        if lmax_out < 1:
+            raise ValueError("lmax_out must be positive")
+        if not np.isfinite(lut_dr) or lut_dr < 0:
+            raise ValueError("lut_dr must be finite and nonnegative")
+        if radial_lut is not None and radial_lut.k != hierarchy.k:
+            raise ValueError("Radial table wavenumber must match the reception wavenumber.")
+        self.positions = hierarchy.positions
+        self.k = hierarchy.k
+        self.partition = hierarchy.partition
+        self.centres = np.asarray([leaf.center for leaf in self.partition.leaves])
+        self.particle_leaf, self.near_leaves = leaf_reception_schedule(
+            self.partition, n_particles=len(self.positions)
+        )
+        self.max_degree = hierarchy.source_order + lmax_out
+        self.lut_dr = lut_dr
+        self.radial_lut = radial_lut
+
+    def make_radial_lut(self) -> RadialLUT:
+        """Prepare double samples for this receiving order on first near use."""
+        if self.radial_lut is not None:
+            return self.radial_lut.with_storage(max_degree=self.max_degree, dtype=np.complex128)
+        return make_near_radial_lut(
+            self.positions, self.partition, k=self.k, max_degree=self.max_degree, dr=self.lut_dr
+        )
 
 
 class MLFMMRegularReception:
@@ -50,68 +72,61 @@ class MLFMMRegularReception:
 
     def __init__(
         self,
-        coupling: MLFMMCouplingOperator,
+        hierarchy: MLFMMSampledHierarchy,
         *,
         lmax_out: int,
+        compute_dtype: npt.DTypeLike,
         accum_dtype: npt.DTypeLike,
+        lut_dr: float = 0.0,
+        radial_lut: RadialLUT | None = None,
     ) -> None:
-        if lmax_out < 1:
-            raise ValueError("lmax_out must be positive")
-        self.coupling = coupling
+        self._geometry = _MLFMMReceptionGeometry(
+            hierarchy, lmax_out=lmax_out, lut_dr=lut_dr, radial_lut=radial_lut
+        )
         self.lmax_out = lmax_out
-        _, self.accum_dtype = resolve_compute_accum_dtypes(
-            compute_dtype=coupling.near_dtype, accum_dtype=accum_dtype
+        self.compute_dtype, self.accum_dtype = resolve_compute_accum_dtypes(
+            compute_dtype=compute_dtype, accum_dtype=accum_dtype
         )
-        self._operators = coupling.sampled_operators
-        partition = self._operators.partition
-        self._grid = (
-            self._operators.grid
-            if isinstance(self._operators, MLFMMSingleLevelOperators)
-            else self._operators.levels[self._operators.leaf_level].grid
-        )
+        self.hierarchy = hierarchy
+        self._grid = hierarchy.leaf_grid
         self._basis = (
-            self._operators.particle_basis
-            if lmax_out == coupling.lmax
+            hierarchy.particle_basis
+            if lmax_out == hierarchy.source_order
             else sampled_particle_basis(lmax_out, self._grid.order)[1]
         )
-        self._centres = np.asarray([leaf.center for leaf in partition.leaves], dtype=float)
-        self._particle_leaf, self._near_leaves = leaf_reception_schedule(
-            partition, n_particles=len(coupling.positions)
-        )
-        full_order = max(coupling.lmax, lmax_out)
-        self._near_lut = _near_reception_radial_lut(coupling, lmax_out, dtype=np.complex128)
-        self._near_query_domain = NativeRadialInterval.from_lut(
-            self._near_lut.with_storage(lmax=full_order, dtype=coupling.near_dtype)
-        )
-        self._near_ab5 = translation_ab5_table(full_order, dtype=np.complex128)
+
+    @cached_property
+    def _near_radials(self) -> tuple[RadialLUT, NativeRadialInterval]:
+        wide = self._geometry.make_radial_lut()
+        native = wide.with_storage(max_degree=wide.max_degree, dtype=self.compute_dtype)
+        return wide, NativeRadialInterval.from_lut(native)
 
     def _near_rows(
         self, outgoing: np.ndarray, active: np.ndarray, targets: np.ndarray
     ) -> np.ndarray:
-        coupling = self.coupling
-        positions = coupling.positions
+        geometry = self._geometry
+        positions = geometry.positions
         result = np.zeros((len(targets), n_modes(self.lmax_out)), dtype=self.accum_dtype)
-        partition = self._operators.partition
         for row, target in enumerate(targets):
-            leaf_id = self._particle_leaf[target]
-            for source_leaf in self._near_leaves[leaf_id]:
-                for source in partition.leaves[source_leaf].particle_indices:
+            leaf_id = geometry.particle_leaf[target]
+            for source_leaf in geometry.near_leaves[leaf_id]:
+                for source in geometry.partition.leaves[source_leaf].particle_indices:
                     if source == target or not active[source]:
                         continue
                     delta = positions[target] - positions[source]
                     distance = float(np.linalg.norm(delta))
-                    self._near_query_domain.validate(distance, distance, context="MLFMM exact-near")
+                    lut, domain = self._near_radials
+                    domain.validate(distance, distance, context="MLFMM exact-near reception")
                     block = translation_block_rect(
                         self.lmax_out,
-                        coupling.lmax,
-                        coupling.k,
+                        self.hierarchy.source_order,
+                        geometry.k,
                         delta,
-                        ab5=self._near_ab5,
-                        radial_lut=self._near_lut,
+                        radial_lut=lut,
                     )
                     # Match exact-near compute precision before widening the
                     # products to the requested accumulation precision.
-                    block = block.astype(coupling.near_dtype, copy=False).astype(
+                    block = block.astype(self.compute_dtype, copy=False).astype(
                         self.accum_dtype, copy=False
                     )
                     result[row] += block @ outgoing[source]
@@ -121,31 +136,31 @@ class MLFMMRegularReception:
         self, coeffs: np.ndarray, targets: np.ndarray, *, batch_size: int = 128
     ) -> Iterator[tuple[slice, np.ndarray]]:
         """Traverse once, then yield independent selected-row receiving batches."""
-        coupling = self.coupling
-        targets = _receiving_targets(targets, len(coupling.positions), batch_size)
-        source = np.asarray(coeffs).reshape(len(coupling.positions), n_modes(coupling.lmax))
+        geometry = self._geometry
+        targets = _receiving_targets(targets, len(geometry.positions), batch_size)
+        source = np.asarray(coeffs).reshape(
+            len(geometry.positions), n_modes(self.hierarchy.source_order)
+        )
         if not len(targets):
             return
-        incoming = _sampled_incoming_directions(
-            k=coupling.k, x=source[..., None], operators=self._operators
-        )
-        near_source = np.asarray(source, dtype=coupling.near_dtype).astype(
+        incoming = _sampled_incoming_directions(x=source[..., None], operators=self.hierarchy)
+        near_source = np.asarray(source, dtype=self.compute_dtype).astype(
             self.accum_dtype, copy=False
         )
         active = np.any(near_source != 0, axis=1)
         for start in range(0, len(targets), batch_size):
             rows = slice(start, min(start + batch_size, len(targets)))
             selected = targets[rows]
-            leaf_ids = self._particle_leaf[selected]
+            leaf_ids = geometry.particle_leaf[selected]
             # The sampled translator already owns quadrature weights.
             # Conjugating k selects physical G(conj(k)).H reception.
             received = receive_particle_directions(
                 incoming,
-                self._centres[leaf_ids] - coupling.positions[selected],
+                geometry.centres[leaf_ids] - geometry.positions[selected],
                 leaf_ids,
                 self._basis,
                 self._grid.directions,
-                k=np.conj(coupling.k),
+                k=geometry.k.conjugate(),
             )[:, :, 0]
             result = received.astype(self.accum_dtype, copy=False)
             result += self._near_rows(near_source, active, selected)

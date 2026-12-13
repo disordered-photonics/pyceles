@@ -278,8 +278,10 @@ def test_periodic_cupy_coupling_apply_matches_numpy_same_plane_two_particle_cell
     np.testing.assert_allclose(cp.asnumpy(got_device), want, rtol=1e-8, atol=1e-9)
 
 
+@pytest.mark.parametrize("nearly_axial", [False, True])
 def test_periodic_cupy_complex_host_ewald_real_space_matches_numpy(
     cupy_runtime: tuple[Any, Any],
+    nearly_axial: bool,
 ) -> None:
     cp, _ = cupy_runtime
     k = (2.0 * np.pi / 550.0) * (1.0 + 0.025j)
@@ -289,6 +291,9 @@ def test_periodic_cupy_complex_host_ewald_real_space_matches_numpy(
     deltas = np.asarray([[50.0, -70.0, 130.0], [160.0, 40.0, -225.0]])
     order = 3
     shell_count = 1
+    if nearly_axial:
+        deltas = np.asarray([[1e-8, 0.0, 130.0], [1e-8, 0.0, -225.0]])
+        shell_count = 0
     workspace_gpu = CupyEwaldShellWorkspace(
         cupy=cp,
         lattice=lattice,
@@ -332,7 +337,12 @@ def test_periodic_cupy_complex_host_ewald_real_space_matches_numpy(
                     workspace=workspace_cpu,
                 )
 
-    np.testing.assert_allclose(cp.asnumpy(sums_gpu), expected, rtol=2e-9, atol=2e-10)
+    actual = cp.asnumpy(sums_gpu)
+    np.testing.assert_allclose(actual, expected, rtol=2e-9, atol=2e-10)
+    if nearly_axial:
+        channel = expected[:, 1, order + 1]
+        assert np.all(np.abs(channel) > 0)
+        np.testing.assert_allclose(actual[:, 1, order + 1], channel, rtol=2e-9, atol=0)
 
 
 def test_periodic_cupy_complex_host_ewald_shifted_reciprocal_matches_numpy(

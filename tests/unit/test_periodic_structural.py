@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.sparse import csr_matrix
 
 import pyceles as pcl
 from pyceles.core.indexing import iter_modes, n_modes
@@ -11,11 +12,51 @@ from pyceles.core.periodic.structural import (
     block_from_structural_sums,
     blocks_from_structural_sums,
     direct_structural_sums_2d,
+    free_space_structural_sums,
     periodic_direct_structural_block,
+    rectangular_projection_data,
     sparse_translation_contraction,
     translation_contraction_tensor,
 )
-from pyceles.core.translation import translation_ab5_table
+from pyceles.core.translation import (
+    _translation_ab5_table_cached,
+    translation_ab5_table,
+    translation_block_rect,
+)
+
+
+@pytest.mark.parametrize("orders", [(1, 5), (5, 1)])
+def test_rectangular_structural_projection_matches_free_space_action(orders):
+    out, inc = orders
+    degree = out + inc
+    k = 1.3 + 0.02j
+    displacement = np.array([3.1, -2.0, 0.7])
+    rng = np.random.default_rng(16)
+    outgoing = rng.normal(size=n_modes(inc)) + 1j * rng.normal(size=n_modes(inc))
+
+    rectangular_projection_data.cache_clear()
+    _translation_ab5_table_cached.cache_clear()
+    p, m, indptr, columns, entries = rectangular_projection_data(out, inc)
+    assert _translation_ab5_table_cached.cache_info().currsize == 0
+    projection = csr_matrix((entries, columns, indptr), shape=(len(p) * n_modes(out), n_modes(inc)))
+    sums = free_space_structural_sums(max_degree=degree, k=k, displacement=displacement)
+    actual = sums[p, m] @ (projection @ outgoing).reshape(len(p), -1)
+    expected = translation_block_rect(out, inc, k, displacement) @ outgoing
+    np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=2e-14)
+
+
+def test_free_space_structural_sums_retain_nearly_axial_angular_channel():
+    # The p=1, m=1 angular function is sqrt(3)/2 sin(theta).
+    # Compare against a closed-form outgoing h_1, not another translation builder.
+    delta = np.array([1e-9, 0.0, 10.0])
+    radius = np.linalg.norm(delta)
+    k = 1.1 + 0.01j
+    z = k * radius
+    h1 = -np.exp(1j * z) / z * (1 + 1j / z)
+    expected = h1 * np.sqrt(3.0) / 2 * delta[0] / radius
+    actual = free_space_structural_sums(max_degree=1, k=k, displacement=delta)[1, 2]
+    assert abs(expected) > 0
+    np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=0)
 
 
 @pytest.mark.parametrize("k", [0.01, 0.01 + 0.003j])

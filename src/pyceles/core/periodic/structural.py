@@ -12,7 +12,7 @@ from pyceles.core.indexing import iter_modes, n_modes
 from pyceles.core.lattice import RectangularLattice2D, canonical_cell_points
 from pyceles.core.radial import passive_wavenumber, sph_hankel1
 from pyceles.core.spherical import legendre_normalized_trigon_scalar
-from pyceles.core.translation import _mode_indices_within_larger_lmax, translation_ab5_table
+from pyceles.core.translation import _rectangular_translation_entries
 
 Array = np.ndarray
 
@@ -40,25 +40,19 @@ def rectangular_projection_data(
 
     The sparse matrix has shape ``(channels * n_modes(lmax_out), n_modes(lmax_in))``.
     Multiplying it by one source vector, then reshaping to ``(channels, output_modes)``,
-    leaves only a dense structural-sum contraction per receiving point. This avoids
-    the mostly zero O(L**6) output/input/channel tensor at equal multipole orders.
-    The underlying degree-only ab5 table is still the existing canonical provider.
+    leaves only a dense structural-sum contraction per receiving point. Use
+    the nonzero SVWF coefficients of the actual source and receiving bases.
     """
     if min(lmax_out, lmax_in) < 1:
         raise ValueError("Translation orders must be positive")
     order = lmax_out + lmax_in
-    full = max(lmax_out, lmax_in)
-    rows = np.asarray(_mode_indices_within_larger_lmax(lmax_out, full))
-    cols = np.asarray(_mode_indices_within_larger_lmax(lmax_in, full))
-    ab5 = translation_ab5_table(full, dtype=np.complex128)[np.ix_(rows, cols, np.arange(order + 1))]
+    n_out = n_modes(lmax_out)
     degrees = np.repeat(np.arange(order + 1, dtype=np.int32), 2 * np.arange(order + 1) + 1)
     orders = np.concatenate([np.arange(-p, p + 1, dtype=np.int32) for p in range(order + 1)])
-    m_out = np.asarray([m for _, _, m, _ in iter_modes(lmax_out)])
-    m_in = np.asarray([m for _, _, m, _ in iter_modes(lmax_in)])
-    dst, src, channels, values = _nonzero_structural_entries(ab5, m_out, m_in)
-    projection_rows = channels * len(m_out) + dst
+    dst, src, p, m, values = _rectangular_translation_entries(lmax_out, lmax_in)
+    projection_rows = (p * p + p + m) * n_out + dst
     permutation = np.argsort(projection_rows, kind="stable")
-    counts = np.bincount(projection_rows, minlength=len(degrees) * len(m_out))
+    counts = np.bincount(projection_rows, minlength=len(degrees) * n_out)
     indptr = np.empty(len(counts) + 1, dtype=np.int64)
     indptr[0] = 0
     np.cumsum(counts, out=indptr[1:])
@@ -104,7 +98,7 @@ def free_space_structural_sums(
 
     offset = degree_max
     ct = float(rvec[2] / radius)
-    st = float(np.sqrt(max(0.0, 1.0 - ct * ct)))
+    st = float(np.hypot(rvec[0], rvec[1]) / radius)
     phi = float(np.arctan2(rvec[1], rvec[0]))
     hankel = np.asarray(
         sph_hankel1(np.arange(degree_max + 1), wave_number * radius), dtype=np.complex128

@@ -360,8 +360,12 @@ def _scattered_field_raw_kernel(
 
 
 def _packed_lut_arrays(lut: Any, *, real_dtype: np.dtype) -> tuple[np.ndarray, ...]:
+    if (lut.lmax + 1) * len(lut.ri) > int(np.iinfo(np.int32).max) + 1:
+        raise ValueError("Scattered-field radial table does not fit native int32 indexing.")
     h = np.ascontiguousarray(np.stack(lut.h, axis=0), dtype=lut.dtype)
     d = np.ascontiguousarray(np.stack(lut.dxxz, axis=0), dtype=lut.dtype)
+    if h.real.dtype != real_dtype or d.real.dtype != real_dtype:
+        raise ValueError("Scattered-field radial storage must match native compute precision.")
     return (
         np.ascontiguousarray(h.real, dtype=real_dtype).reshape(-1),
         np.ascontiguousarray(h.imag, dtype=real_dtype).reshape(-1),

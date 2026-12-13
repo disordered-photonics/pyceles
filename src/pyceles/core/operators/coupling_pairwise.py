@@ -10,9 +10,10 @@ import numpy.typing as npt
 from tqdm.auto import tqdm
 
 from pyceles.core.geometry_bounds import snapshot_particle_positions
+from pyceles.core.indexing import particle_states
 from pyceles.core.translation import RadialLUT, translation_ab5_table, translation_block
 
-from .base import CouplingOperator, _particle_states
+from .base import CouplingOperator
 from .single_body import build_T_mode_diagonal
 
 COMPLEX128_DTYPE = np.dtype(np.complex128)
@@ -109,7 +110,7 @@ def _apply_pairwise_numpy(
 ) -> np.ndarray:
     """Share pair ownership and block lookup for forward and adjoint actions."""
     values = np.asarray(x, dtype=dtype)
-    arr = _particle_states(values, len(positions), lmax)
+    arr = particle_states(values, len(positions), lmax)
     y = np.zeros_like(arr)
     if len(positions) < 2 or arr.shape[2] == 0:
         return y.reshape(values.shape)
@@ -203,7 +204,7 @@ def apply_A_numpy(
     out_dtype = np.dtype(dtype)
     ns = positions.shape[0]
     values = np.asarray(x, dtype=out_dtype)
-    y = _particle_states(values, ns, lmax).copy()
+    y = particle_states(values, ns, lmax).copy()
     if ab5 is None:
         ab5 = translation_ab5_table(lmax)
 

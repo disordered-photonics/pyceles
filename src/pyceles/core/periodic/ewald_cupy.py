@@ -404,7 +404,7 @@ extern "C" __global__ void pyceles_ewald_real_space_structural_c128(
         }
         const double r = sqrt(r2);
         const double ct = z / r;
-        const double st = sqrt(fmax(0.0, 1.0 - ct * ct));
+        const double st = hypot(x, y) / r;
         const double phi = atan2(y, x);
         const double kr = k * r;
 
@@ -507,7 +507,7 @@ extern "C" __global__ void pyceles_ewald_complex_real_space_structural_c128(
         }
         const double r = sqrt(r2);
         const double ct = z / r;
-        const double st = sqrt(fmax(0.0, 1.0 - ct * ct));
+        const double st = hypot(x, y) / r;
         const double phi = atan2(y, x);
         double plm[(PYCELES_REAL_MAX_ORDER + 1) * (PYCELES_REAL_MAX_ORDER + 1)];
         _pyceles_legendre_table(ct, st, order, plm);
