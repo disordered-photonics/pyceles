@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Finite MLFMM uses one sampled hierarchy and streams bounded CuPy
+  frontiers at every sampled depth. Reciprocal offsets share interaction
+  indices and reuse translator evaluations during setup. Selected reception
+  prepares its own exact-near queries.
+- Finite translations and periodic receiving projections use the actual
+  source and receiver orders. The low-level `RadialLUT` constructor and
+  `with_storage` take `max_degree` explicitly. For equal source and receiver
+  orders, use `max_degree=2 * lmax`.
+- Periodic Ewald uses compact angular projections for structural actions
+  and block assembly. Dense Ewald caches use one modal matrix and BLAS
+  actions on both NumPy and CuPy. NumPy Rayleigh near coupling retains a
+  sparse projection. NumPy Ewald and direct-sum actions accept RHS matrices,
+  and prepared periodic operators snapshot their geometry.
+
+### Fixed
+- Native finite translations share a normalized Legendre recurrence.
+  Finite translations and real-space periodic sums preserve small transverse
+  angles even when the polar cosine rounds to one in magnitude.
+- Finite translations validate angular table shape and radial degree and
+  wavenumber. Scattered-field lookups prepare and validate supplied radial
+  grids in the requested compute precision.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

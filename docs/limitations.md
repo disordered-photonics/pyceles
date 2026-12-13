@@ -110,10 +110,9 @@ Finite pairwise and periodic Rayleigh, Ewald, and direct-sum coupling expose
 those adjoints for diagonal and explicit dense particle-T groups. The NumPy
 backend uses SciPy's reference LSQR and CuPy uses the native implementation.
 Finite MLFMM coupling now exposes the same exact adjoint on NumPy and CuPy.
-Periodic direct-sum remains NumPy/reference-only. Native CuPy multilevel MLFMM
-plans stream the sampled-far adjoint through bounded reverse frontiers. Their
-exact-near reverse action reuses the prepared device translation tables directly
-and therefore does not retain a second dense near-block cache.
+Periodic direct-sum remains NumPy/reference-only. Native CuPy MLFMM streams
+the sampled-far adjoint through bounded reverse frontiers at every sampled
+depth. The exact-near adjoint reuses the prepared device translation tables.
 
 Other periodic limitations include:
 

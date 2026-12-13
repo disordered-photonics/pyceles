@@ -151,10 +151,10 @@ NVIDIA RTX 2000 Ada Laptop GPU, Python 3.12, NumPy/SciPy 2.5/1.18, and CuPy
 
 | backend and dtype | solver | far field | near field |
 | --- | ---: | ---: | ---: |
-| NumPy, `complex128/complex128` | 383.3 s | 20.57 s | 165.96 s |
+| NumPy, `complex128/complex128` | 383.3 s | 20.57 s | 154.62 s |
 | NumPy, `complex64/complex128` | 321.3 s | 19.35 s | 132.67 s |
 | CuPy, `complex128/complex128` | 1.15 s | 1.79 s | 0.86 s |
-| CuPy, `complex64/complex128` | 0.23 s | 0.70 s | 0.62 s |
+| CuPy, `complex64/complex128` | 0.22 s | 0.60 s | 0.62 s |
 
 The reference field slice uses `y=0`, `x=[-4000,4000]`, `z=[-3000,5000]`,
 and `dx=40`. The benchmark is most useful when refreshed with the same
@@ -189,16 +189,16 @@ and receives the incoming spectrum at the particles. Within sampled-far
 transport, only these leaf boundaries visit particle coefficients. Higher levels
 carry angular spectra centred on their boxes; phases shift their reference
 centres during upward and downward passes. There is no intervening box-centred
-SVWF coefficient expansion. The
-physical particle degree is independent of the translation cutoff and of any
-higher degree requested by postprocessing.
+SVWF coefficient expansion. The physical particle degree is independent of
+the translation cutoff and of any higher degree requested by postprocessing.
 
 The translation cutoff is estimated from the box face diagonal. This is an
 accuracy/work heuristic, not a bound on every displacement within a cube.
 Physical box sizes and exact-near distance bounds retain the full cube geometry.
-Radial lookup tables cover the resolved near interactions; the angular far
-translation does not need a radial table spanning the whole cluster. Receiving
-orders above the source degree extend the near tables only when needed.
+Coupling radial lookup tables cover the resolved near interactions. Selected
+reception prepares its own near-field lookup and certifies the active pairs
+it visits. Translation between source order `lmax_in` and receiving order
+`lmax_out` uses radial degrees through `lmax_in + lmax_out`.
 
 Transfers between levels resample angular grids using global Fourier/polar
 interpolation with the proper vector-field pole parity.
@@ -222,8 +222,9 @@ translations. `SimulationConfig.radial_lut_dr` controls their uniform physical
 spacing; zero selects `1e-2 / abs(k)`. The ordinary NumPy and CuPy workflows
 both use linear radial lookup. Low-level NumPy `RadialLUT` also supports
 nearest-neighbour lookup, but CuPy preparation rejects that policy because its
-near kernels implement linear lookup. Tables extended to a higher receiving
-degree retain the supplied interpolation policy.
+near kernels implement linear lookup. The low-level `RadialLUT` constructor
+and `with_storage` take `max_degree` explicitly. Storage conversion and
+degree extension preserve the supplied radial grid and interpolation policy.
 
 MLFMM's default table covers the near interactions, while pairwise coupling
 needs the full particle-set extent. Reducing the support reduces the sample
@@ -268,27 +269,30 @@ plan construction. The solve phase includes the complete Krylov run. Near-field
 maps are reported separately because their cost depends strongly on the number
 and placement of points.
 
-The suite's standard periodic reference rows are:
+Dense Ewald caches store one contiguous modal interaction matrix for BLAS
+actions. Uncached Ewald and block assembly use compact angular projections.
+Standalone Ewald still evaluates all particle pairs.
+
+The periodic reference profiles use `complex128` accumulation at both compute
+precisions. Preparation includes the source and operator setup recorded before
+the linear solve.
 
 | backend and dtype | coupling | preparation | linear solve | complete solve | iterations |
 | --- | --- | ---: | ---: | ---: | ---: |
-| NumPy, `complex128/complex128` | pairwise, cache on | 147.18 s | 520.74 s | 671.34 s | 160 |
-| CuPy, `complex128/complex128` | pairwise, cache on | 7.28 s | 3.62 s | 11.10 s | 160 |
-| CuPy, `complex128/complex128` | pairwise, cache off | 0.06 s | 514.21 s | 517.55 s | 160 |
-| NumPy, `complex128/complex128` | Rayleigh, cache off* | 58.72 s* | 1.44 s* | 61.08 s* | 1* |
-| CuPy, `complex128/complex128` | Rayleigh, cache off | 2.58 s | 9.46 s | 12.26 s | 160 |
-| NumPy, `complex64/complex128` | pairwise, cache on | 148.90 s | 537.60 s | 689.76 s | 160 |
-| CuPy, `complex64/complex128` | pairwise, cache on | 6.60 s | 2.60 s | 9.39 s | 160 |
-| CuPy, `complex64/complex128` | pairwise, cache off | 0.06 s | 509.37 s | 512.68 s | 160 |
-| NumPy, `complex64/complex128` | Rayleigh, cache off* | 57.74 s* | 1.09 s* | 59.53 s* | 1* |
-| CuPy, `complex64/complex128` | Rayleigh, cache off | 2.52 s | 3.18 s | 5.89 s | 160 |
+| NumPy, `complex128/complex128` | pairwise, cache on | 165.94 s | 12.76 s | 178.84 s | 160 |
+| CuPy, `complex128/complex128` | pairwise, cache on | 7.47 s | 3.45 s | 11.00 s | 160 |
+| CuPy, `complex128/complex128` | pairwise, cache off | 0.04 s | 527.65 s | 531.06 s | 160 |
+| NumPy, `complex128/complex128` | Rayleigh, cache off* | 67.62 s* | 1.18 s* | 69.48 s* | 1* |
+| CuPy, `complex128/complex128` | Rayleigh, cache off | 3.74 s | 9.49 s | 13.34 s | 160 |
+| NumPy, `complex64/complex128` | pairwise, cache on | 163.31 s | 5.84 s | 169.25 s | 160 |
+| CuPy, `complex64/complex128` | pairwise, cache on | 7.50 s | 2.57 s | 10.16 s | 160 |
+| CuPy, `complex64/complex128` | pairwise, cache off | 0.05 s | 525.07 s | 528.40 s | 160 |
+| NumPy, `complex64/complex128` | Rayleigh, cache off* | 68.92 s* | 0.97 s* | 70.45 s* | 1* |
+| CuPy, `complex64/complex128` | Rayleigh, cache off | 3.81 s | 3.18 s | 7.06 s | 160 |
 
-The asterisked NumPy rows are preparation/first-step probes, not converged
-solutions and must not be compared to complete solve times. The estimated time
-to convergence in those cases is of the order of the number of iterations (160)
-times the measured time for a single iteration. Ewald's scalar lattice sums
-remain `complex128` for cancellation safety, so changing compact compute
-precision does not accelerate every preparation phase.
+The asterisked NumPy rows report preparation and one solver iteration.
+Ewald's scalar lattice sums use `complex128` for cancellation safety at both
+compact compute precisions.
 
 The same periodic profile can be refreshed directly:
 

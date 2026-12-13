@@ -46,10 +46,9 @@ direct-sum operators when the selected particle-T representation provides its
 forward and adjoint actions (including explicit dense blocks). Built-in
 spheroids and imported T matrices use the same explicit dense-block actions,
 including the exact conjugate transpose. Finite MLFMM
-coupling exposes the Hermitian adjoint of its prepared approximate sampled
-operator on both NumPy and CuPy. The CuPy multilevel adjoint streams bounded
-reverse frontiers; its exact-near reverse action reuses prepared device
-translation tables without a second dense cache.
+coupling exposes the Hermitian adjoint of its prepared sampled operator on
+both NumPy and CuPy. At every sampled depth, CuPy streams bounded reverse
+frontiers and reuses the device translation tables for exact-near work.
 Imported `TMatrixParticle` blocks are explicit dense groups, so their exact
 conjugate-transpose action is available even though their underlying geometry
 and internal fields are opaque. This algebraic capability should not be
@@ -108,12 +107,11 @@ active sampled levels. `accuracy_level=3`, `order_additive=2` and
 `angular_grid_factor=1.0` are the default angular controls. See
 [performance.md](performance.md#finite-cluster-mlfmm) for their numerical meaning.
 
-Finite pairwise and sampled coupling `apply` and `apply_adjoint` accept a
-linear-system vector or matrix with shape `(n_unknowns, nrhs)` on both
-backends, irrespective of the resolved MLFMM stage. This does not imply that
-every Krylov solver supports block iterations. Sampled-far MLFMM transport is
-always complex128; `compute_dtype` controls exact-near arithmetic and the
-coupling output precision.
+Finite pairwise, finite MLFMM, and periodic coupling actions accept a
+linear-system vector or a matrix with shape `(n_unknowns, nrhs)` for the
+supported backends. Block Krylov solver support depends on the selected
+solver. Sampled-far MLFMM transport uses complex128. `compute_dtype` controls
+exact-near arithmetic and the coupling output precision.
 
 ## Particles
 
