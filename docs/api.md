@@ -46,8 +46,8 @@ direct-sum operators when the selected particle-T representation provides its
 forward and adjoint actions (including explicit dense blocks). Built-in
 spheroids and imported T matrices use the same explicit dense-block actions,
 including the exact conjugate transpose. Finite MLFMM
-coupling exposes the Hermitian adjoint of its prepared sampled operator on
-both NumPy and CuPy. At every sampled depth, CuPy streams bounded reverse
+coupling exposes the Hermitian adjoint of its sampled approximation on both
+NumPy and CuPy. At every sampled depth, CuPy streams bounded reverse
 frontiers and reuses the device translation tables for exact-near work.
 Imported `TMatrixParticle` blocks are explicit dense groups, so their exact
 conjugate-transpose action is available even though their underlying geometry
@@ -112,6 +112,21 @@ linear-system vector or a matrix with shape `(n_unknowns, nrhs)` for the
 supported backends. Block Krylov solver support depends on the selected
 solver. Sampled-far MLFMM transport uses complex128. `compute_dtype` controls
 exact-near arithmetic and the coupling output precision.
+
+## Periodic Ewald cache policies
+
+`SimulationConfig.cache_translation_blocks=True` with standalone periodic
+Ewald retains the expanded modal matrix for BLAS actions. With caching off,
+Ewald computes structural sums in bounded source batches. Rayleigh instead
+retains its selected exact-near structural channels and uses reciprocal scans
+for the far action.
+
+The low-level `PeriodicCouplingOperator` and `CuPyPeriodicCouplingOperator`
+also accept `cache_structural_sums=True` for standalone Ewald, mutually
+exclusive with `cache_blocks=True`. This experimental interface retains compact
+structural channels and contracts them on each action. It is available through
+the low-level constructors. Storage grows quadratically with particle count.
+See [the periodic performance notes](performance.md#periodic-reference-phases).
 
 ## Particles
 

@@ -210,3 +210,44 @@ def test_numpy_dense_cache_population_is_transactional(monkeypatch):
     monkeypatch.setattr(op, "_compute_blocks_for_source", compute)
     op.populate()
     assert op._dense_w_cache is not None
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("cache_blocks", [False, True])
+@pytest.mark.parametrize("close_early", [False, True])
+def test_cupy_streamed_block_assembly_releases_projection(cache_blocks, close_early, monkeypatch):
+    op = CuPyPeriodicCouplingOperator(**_case(np.complex128), cache_blocks=cache_blocks)
+    monkeypatch.setattr(op, "_source_batch_size", lambda **_: 1)
+    batches = op.iter_source_block_batches(for_dense_assembly=True)
+    next(batches)
+    assert op._block_projection_gpu is not None
+    if close_early:
+        batches.close()
+    else:
+        for _ in batches:
+            pass
+    assert op._block_projection_gpu is None
+    assert op._dense_w_cache_gpu is None
+
+
+@pytest.mark.gpu
+def test_cupy_failed_dense_cache_fill_releases_preparation(monkeypatch):
+    op = CuPyPeriodicCouplingOperator(**_case(np.complex128), cache_blocks=True)
+    monkeypatch.setattr(op, "_source_batch_size", lambda **_: 1)
+    compute = op._compute_blocks_for_sources
+
+    def fail(sources):
+        if sources.start == 1:
+            raise RuntimeError("failed source")
+        return compute(sources)
+
+    monkeypatch.setattr(op, "_compute_blocks_for_sources", fail)
+    with pytest.raises(RuntimeError, match="failed source"):
+        op.populate()
+    assert op._dense_w_cache_gpu is None
+    assert op._block_projection_gpu is None
+    assert op._workspace is None
+    assert op._self_correction_gpu is None
+    monkeypatch.setattr(op, "_compute_blocks_for_sources", compute)
+    op.populate()
+    assert op._dense_w_cache_gpu is not None

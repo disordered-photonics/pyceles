@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Experimental low-level Ewald structural caching on NumPy and CuPy via
+  `cache_structural_sums=True`. It is exclusive with dense block caching
+  and is not yet a simulation configuration option.
+
 ### Changed
 - Finite MLFMM uses one sampled hierarchy and streams bounded CuPy
   frontiers at every sampled depth. Reciprocal offsets share interaction
   indices and reuse translator evaluations during setup. Selected reception
-  prepares its own exact-near queries.
+  prepares its own exact-near queries. CuPy memory diagnostics now report
+  `sampled_streaming` and one far workspace.
 - Finite translations and periodic receiving projections use the actual
   source and receiver orders. The low-level `RadialLUT` constructor and
   `with_storage` take `max_degree` explicitly. For equal source and receiver

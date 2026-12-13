@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
 from dataclasses import dataclass, field
 from importlib import import_module
 from typing import Any
@@ -1131,16 +1131,16 @@ class CuPyPeriodicCouplingOperator:
                 if progress is not None:
                     progress.update(len(sources))
         finally:
+            self._block_projection_gpu = None
+            self._workspace = None
+            self._self_correction_gpu = None
             if progress is not None:
                 progress.close()
         self._dense_w_cache_gpu = matrix
-        self._block_projection_gpu = None
-        self._workspace = None
-        self._self_correction_gpu = None
 
     def iter_source_block_batches(
         self, *, show_progress: bool = False, for_dense_assembly: bool = False
-    ) -> Iterable[SourceBlockBatch]:
+    ) -> Generator[SourceBlockBatch, None, None]:
         """Yield cached or ephemeral source-major blocks for dense assembly."""
         if self.cache_structural_sums:
             self.populate(show_progress=show_progress)
@@ -1164,8 +1164,9 @@ class CuPyPeriodicCouplingOperator:
                 # replacement. Dense-cache views remain owned by the cache itself.
                 del blocks
         finally:
-            if self.cache_structural_sums:
-                self._block_projection_gpu = None
+            # Block assembly owns this layout only for the duration of the
+            # iterator. Repeated structural actions use the channel projection.
+            self._block_projection_gpu = None
 
     def supports_source_block_dense_assembly(self) -> bool:
         """Return whether exact Ewald source blocks match the configured apply."""
