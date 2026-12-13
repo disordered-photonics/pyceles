@@ -10,7 +10,7 @@ from functools import lru_cache
 import numpy as np
 import numpy.typing as npt
 
-from pyceles.core.indexing import n_modes
+from pyceles.core.indexing import particle_states
 from pyceles.core.lattice import RectangularLattice2D
 from pyceles.core.spherical import (
     legendre_normalized_trigon,
@@ -39,8 +39,7 @@ from .special import (
     upper_incomplete_gamma_int_or_halfint,
 )
 from .structural import (
-    apply_structural_sums_to_vector,
-    apply_structural_sums_to_vector_adjoint,
+    StructuralProjection,
     block_from_structural_sums,
     blocks_from_structural_sums,
 )
@@ -1747,6 +1746,57 @@ def _add_self_correction_to_batched_sums(
     )
 
 
+def periodic_ewald_sums_for_source(
+    *,
+    source_index: int,
+    lmax: int,
+    k: complex,
+    positions: Array,
+    lattice: RectangularLattice2D,
+    k_parallel: Array,
+    eta: float,
+    real_shells: int | None,
+    reciprocal_shells: int | None,
+    shell_tolerance: float,
+    max_shells: int,
+    workspace: EwaldShellWorkspace,
+    destination_indices: Sequence[int] | Array | None = None,
+) -> Array:
+    """Evaluate one source batch including its physical self correction."""
+    src_idx = int(source_index)
+    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
+    if destination_indices is None:
+        target_positions = pos
+        self_rows: Iterable[int] = (src_idx,)
+    else:
+        indices = np.asarray(destination_indices, dtype=np.int64).reshape(-1)
+        target_positions = pos[indices]
+        self_rows = np.flatnonzero(indices == src_idx)
+    sums = ewald_structural_sums_2d_batch(
+        lmax_struct=int(lmax),
+        k=k,
+        destinations=target_positions,
+        source=pos[src_idx],
+        lattice=lattice,
+        k_parallel=k_parallel,
+        eta=float(eta),
+        real_shells=real_shells,
+        reciprocal_shells=reciprocal_shells,
+        shell_tolerance=float(shell_tolerance),
+        max_shells=int(max_shells),
+        dtype=np.complex128,
+        workspace=workspace,
+    )
+    for row in self_rows:
+        _add_self_correction_to_batched_sums(
+            sums,
+            local_destination_index=int(row),
+            k=k,
+            eta=float(eta),
+        )
+    return sums
+
+
 def periodic_ewald_blocks_for_source(
     *,
     source_index: int,
@@ -1763,144 +1813,28 @@ def periodic_ewald_blocks_for_source(
     shell_tolerance: float,
     max_shells: int,
     workspace: EwaldShellWorkspace,
-    contraction_tensor: Array | None = None,
-    destination_indices: Sequence[int] | None = None,
+    projection: StructuralProjection | None = None,
+    destination_indices: Sequence[int] | Array | None = None,
 ) -> Array:
     """Return selected destination blocks for one source in one structural batch."""
-    src_idx = int(source_index)
-    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    destinations = (
-        np.arange(pos.shape[0], dtype=np.int64)
-        if destination_indices is None
-        else np.asarray(destination_indices, dtype=np.int64).reshape(-1)
-    )
-    sums = ewald_structural_sums_2d_batch(
-        lmax_struct=int(lmax),
+    sums = periodic_ewald_sums_for_source(
+        source_index=source_index,
+        lmax=lmax,
         k=k,
-        destinations=pos[destinations],
-        source=pos[src_idx],
+        positions=positions,
         lattice=lattice,
         k_parallel=k_parallel,
-        eta=float(eta),
+        eta=eta,
         real_shells=real_shells,
         reciprocal_shells=reciprocal_shells,
-        shell_tolerance=float(shell_tolerance),
-        max_shells=int(max_shells),
-        dtype=np.complex128,
+        shell_tolerance=shell_tolerance,
+        max_shells=max_shells,
         workspace=workspace,
+        destination_indices=destination_indices,
     )
-    self_rows = np.flatnonzero(destinations == src_idx)
-    if self_rows.size:
-        _add_self_correction_to_batched_sums(
-            sums,
-            local_destination_index=int(self_rows[0]),
-            k=k,
-            eta=float(eta),
-        )
     return blocks_from_structural_sums(
-        lmax=int(lmax),
-        structural_sums=sums,
-        ab5=ab5,
-        dtype=dtype,
-        contraction_tensor=contraction_tensor,
+        lmax=lmax, structural_sums=sums, ab5=ab5, dtype=dtype, projection=projection
     )
-
-
-def _fill_block_cache_for_source(
-    *,
-    source_index: int,
-    cache: dict[tuple[int, int], Array],
-    lmax: int,
-    k: complex,
-    positions: Array,
-    lattice: RectangularLattice2D,
-    k_parallel: Array,
-    eta: float,
-    real_shells: int | None,
-    reciprocal_shells: int | None,
-    ab5: Array,
-    dtype: npt.DTypeLike,
-    shell_tolerance: float,
-    max_shells: int,
-    workspace: EwaldShellWorkspace,
-    contraction_tensor: Array | None = None,
-) -> None:
-    """Populate missing dense blocks for one source using one structural batch."""
-    src_idx = int(source_index)
-    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    missing = [i for i in range(pos.shape[0]) if (i, src_idx) not in cache]
-    if not missing:
-        return
-    blocks = periodic_ewald_blocks_for_source(
-        source_index=src_idx,
-        lmax=int(lmax),
-        k=k,
-        positions=pos,
-        lattice=lattice,
-        k_parallel=k_parallel,
-        eta=float(eta),
-        real_shells=real_shells,
-        reciprocal_shells=reciprocal_shells,
-        ab5=ab5,
-        dtype=dtype,
-        shell_tolerance=float(shell_tolerance),
-        max_shells=int(max_shells),
-        workspace=workspace,
-        contraction_tensor=contraction_tensor,
-        destination_indices=missing,
-    )
-    for local_idx, dst_idx in enumerate(missing):
-        cache[(int(dst_idx), src_idx)] = blocks[int(local_idx)]
-
-
-def fill_periodic_ewald_block_cache(
-    *,
-    cache: dict[tuple[int, int], Array],
-    lmax: int,
-    k: complex,
-    positions: Array,
-    lattice: RectangularLattice2D,
-    k_parallel: Array,
-    eta: float,
-    real_shells: int | None,
-    reciprocal_shells: int | None,
-    ab5: Array,
-    dtype: npt.DTypeLike = np.complex128,
-    shell_tolerance: float = 1.0e-10,
-    max_shells: int = 32,
-    source_indices: Iterable[int] | None = None,
-    workspace: EwaldShellWorkspace | None = None,
-    contraction_tensor: Array | None = None,
-) -> None:
-    """Populate a dense periodic block cache source-by-source."""
-    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    ws = _ensure_workspace(
-        workspace=workspace,
-        k=k,
-        k_parallel=k_parallel,
-        lattice=lattice,
-        eta=float(eta),
-    )
-    sources = range(pos.shape[0]) if source_indices is None else source_indices
-    for j in sources:
-        _fill_block_cache_for_source(
-            source_index=int(j),
-            cache=cache,
-            lmax=int(lmax),
-            k=k,
-            positions=pos,
-            lattice=lattice,
-            k_parallel=k_parallel,
-            eta=float(eta),
-            real_shells=real_shells,
-            reciprocal_shells=reciprocal_shells,
-            ab5=ab5,
-            dtype=dtype,
-            shell_tolerance=float(shell_tolerance),
-            max_shells=int(max_shells),
-            workspace=ws,
-            contraction_tensor=contraction_tensor,
-        )
 
 
 def apply_periodic_ewald_sum(
@@ -1918,11 +1852,12 @@ def apply_periodic_ewald_sum(
     dtype: npt.DTypeLike = np.complex128,
     shell_tolerance: float = 1.0e-10,
     max_shells: int = 32,
-    block_cache: dict[tuple[int, int], Array] | None = None,
+    structural_cache: Array | None = None,
     workspace: EwaldShellWorkspace | None = None,
-    contraction_tensor: Array | None = None,
+    projection: StructuralProjection | None = None,
+    adjoint: bool = False,
 ) -> Array:
-    """Apply the Ewald Bloch image sum to stacked SVWF coefficients.
+    """Apply the Ewald Bloch image sum or its adjoint to SVWF coefficients.
 
     The no-cache path batches all destinations for one source particle at a
     time. This keeps iterative CPU runs matrix-free without recomputing one
@@ -1931,181 +1866,73 @@ def apply_periodic_ewald_sum(
     out_dtype = np.dtype(dtype)
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
     ns = pos.shape[0]
-    nm = n_modes(int(lmax))
-    arr = np.asarray(x, dtype=out_dtype).reshape(ns, nm)
-    y = np.zeros_like(arr, dtype=out_dtype)
-    ws = _ensure_workspace(
-        workspace=workspace,
-        k=k,
-        k_parallel=k_parallel,
-        lattice=lattice,
-        eta=float(eta),
+    values = np.asarray(x, dtype=out_dtype)
+    arr = particle_states(values, ns, lmax)
+    y = np.zeros_like(arr)
+    if arr.shape[-1] == 0 or ns == 0:
+        return y.reshape(values.shape)
+    if adjoint:
+        arr = np.conjugate(arr)
+    if structural_cache is not None and (
+        structural_cache.shape != (ns, ns, (2 * lmax + 1) ** 2)
+        or structural_cache.dtype != out_dtype
+    ):
+        raise ValueError("Invalid packed structural cache shape or precision.")
+    if projection is None:
+        projection = StructuralProjection.build(lmax=lmax, ab5=ab5, dtype=dtype)
+    ws = (
+        None
+        if structural_cache is not None
+        else _ensure_workspace(
+            workspace=workspace,
+            k=k,
+            k_parallel=k_parallel,
+            lattice=lattice,
+            eta=float(eta),
+        )
     )
 
     for j in range(ns):
-        if block_cache is None:
-            sums = ewald_structural_sums_2d_batch(
-                lmax_struct=int(lmax),
+        if structural_cache is None:
+            assert ws is not None
+            sums = periodic_ewald_sums_for_source(
+                source_index=j,
+                lmax=lmax,
                 k=k,
-                destinations=pos,
-                source=pos[j],
+                positions=pos,
                 lattice=lattice,
                 k_parallel=k_parallel,
-                eta=float(eta),
+                eta=eta,
                 real_shells=real_shells,
                 reciprocal_shells=reciprocal_shells,
-                shell_tolerance=float(shell_tolerance),
-                max_shells=int(max_shells),
-                dtype=np.complex128,
+                shell_tolerance=shell_tolerance,
+                max_shells=max_shells,
                 workspace=ws,
             )
-            _add_self_correction_to_batched_sums(
-                sums,
-                local_destination_index=j,
-                k=k,
-                eta=float(eta),
-            )
-            y += apply_structural_sums_to_vector(
-                lmax=int(lmax),
-                structural_sums=sums,
-                ab5=ab5,
-                vector=arr[j],
-                dtype=out_dtype,
-                contraction_tensor=contraction_tensor,
-            )
-            continue
-
-        _fill_block_cache_for_source(
-            source_index=j,
-            cache=block_cache,
-            lmax=int(lmax),
-            k=k,
-            positions=pos,
-            lattice=lattice,
-            k_parallel=k_parallel,
-            eta=float(eta),
-            real_shells=real_shells,
-            reciprocal_shells=reciprocal_shells,
-            ab5=ab5,
-            dtype=out_dtype,
-            shell_tolerance=float(shell_tolerance),
-            max_shells=int(max_shells),
-            workspace=ws,
-            contraction_tensor=contraction_tensor,
-        )
-        for i in range(ns):
-            y[i] += block_cache[(i, j)] @ arr[j]
-    return y.reshape(ns * nm)
-
-
-def apply_periodic_ewald_adjoint_sum(
-    *,
-    lmax: int,
-    k: complex,
-    positions: Array,
-    x: Array,
-    lattice: RectangularLattice2D,
-    k_parallel: Array,
-    eta: float,
-    real_shells: int | None,
-    reciprocal_shells: int | None,
-    ab5: Array,
-    dtype: npt.DTypeLike = np.complex128,
-    shell_tolerance: float = 1.0e-10,
-    max_shells: int = 32,
-    block_cache: dict[tuple[int, int], Array] | None = None,
-    workspace: EwaldShellWorkspace | None = None,
-    contraction_tensor: Array | None = None,
-) -> Array:
-    """Apply the exact Hermitian adjoint of the Ewald image sum.
-
-    The cache-off path uses the transpose of the same structural contraction
-    as the forward matrix-free evaluator.  Cache-on applies conjugate-transpose
-    dense blocks, so both policies represent the identical discretized ``W``.
-    """
-    out_dtype = np.dtype(dtype)
-    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    ns = pos.shape[0]
-    nm = n_modes(int(lmax))
-    arr = np.asarray(x, dtype=out_dtype).reshape(ns, nm)
-    y = np.zeros_like(arr, dtype=out_dtype)
-    ws = _ensure_workspace(
-        workspace=workspace,
-        k=k,
-        k_parallel=k_parallel,
-        lattice=lattice,
-        eta=float(eta),
-    )
-
-    if block_cache is not None:
-        fill_periodic_ewald_block_cache(
-            cache=block_cache,
-            lmax=int(lmax),
-            k=k,
-            positions=pos,
-            lattice=lattice,
-            k_parallel=k_parallel,
-            eta=float(eta),
-            real_shells=real_shells,
-            reciprocal_shells=reciprocal_shells,
-            ab5=ab5,
-            dtype=out_dtype,
-            shell_tolerance=float(shell_tolerance),
-            max_shells=int(max_shells),
-            workspace=ws,
-            contraction_tensor=contraction_tensor,
-        )
-        arr_conj = np.conjugate(arr)
-        for i in range(ns):
-            for j in range(ns):
-                y[j] += np.conjugate(block_cache[(i, j)].T @ arr_conj[i])
-        return y.reshape(ns * nm)
-
-    for source in range(ns):
-        sums = ewald_structural_sums_2d_batch(
-            lmax_struct=int(lmax),
-            k=k,
-            destinations=pos,
-            source=pos[source],
-            lattice=lattice,
-            k_parallel=k_parallel,
-            eta=float(eta),
-            real_shells=real_shells,
-            reciprocal_shells=reciprocal_shells,
-            shell_tolerance=float(shell_tolerance),
-            max_shells=int(max_shells),
-            dtype=np.complex128,
-            workspace=ws,
-        )
-        _add_self_correction_to_batched_sums(
-            sums,
-            local_destination_index=source,
-            k=k,
-            eta=float(eta),
-        )
-        y[source] = apply_structural_sums_to_vector_adjoint(
-            lmax=int(lmax),
-            structural_sums=sums,
-            ab5=ab5,
-            vector=arr,
-            dtype=out_dtype,
-            contraction_tensor=contraction_tensor,
-        )
-    return y.reshape(ns * nm)
+            packed = projection.pack(sums)[None, ...]
+            del sums
+        else:
+            packed = structural_cache[j : j + 1]
+        if adjoint:
+            y[j] = projection.transpose(packed, arr)[0]
+        else:
+            y += projection.forward(packed, arr[j : j + 1])
+        del packed
+    if adjoint:
+        np.conjugate(y, out=y)
+    return y.reshape(values.shape)
 
 
 __all__ = [
     "EwaldShellCounts",
     "EwaldShellWorkspace",
     "PeriodicEwaldConvergenceError",
-    "apply_periodic_ewald_adjoint_sum",
     "apply_periodic_ewald_sum",
     "default_ewald_eta",
     "ewald_self_correction",
     "ewald_structural_constant_2d",
     "ewald_structural_sums_2d",
     "ewald_structural_sums_2d_batch",
-    "fill_periodic_ewald_block_cache",
     "periodic_ewald_block",
     "resolve_ewald_eta",
     "resolve_ewald_shell_counts",

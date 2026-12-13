@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from tqdm.auto import tqdm
 
-from pyceles.core.indexing import n_modes
+from pyceles._arrays import expose_read_only_view
+from pyceles.core.indexing import n_modes, particle_states
 from pyceles.core.periodic import PeriodicSpec
 from pyceles.core.periodic.directsum import (
     apply_periodic_direct_sum,
@@ -16,12 +17,11 @@ from pyceles.core.periodic.directsum import (
 )
 from pyceles.core.periodic.ewald import (
     EwaldShellWorkspace,
-    apply_periodic_ewald_adjoint_sum,
     apply_periodic_ewald_sum,
     ewald_self_correction,
     ewald_structural_sums_2d_batch,
-    fill_periodic_ewald_block_cache,
     periodic_ewald_blocks_for_source,
+    periodic_ewald_sums_for_source,
     resolve_ewald_eta,
 )
 from pyceles.core.periodic.rayleigh import (
@@ -32,10 +32,15 @@ from pyceles.core.periodic.rayleigh import (
     near_pair_csr,
     prepare_rayleigh_plan,
     rayleigh_near_cache_estimate,
-    valid_structural_indices,
 )
 from pyceles.core.periodic.scalar import structural_sum_m_normalization
-from pyceles.core.periodic.structural import translation_contraction_tensor
+from pyceles.core.periodic.structural import (
+    StructuralProjection,
+    block_from_structural_sums,
+    pack_structural_channels,
+    structural_channel_indices,
+)
+from pyceles.core.periodic.types import snapshot_periodic_geometry
 from pyceles.core.radial import passive_wavenumber
 
 from .base import SourceBlockBatch
@@ -64,12 +69,14 @@ class PeriodicCouplingOperator:
     accum_dtype: np.dtype | None = None
     cache_blocks: bool = False
     circumscribing_radii: Array | None = None
-    _ewald_block_cache: dict[tuple[int, int], Array] = field(
-        default_factory=dict, init=False, repr=False
-    )
+    cache_structural_sums: bool = False
+    _ewald_structural_cache: Array | None = field(default=None, init=False, repr=False)
+    _dense_w_cache: Array | None = field(default=None, init=False, repr=False)
     _ewald_shell_workspace: EwaldShellWorkspace | None = field(default=None, init=False, repr=False)
     _resolved_ewald_eta: float | None = field(default=None, init=False, repr=False)
-    _structural_contraction_tensor: Array | None = field(default=None, init=False, repr=False)
+    _block_projection_cache: StructuralProjection | None = field(
+        default=None, init=False, repr=False
+    )
     _rayleigh_plan_cache: RayleighPlan | None = field(default=None, init=False, repr=False)
     _near_indptr: Array | None = field(default=None, init=False, repr=False)
     _near_destinations: Array | None = field(default=None, init=False, repr=False)
@@ -78,10 +85,13 @@ class PeriodicCouplingOperator:
         default=None, init=False, repr=False
     )
     _self_block_cache: Array | None = field(default=None, init=False, repr=False)
-    _near_contraction_tensor_cache: Array | None = field(default=None, init=False, repr=False)
+    _projection_cache: StructuralProjection | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.k = passive_wavenumber(self.k)
+        self.positions, self.k_parallel, self.circumscribing_radii = snapshot_periodic_geometry(
+            self.positions, self.k_parallel, self.circumscribing_radii
+        )
         self.dtype = np.dtype(self.dtype)
         self.accum_dtype = self.dtype if self.accum_dtype is None else np.dtype(self.accum_dtype)
         if self.accum_dtype not in {np.dtype(np.complex64), np.dtype(np.complex128)}:
@@ -94,6 +104,12 @@ class PeriodicCouplingOperator:
                 "Periodic coupling accumulation dtype cannot be narrower than the "
                 f"operator dtype ({self.dtype.name}); got {self.accum_dtype.name}."
             )
+        if self.cache_structural_sums and (
+            self.cache_blocks or self.periodic.options.method != "ewald"
+        ):
+            raise ValueError(
+                "Structural caching is exclusive to standalone Ewald without dense block caching."
+            )
         if self.periodic.options.method == "rayleigh" and self.cache_blocks:
             raise ValueError(
                 "`cache_translation_blocks=True` is incompatible with periodic "
@@ -102,7 +118,7 @@ class PeriodicCouplingOperator:
 
     @property
     def n_particles(self) -> int:
-        return int(np.asarray(self.positions).reshape(-1, 3).shape[0])
+        return int(self.positions.shape[0])
 
     @property
     def n_modes(self) -> int:
@@ -127,17 +143,12 @@ class PeriodicCouplingOperator:
             )
         return float(self._resolved_ewald_eta)
 
-    def _contraction_tensor(self) -> Array:
-        """Return the reusable tensor mapping scalar structural sums to W blocks."""
-        tensor = self._structural_contraction_tensor
-        if tensor is None:
-            tensor = translation_contraction_tensor(
-                lmax=int(self.lmax),
-                ab5=self.ab5,
-                dtype=self.dtype,
+    def _block_projection(self) -> StructuralProjection:
+        if self._block_projection_cache is None:
+            self._block_projection_cache = StructuralProjection.build(
+                lmax=self.lmax, ab5=self.ab5, dtype=self.dtype, block_layout=True
             )
-            self._structural_contraction_tensor = tensor
-        return tensor
+        return self._block_projection_cache
 
     def _workspace(self) -> EwaldShellWorkspace:
         """Return the reusable non-pair Ewald shell workspace for this operator."""
@@ -182,25 +193,21 @@ class PeriodicCouplingOperator:
             )
         return self._near_indptr, self._near_destinations
 
-    def _near_contraction_tensor(self) -> Array:
-        """Return the translation tensor restricted to valid structural channels."""
-        tensor = self._near_contraction_tensor_cache
-        if tensor is not None:
-            return tensor
-        degrees, orders = valid_structural_indices(int(self.lmax))
-        tensor = self._contraction_tensor()[:, :, degrees, orders]
-        self._near_contraction_tensor_cache = tensor
-        return tensor
+    def _projection(self) -> StructuralProjection:
+        if self._projection_cache is None:
+            self._projection_cache = StructuralProjection.build(
+                lmax=self.lmax, ab5=self.ab5, dtype=self.dtype
+            )
+        return self._projection_cache
 
     def _release_rayleigh_preparation_state(self) -> None:
         """Drop Ewald-only preparation state once Rayleigh caches are complete."""
         if self._self_block_cache is None or self._near_structural_sums is None:
             return
-        # Materialize the compact contraction view before releasing the full
-        # structural tensor that was needed to build the exact self block.
-        self._near_contraction_tensor()
+        # Retain only the sparse projection for repeated exact-near actions.
+        self._projection()
         self._ewald_shell_workspace = None
-        self._structural_contraction_tensor = None
+        self._block_projection_cache = None
 
     def _self_block(self) -> Array:
         """Return the exact periodic self block shared by every particle."""
@@ -228,14 +235,8 @@ class PeriodicCouplingOperator:
         structural[0, order] += structural_sum_m_normalization(0) * ewald_self_correction(
             self.k, self._ewald_eta()
         )
-        block = np.asarray(
-            np.einsum(
-                "pm,ijpm->ij",
-                structural.astype(self.dtype, copy=False),
-                self._contraction_tensor(),
-                optimize=True,
-            ),
-            dtype=self.dtype,
+        block = block_from_structural_sums(
+            lmax=int(self.lmax), structural_sums=structural, ab5=self.ab5, dtype=self.dtype
         )
         self._self_block_cache = block
         return block
@@ -244,7 +245,7 @@ class PeriodicCouplingOperator:
         if self._near_structural_sums is not None:
             return
         indptr, destinations = self._near_structure()
-        degrees, orders = valid_structural_indices(int(self.lmax))
+        degrees, orders = structural_channel_indices(2 * int(self.lmax))
         sums = np.empty((destinations.size, degrees.size), dtype=self.dtype)
         options = self.periodic.options
         pos = np.asarray(self.positions, dtype=float).reshape(-1, 3)
@@ -267,38 +268,30 @@ class PeriodicCouplingOperator:
             if start == stop:
                 continue
             dest = destinations[start:stop]
-            local = ewald_structural_sums_2d_batch(
-                lmax_struct=int(self.lmax),
+            local = periodic_ewald_sums_for_source(
+                source_index=source,
+                lmax=self.lmax,
                 k=self.k,
-                destinations=pos[dest],
-                source=pos[source],
+                positions=pos,
+                destination_indices=dest,
                 lattice=self.periodic.lattice,
                 k_parallel=self.k_parallel,
                 eta=self._ewald_eta(),
                 real_shells=options.real_shells,
                 reciprocal_shells=options.reciprocal_shells,
-                shell_tolerance=float(options.shell_tolerance),
-                max_shells=int(options.max_shells),
-                dtype=np.complex128,
+                shell_tolerance=options.shell_tolerance,
+                max_shells=options.max_shells,
                 workspace=self._workspace(),
             )
-            sums[start:stop] = local[:, degrees, orders].astype(self.dtype, copy=False)
+            sums[start:stop] = pack_structural_channels(
+                local, degrees, orders, dtype=self.dtype, xp=np
+            )
+            del local
         self._near_structural_sums = sums
 
     def _reshape_rayleigh_input(self, x: Array) -> tuple[Array, bool]:
-        arr_raw = np.asarray(x, dtype=self.dtype)
-        expected = self.n_particles * self.n_modes
-        if arr_raw.ndim == 1:
-            if arr_raw.size != expected:
-                raise ValueError(f"Input length must match n_particles * n_modes ({expected}).")
-            return arr_raw.reshape(self.n_particles, self.n_modes, 1), True
-        if arr_raw.ndim == 2:
-            if arr_raw.shape[0] != expected:
-                raise ValueError(
-                    f"Input first dimension must match n_particles * n_modes ({expected})."
-                )
-            return arr_raw.reshape(self.n_particles, self.n_modes, arr_raw.shape[1]), False
-        raise ValueError(f"Input must be 1D or 2D. Got shape {arr_raw.shape}.")
+        values = np.asarray(x, dtype=self.dtype)
+        return particle_states(values, self.n_particles, self.lmax), values.ndim == 1
 
     def _flatten_rayleigh_output(self, values: Array, *, squeezed: bool) -> Array:
         flat = np.asarray(values, dtype=self.dtype).reshape(
@@ -322,14 +315,14 @@ class PeriodicCouplingOperator:
         sums = self._near_structural_sums
         if sums is None:
             raise RuntimeError("Periodic near Ewald cache population failed.")
-        tensor = self._near_contraction_tensor()
+        projection = self._projection()
         for source in range(self.n_particles):
             start = int(indptr[source])
             stop = int(indptr[source + 1])
             if start == stop:
                 continue
-            y[destinations[start:stop]] += np.einsum(
-                "av,ijv,jr->air", sums[start:stop], tensor, arr[source], optimize=True
+            y[destinations[start:stop]] += projection.forward(
+                sums[None, start:stop], arr[source : source + 1]
             )
         return np.asarray(y, dtype=self.dtype)
 
@@ -355,19 +348,15 @@ class PeriodicCouplingOperator:
         sums = self._near_structural_sums
         if sums is None:
             raise RuntimeError("Periodic near Ewald cache population failed.")
-        tensor = self._near_contraction_tensor()
+        projection = self._projection()
         for source in range(self.n_particles):
             start = int(indptr[source])
             stop = int(indptr[source + 1])
             if start == stop:
                 continue
-            contribution = np.einsum(
-                "av,ijv,air->jr",
-                sums[start:stop],
-                tensor,
-                arr_conj[destinations[start:stop]],
-                optimize=True,
-            )
+            contribution = projection.transpose(
+                sums[None, start:stop], arr_conj[destinations[start:stop]]
+            )[0]
             np.conjugate(contribution, out=contribution)
             y[source] += contribution
         return np.asarray(y, dtype=self.dtype)
@@ -386,12 +375,16 @@ class PeriodicCouplingOperator:
 
     def _apply_rayleigh(self, x: Array) -> Array:
         arr, squeezed = self._reshape_rayleigh_input(x)
+        if arr.shape[-1] == 0:
+            return self._flatten_rayleigh_output(np.empty_like(arr), squeezed=squeezed)
         y = self._apply_rayleigh_far_reshaped(arr)
         self._apply_rayleigh_near_reshaped(arr, target=y)
         return self._flatten_rayleigh_output(y, squeezed=squeezed)
 
     def _apply_rayleigh_adjoint(self, x: Array) -> Array:
         arr, squeezed = self._reshape_rayleigh_input(x)
+        if arr.shape[-1] == 0:
+            return self._flatten_rayleigh_output(np.empty_like(arr), squeezed=squeezed)
         y = self._apply_rayleigh_far_adjoint_reshaped(arr)
         self._apply_rayleigh_near_adjoint_reshaped(arr, target=y)
         return self._flatten_rayleigh_output(y, squeezed=squeezed)
@@ -412,25 +405,7 @@ class PeriodicCouplingOperator:
                 ab5=self.ab5,
                 dtype=self.dtype,
             )
-        options = self.periodic.options
-        return apply_periodic_ewald_adjoint_sum(
-            lmax=int(self.lmax),
-            k=self.k,
-            positions=self.positions,
-            x=x,
-            lattice=self.periodic.lattice,
-            k_parallel=self.k_parallel,
-            eta=self._ewald_eta(),
-            real_shells=options.real_shells,
-            reciprocal_shells=options.reciprocal_shells,
-            ab5=self.ab5,
-            shell_tolerance=float(options.shell_tolerance),
-            max_shells=int(options.max_shells),
-            dtype=self.dtype,
-            block_cache=self._ewald_block_cache if self.cache_blocks else None,
-            workspace=self._workspace(),
-            contraction_tensor=self._contraction_tensor(),
-        )
+        return self._apply_ewald(x, adjoint=True)
 
     def apply(self, x: Array) -> Array:
         """Apply the configured periodic coupling model to stacked coefficients."""
@@ -449,13 +424,29 @@ class PeriodicCouplingOperator:
             )
         if method == "rayleigh":
             return self._apply_rayleigh(x)
+        return self._apply_ewald(x, adjoint=False)
+
+    def _apply_ewald(self, x: Array, *, adjoint: bool) -> Array:
+        values = np.asarray(x, dtype=self.dtype)
+        states = particle_states(values, self.n_particles, self.lmax)
+        if states.shape[-1] == 0 or self.n_particles == 0:
+            return np.empty(values.shape, dtype=self.dtype)
+        if self.cache_blocks:
+            self.populate()
+            matrix = self._dense_w_cache
+            assert matrix is not None
+            if adjoint:
+                result = matrix.T @ np.conjugate(values)
+                return np.conjugate(result, out=result)
+            return np.asarray(matrix @ values)
+        if self.cache_structural_sums:
+            self.populate()
         options = self.periodic.options
-        workspace = self._workspace()
         return apply_periodic_ewald_sum(
             lmax=int(self.lmax),
             k=self.k,
             positions=self.positions,
-            x=x,
+            x=values,
             lattice=self.periodic.lattice,
             k_parallel=self.k_parallel,
             eta=self._ewald_eta(),
@@ -465,13 +456,49 @@ class PeriodicCouplingOperator:
             shell_tolerance=float(options.shell_tolerance),
             max_shells=int(options.max_shells),
             dtype=self.dtype,
-            block_cache=self._ewald_block_cache if self.cache_blocks else None,
-            workspace=workspace,
-            contraction_tensor=self._contraction_tensor(),
+            structural_cache=self._ewald_structural_cache,
+            workspace=None if self.cache_structural_sums else self._workspace(),
+            projection=self._projection(),
+            adjoint=adjoint,
         )
 
+    def _populate_structural_cache(self, *, show_progress: bool) -> None:
+        if self._ewald_structural_cache is not None:
+            return
+        projection = self._projection()
+        ns = self.n_particles
+        cache = np.empty((ns, ns, (2 * self.lmax + 1) ** 2), dtype=self.dtype)
+        options = self.periodic.options
+        sources: Iterable[int] = range(ns)
+        if show_progress:
+            sources = tqdm(sources, total=ns, desc="Populate periodic structural cache")
+        for source in sources:
+            sums = periodic_ewald_sums_for_source(
+                source_index=source,
+                lmax=self.lmax,
+                k=self.k,
+                positions=self.positions,
+                lattice=self.periodic.lattice,
+                k_parallel=self.k_parallel,
+                eta=self._ewald_eta(),
+                real_shells=options.real_shells,
+                reciprocal_shells=options.reciprocal_shells,
+                shell_tolerance=options.shell_tolerance,
+                max_shells=options.max_shells,
+                workspace=self._workspace(),
+            )
+            cache[source] = projection.pack(sums)
+            del sums
+        self._ewald_structural_cache = cache
+        self._ewald_shell_workspace = None
+
     def populate(self, *, show_progress: bool = False) -> None:
-        """Eagerly populate reusable periodic coupling data."""
+        """Prepare the cache selected by the periodic coupling policy.
+
+        Rayleigh retains its exact-near structural channels. Ewald can
+        retain a contiguous modal matrix for BLAS or structural channels
+        for repeated contractions.
+        """
         if self.periodic.options.method == "rayleigh":
             plan = self._rayleigh_plan()
             if show_progress:
@@ -484,20 +511,40 @@ class PeriodicCouplingOperator:
             self._populate_near_structural_sums(show_progress=show_progress)
             self._release_rayleigh_preparation_state()
             return
-        if self.periodic.options.method != "ewald" or not self.cache_blocks:
+        if self.cache_structural_sums:
+            self._populate_structural_cache(show_progress=show_progress)
             return
-        pos = np.asarray(self.positions, dtype=float).reshape(-1, 3)
-        ns = pos.shape[0]
-        options = self.periodic.options
-        workspace = self._workspace()
+        if (
+            self.periodic.options.method != "ewald"
+            or not self.cache_blocks
+            or self._dense_w_cache is not None
+        ):
+            return
+        ns, nm = self.n_particles, self.n_modes
+        matrix = np.empty((ns * nm, ns * nm), dtype=self.dtype)
+        matrix_blocks = matrix.reshape(ns, nm, ns, nm).transpose(2, 0, 1, 3)
         sources: Iterable[int] = range(ns)
         if show_progress:
             sources = tqdm(sources, total=ns, desc="Populate periodic W cache")
-        fill_periodic_ewald_block_cache(
-            cache=self._ewald_block_cache,
-            lmax=int(self.lmax),
+        try:
+            for source in sources:
+                matrix_blocks[source] = self._compute_blocks_for_source(source)
+        finally:
+            self._block_projection_cache = None
+            self._ewald_shell_workspace = None
+        self._dense_w_cache = expose_read_only_view(matrix)
+
+    def _compute_blocks_for_source(self, source: int) -> Array:
+        """Expand one source, borrowing structural channels when already cached."""
+        projection = self._block_projection()
+        if self._ewald_structural_cache is not None:
+            return np.asarray(projection.blocks(self._ewald_structural_cache[source]))
+        options = self.periodic.options
+        return periodic_ewald_blocks_for_source(
+            source_index=source,
+            lmax=self.lmax,
             k=self.k,
-            positions=pos,
+            positions=self.positions,
             lattice=self.periodic.lattice,
             k_parallel=self.k_parallel,
             eta=self._ewald_eta(),
@@ -507,72 +554,35 @@ class PeriodicCouplingOperator:
             dtype=self.dtype,
             shell_tolerance=float(options.shell_tolerance),
             max_shells=int(options.max_shells),
-            source_indices=sources,
-            workspace=workspace,
-            contraction_tensor=self._contraction_tensor(),
+            workspace=self._workspace(),
+            projection=projection,
         )
 
     def iter_source_block_batches(
         self, *, show_progress: bool = False, for_dense_assembly: bool = False
     ) -> Iterable[SourceBlockBatch]:
-        """Yield exact Ewald source-major blocks for dense assembly."""
-        pos = np.asarray(self.positions, dtype=float).reshape(-1, 3)
-        options = self.periodic.options
-        workspace = self._workspace()
-        sources: Iterable[int] = range(pos.shape[0])
+        """Borrow resident W blocks or generate them without populating dense W."""
+        if self.cache_structural_sums:
+            self.populate(show_progress=show_progress)
+        ns, nm = self.n_particles, self.n_modes
+        matrix = self._dense_w_cache
+        matrix_blocks = (
+            None if matrix is None else matrix.reshape(ns, nm, ns, nm).transpose(2, 0, 1, 3)
+        )
+        sources: Iterable[int] = range(ns)
         if show_progress:
-            sources = tqdm(sources, total=pos.shape[0], desc="Build periodic source blocks")
-        for source_index in sources:
-            source = int(source_index)
-            if self.cache_blocks:
-                fill_periodic_ewald_block_cache(
-                    cache=self._ewald_block_cache,
-                    lmax=int(self.lmax),
-                    k=self.k,
-                    positions=pos,
-                    lattice=self.periodic.lattice,
-                    k_parallel=self.k_parallel,
-                    eta=self._ewald_eta(),
-                    real_shells=options.real_shells,
-                    reciprocal_shells=options.reciprocal_shells,
-                    ab5=self.ab5,
-                    dtype=self.dtype,
-                    shell_tolerance=float(options.shell_tolerance),
-                    max_shells=int(options.max_shells),
-                    source_indices=(source,),
-                    workspace=workspace,
-                    contraction_tensor=self._contraction_tensor(),
+            sources = tqdm(sources, total=ns, desc="Build periodic source blocks")
+        try:
+            for source in sources:
+                blocks = (
+                    self._compute_blocks_for_source(source)[None, ...]
+                    if matrix_blocks is None
+                    else matrix_blocks[source : source + 1]
                 )
-                blocks = np.stack(
-                    [
-                        self._ewald_block_cache[(destination, source)]
-                        for destination in range(pos.shape[0])
-                    ],
-                    axis=0,
-                )
-            else:
-                blocks = periodic_ewald_blocks_for_source(
-                    source_index=source,
-                    lmax=int(self.lmax),
-                    k=self.k,
-                    positions=pos,
-                    lattice=self.periodic.lattice,
-                    k_parallel=self.k_parallel,
-                    eta=self._ewald_eta(),
-                    real_shells=options.real_shells,
-                    reciprocal_shells=options.reciprocal_shells,
-                    ab5=self.ab5,
-                    dtype=self.dtype,
-                    shell_tolerance=float(options.shell_tolerance),
-                    max_shells=int(options.max_shells),
-                    workspace=workspace,
-                    contraction_tensor=self._contraction_tensor(),
-                )
-            yield SourceBlockBatch(
-                source_indices=(source,),
-                blocks=np.asarray(blocks, dtype=self.dtype)[None, ...],
-            )
-            del blocks
+                yield SourceBlockBatch(source_indices=(source,), blocks=blocks)
+                del blocks
+        finally:
+            self._block_projection_cache = None
 
     def supports_source_block_dense_assembly(self) -> bool:
         """Return whether exact Ewald source blocks match the configured apply."""

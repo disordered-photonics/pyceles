@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from functools import cache, lru_cache
+from functools import lru_cache
 from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 
-from pyceles._arrays import expose_read_only_view
 from pyceles.core.conversions import transformation_coefficients
 from pyceles.core.indexing import index_vswf, iter_modes, n_modes
 from pyceles.core.lattice import RectangularLattice2D
@@ -50,7 +49,7 @@ def rayleigh_near_cache_estimate(
     ctype = np.dtype(dtype)
     if ctype not in {np.dtype(np.complex64), np.dtype(np.complex128)}:
         raise TypeError(f"Rayleigh near caches require complex64 or complex128. Got {ctype!r}.")
-    channels = int(valid_structural_indices(int(lmax))[0].size)
+    channels = (2 * int(lmax) + 1) ** 2
     return RayleighNearCacheEstimate(
         pair_count=count,
         structural_channels=channels,
@@ -269,21 +268,6 @@ def resolve_rayleigh_half_width(
         tolerance=float(tolerance),
         max_shells=int(max_shells),
     )
-
-
-@cache
-def valid_structural_indices(lmax: int) -> tuple[Array, Array]:
-    """Return dense-table indices for all valid ``(p, m)`` channels."""
-    order = 2 * int(lmax)
-    degrees: list[int] = []
-    orders: list[int] = []
-    for degree in range(order + 1):
-        for azimuthal_order in range(-degree, degree + 1):
-            degrees.append(degree)
-            orders.append(azimuthal_order + order)
-    degree_array = np.asarray(degrees, dtype=np.int32)
-    order_array = np.asarray(orders, dtype=np.int32)
-    return expose_read_only_view(degree_array), expose_read_only_view(order_array)
 
 
 @dataclass(frozen=True)
@@ -1141,5 +1125,4 @@ __all__ = [
     "resolve_rayleigh_half_width",
     "resolve_rayleigh_mode_chunk_size",
     "resolve_rayleigh_z_cut",
-    "valid_structural_indices",
 ]

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cache
+from math import isqrt
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+from scipy.sparse import csr_matrix
 
 from pyceles._arrays import expose_read_only_view
 from pyceles.core.indexing import iter_modes, n_modes
@@ -33,6 +37,40 @@ def _nonzero_structural_entries(
 
 
 @cache
+def structural_channel_indices(order: int) -> tuple[Array, Array]:
+    """Dense-table indices for degree-major valid (p, m) channels."""
+    degrees = np.repeat(np.arange(order + 1, dtype=np.int32), 2 * np.arange(order + 1) + 1)
+    orders = np.concatenate([np.arange(-p, p + 1, dtype=np.int32) for p in range(order + 1)])
+    return expose_read_only_view(degrees), expose_read_only_view(orders + order)
+
+
+def _projection_data(
+    *,
+    n_out: int,
+    order: int,
+    rows: Array,
+    columns: Array,
+    channels: Array,
+    values: Array,
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Arrange nonzero entries as (channel, output mode) by input-mode CSR."""
+    degrees, orders = structural_channel_indices(order)
+    projection_rows = channels * n_out + rows
+    permutation = np.argsort(projection_rows, kind="stable")
+    counts = np.bincount(projection_rows, minlength=len(degrees) * n_out)
+    indptr = np.empty(len(counts) + 1, dtype=np.int64)
+    indptr[0] = 0
+    np.cumsum(counts, out=indptr[1:])
+    return (
+        degrees,
+        orders,
+        expose_read_only_view(indptr),
+        expose_read_only_view(columns[permutation].astype(np.int32)),
+        expose_read_only_view(values[permutation]),
+    )
+
+
+@cache
 def rectangular_projection_data(
     lmax_out: int, lmax_in: int
 ) -> tuple[Array, Array, Array, Array, Array]:
@@ -45,29 +83,41 @@ def rectangular_projection_data(
     """
     if min(lmax_out, lmax_in) < 1:
         raise ValueError("Translation orders must be positive")
-    order = lmax_out + lmax_in
-    n_out = n_modes(lmax_out)
-    degrees = np.repeat(np.arange(order + 1, dtype=np.int32), 2 * np.arange(order + 1) + 1)
-    orders = np.concatenate([np.arange(-p, p + 1, dtype=np.int32) for p in range(order + 1)])
     dst, src, p, m, values = _rectangular_translation_entries(lmax_out, lmax_in)
-    projection_rows = (p * p + p + m) * n_out + dst
-    permutation = np.argsort(projection_rows, kind="stable")
-    counts = np.bincount(projection_rows, minlength=len(degrees) * n_out)
-    indptr = np.empty(len(counts) + 1, dtype=np.int64)
-    indptr[0] = 0
-    np.cumsum(counts, out=indptr[1:])
-    return (
-        expose_read_only_view(degrees),
-        expose_read_only_view(orders + order),
-        expose_read_only_view(indptr),
-        expose_read_only_view(src[permutation].astype(np.int32)),
-        expose_read_only_view(values[permutation]),
+    return _projection_data(
+        n_out=n_modes(lmax_out),
+        order=lmax_out + lmax_in,
+        rows=dst,
+        columns=src,
+        channels=p * p + p + m,
+        values=values,
+    )
+
+
+def square_projection_data(
+    *, lmax: int, ab5: Array, dtype: npt.DTypeLike
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Use the explicitly supplied square coefficients for the same CSR map."""
+    nm, order = n_modes(lmax), 2 * lmax
+    angular = np.asarray(ab5, dtype=dtype)
+    if angular.shape != (nm, nm, order + 1):
+        raise ValueError(f"`ab5` must have shape {(nm, nm, order + 1)}. Got {angular.shape}.")
+    modes = np.asarray([m for _, _, m, _ in iter_modes(lmax)])
+    rows, columns, channels, values = _nonzero_structural_entries(angular, modes, modes)
+    return _projection_data(
+        n_out=nm,
+        order=order,
+        rows=rows,
+        columns=columns,
+        channels=channels,
+        values=values,
     )
 
 
 def clear_caches() -> None:
     """Release process-global rectangular translation contractions."""
     rectangular_projection_data.cache_clear()
+    structural_channel_indices.cache_clear()
 
 
 def free_space_structural_sums(
@@ -260,40 +310,104 @@ def transpose_sparse_translation_contraction(
     )
 
 
-def translation_contraction_tensor(
-    *,
-    lmax: int,
-    ab5: Array,
-    dtype: npt.DTypeLike | None = None,
-) -> Array:
-    """Return the dense tensor that contracts scalar structural sums into W blocks.
+def pack_structural_channels(
+    sums: Any, degrees: Any, orders: Any, *, dtype: npt.DTypeLike, xp: Any
+) -> Any:
+    """Gather valid degree-major channels from completed wide sums into native storage."""
+    return xp.ascontiguousarray(sums[..., degrees, orders], dtype=dtype)
 
-    For a fixed ``lmax`` and translation ``ab5`` table, periodic Ewald block
-    assembly repeatedly performs the same sparse selection/contraction:
 
-    ``block[dst, src] = sum_p ab5[dst, src, p] * S[p, m_src - m_dst]``.
+@dataclass(frozen=True)
+class StructuralProjection:
+    """One square sparse angular layout, on the backend that consumes it.
 
-    Building this tensor once removes Python-level mode-pair loops from dense
-    block-cache population and from the matrix-free batched ``W @ x`` path.
-    The tensor is small for the low orders used by typical pyceles examples.
+    Action layout: (channel, output mode) by input mode. Block layout:
+    (output mode, input mode) by channel. Keep only the layout needed by
+    the consumer. Structural sums are always packed after wide evaluation.
     """
-    lmax_i = int(lmax)
-    nm = n_modes(lmax_i)
-    order = 2 * lmax_i
-    ab5_arr = np.asarray(ab5)
-    expected_ab5_shape = (nm, nm, order + 1)
-    if ab5_arr.shape != expected_ab5_shape:
-        raise ValueError(f"`ab5` must have shape {expected_ab5_shape}. Got {ab5_arr.shape}.")
-    out_dtype = (
-        np.dtype(dtype) if dtype is not None else np.result_type(ab5_arr.dtype, np.complex64)
-    )
-    tensor = np.zeros((nm, nm, order + 1, 2 * order + 1), dtype=out_dtype)
-    m_offset = order
-    modes = tuple(iter_modes(lmax_i))
-    for _tau_dst, _l_dst, m_dst, dst_idx in modes:
-        for _tau_src, _l_src, m_src, src_idx in modes:
-            tensor[dst_idx, src_idx, :, m_src - m_dst + m_offset] = ab5_arr[dst_idx, src_idx, :]
-    return tensor
+
+    matrix: Any
+    degrees: Any
+    orders: Any
+    n_modes: int
+    block_layout: bool
+    xp: Any
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        lmax: int,
+        ab5: Array,
+        dtype: npt.DTypeLike,
+        block_layout: bool = False,
+        xp: Any = np,
+        sparse_factory: Any = csr_matrix,
+    ) -> StructuralProjection:
+        nm, order = n_modes(lmax), 2 * lmax
+        if block_layout:
+            angular = np.asarray(ab5, dtype=dtype)
+            if angular.shape != (nm, nm, order + 1):
+                raise ValueError("Invalid square angular table shape.")
+            modes = np.asarray([m for _, _, m, _ in iter_modes(lmax)])
+            rows, columns, channels, values = _nonzero_structural_entries(angular, modes, modes)
+            degrees, orders = structural_channel_indices(order)
+            # np.nonzero enumerates mode pairs and degrees in C order.
+            counts = np.bincount(rows * nm + columns, minlength=nm * nm)
+            indptr = np.empty(nm * nm + 1, dtype=np.int64)
+            indptr[0] = 0
+            np.cumsum(counts, out=indptr[1:])
+            indices = channels.astype(np.int32)
+            shape = (nm * nm, len(degrees))
+        else:
+            degrees, orders, indptr, indices, values = square_projection_data(
+                lmax=lmax, ab5=ab5, dtype=dtype
+            )
+            shape = (len(degrees) * nm, nm)
+
+        # GPU uploads may be asynchronous by default; these host arrays are
+        # setup-local, so complete their transfers before dropping ownership.
+        def upload(array: Array) -> Any:
+            return np.asarray(array) if xp is np else xp.asarray(array, blocking=True)
+
+        matrix = sparse_factory((upload(values), upload(indices), upload(indptr)), shape=shape)
+        return cls(matrix, upload(degrees), upload(orders), nm, block_layout, xp)
+
+    def pack(self, sums: Any) -> Any:
+        """Gather valid channels, then narrow to the operator precision."""
+        order = isqrt(int(self.orders.size)) - 1
+        if sums.ndim < 2 or sums.shape[-2:] != (order + 1, 2 * order + 1):
+            raise ValueError("Invalid structural table shape.")
+        return pack_structural_channels(
+            sums, self.degrees, self.orders, dtype=self.matrix.dtype, xp=self.xp
+        )
+
+    def blocks(self, packed: Any) -> Any:
+        if not self.block_layout:
+            raise ValueError("Block assembly requires a mode-pair projection.")
+        nm, nv = self.n_modes, int(self.degrees.size)
+        flat = packed.reshape(-1, nv)
+        blocks = (self.matrix @ flat.T).T
+        return blocks.reshape(*packed.shape[:-1], nm, nm)
+
+    def forward(self, packed: Any, states: Any) -> Any:
+        """(source, destination, channel) times (source, mode, RHS)."""
+        if self.block_layout:
+            raise ValueError("Action requires a channel-major projection.")
+        ns, nm, nrhs = states.shape
+        nv = int(self.degrees.size)
+        projected = self.matrix @ states.transpose(1, 0, 2).reshape(nm, ns * nrhs)
+        projected = projected.reshape(nv, nm, ns, nrhs)
+        return self.xp.einsum("sdv,visr->dir", packed, projected, optimize=True)
+
+    def transpose(self, packed: Any, states: Any) -> Any:
+        """Non-conjugated transpose; callers reuse it as conj(W.T @ conj(x))."""
+        if self.block_layout:
+            raise ValueError("Action requires a channel-major projection.")
+        ns, nm, nrhs = packed.shape[0], self.n_modes, states.shape[2]
+        projected = self.xp.einsum("sdv,dir->visr", packed, states, optimize=True)
+        result = self.matrix.T @ projected.reshape(-1, ns * nrhs)
+        return result.reshape(nm, ns, nrhs).transpose(1, 0, 2)
 
 
 def blocks_from_structural_sums(
@@ -302,57 +416,45 @@ def blocks_from_structural_sums(
     structural_sums: Array,
     ab5: Array,
     dtype: npt.DTypeLike = np.complex128,
-    contraction_tensor: Array | None = None,
+    projection: StructuralProjection | None = None,
 ) -> Array:
-    """Assemble one or more SVWF translation blocks from scalar structural sums.
+    """Assemble modal blocks without the dense azimuthal contraction tensor."""
+    prepared = (
+        projection
+        if projection is not None
+        else StructuralProjection.build(lmax=lmax, ab5=ab5, dtype=dtype, block_layout=True)
+    )
+    return np.asarray(prepared.blocks(prepared.pack(np.asarray(structural_sums))), dtype=dtype)
 
-    ``structural_sums`` can be either one table with shape ``(P, M)`` or a batch
-    with shape ``(n_destinations, P, M)``. The returned array has shape
-    ``(n_destinations, n_modes, n_modes)`` for batched input and
-    ``(n_modes, n_modes)`` for single-table input. ``dtype`` controls the
-    contraction and returned blocks even when the supplied structural table is
-    wider, as required by the periodic c64/c128 precision policy.
+
+def _single_structural_block(
+    *,
+    lmax: int,
+    structural_sums: Any,
+    ab5: Array,
+    dtype: npt.DTypeLike = np.complex128,
+    xp: Any,
+) -> Any:
+    """Assemble one block using the unique azimuthal channel of each mode pair.
+
+    In particular, a periodic self block needs no full (mode, mode, p, m)
+    tensor, even transiently. The gathered table has only (p, mode, mode)
+    entries; the completed scalar sums are contracted in the operator dtype.
     """
+    nm, order = n_modes(lmax), 2 * lmax
     out_dtype = np.dtype(dtype)
-    lmax_i = int(lmax)
-    nm = n_modes(lmax_i)
-    order = 2 * lmax_i
-    expected_sums_shape = (order + 1, 2 * order + 1)
-    sums = np.asarray(structural_sums)
-    single = False
-    if sums.shape == expected_sums_shape:
-        sums = sums[None, :, :]
-        single = True
-    if sums.ndim != 3 or sums.shape[1:] != expected_sums_shape:
-        raise ValueError(
-            "`structural_sums` must have shape "
-            f"{expected_sums_shape} or (n_destinations, {expected_sums_shape[0]}, {expected_sums_shape[1]}). "
-            f"Got {np.asarray(structural_sums).shape}."
-        )
-    # Structural Ewald tables may be retained in c128 to protect their
-    # cancellation-heavy lattice sum, while the requested operator dtype still
-    # controls the actual translation contraction.  This mirrors the finite
-    # pairwise path: c64/c128 therefore performs the dense contraction in c64
-    # without weakening the scalar Ewald reference arithmetic.
     block_dtype = np.result_type(out_dtype, np.complex64)
-    tensor = (
-        translation_contraction_tensor(lmax=lmax_i, ab5=ab5, dtype=block_dtype)
-        if contraction_tensor is None
-        else np.asarray(contraction_tensor)
-    )
-    expected_tensor_shape = (nm, nm, order + 1, 2 * order + 1)
-    if tensor.shape != expected_tensor_shape:
+    sums = xp.asarray(structural_sums, dtype=block_dtype)
+    if sums.shape != (order + 1, 2 * order + 1):
         raise ValueError(
-            f"`contraction_tensor` must have shape {expected_tensor_shape}. Got {tensor.shape}."
+            f"`structural_sums` must have shape {(order + 1, 2 * order + 1)}. Got {sums.shape}."
         )
-    blocks = np.einsum(
-        "dpm,ijpm->dij",
-        np.asarray(sums, dtype=block_dtype),
-        np.asarray(tensor, dtype=block_dtype),
-        optimize=True,
-    )
-    blocks = np.asarray(blocks, dtype=out_dtype)
-    return blocks[0] if single else blocks
+    angular = xp.asarray(ab5, dtype=block_dtype)
+    if angular.shape != (nm, nm, order + 1):
+        raise ValueError(f"`ab5` must have shape {(nm, nm, order + 1)}. Got {angular.shape}.")
+    modes = np.asarray([m for _, _, m, _ in iter_modes(lmax)], dtype=np.int32)
+    azimuth = xp.asarray(modes[None, :] - modes[:, None] + order)
+    return xp.einsum("ijp,pij->ij", angular, sums[:, azimuth]).astype(out_dtype, copy=False)
 
 
 def block_from_structural_sums(
@@ -361,18 +463,12 @@ def block_from_structural_sums(
     structural_sums: Array,
     ab5: Array,
     dtype: npt.DTypeLike = np.complex128,
-    contraction_tensor: Array | None = None,
 ) -> Array:
-    """Assemble one SVWF translation block from scalar structural sums."""
+    """Assemble one SVWF block without a full structural contraction tensor."""
     return np.asarray(
-        blocks_from_structural_sums(
-            lmax=int(lmax),
-            structural_sums=structural_sums,
-            ab5=ab5,
-            dtype=dtype,
-            contraction_tensor=contraction_tensor,
-        ),
-        dtype=np.dtype(dtype),
+        _single_structural_block(
+            lmax=lmax, structural_sums=structural_sums, ab5=ab5, dtype=dtype, xp=np
+        )
     )
 
 
@@ -383,47 +479,25 @@ def apply_structural_sums_to_vector(
     ab5: Array,
     vector: Array,
     dtype: npt.DTypeLike = np.complex128,
-    contraction_tensor: Array | None = None,
+    projection: StructuralProjection | None = None,
 ) -> Array:
-    """Apply batched scalar structural tables to one source coefficient vector.
-
-    This is the matrix-free counterpart of ``blocks_from_structural_sums``. It
-    uses the same precomputed contraction tensor when available, but contracts
-    directly with the source vector to avoid materializing one block per
-    destination.
-    """
-    out_dtype = np.dtype(dtype)
-    lmax_i = int(lmax)
-    nm = n_modes(lmax_i)
-    order = 2 * lmax_i
-    sums = np.asarray(structural_sums)
-    expected_sums_shape = (order + 1, 2 * order + 1)
-    if sums.ndim != 3 or sums.shape[1:] != expected_sums_shape:
-        raise ValueError(
-            "`structural_sums` must have shape "
-            f"(n_destinations, {expected_sums_shape[0]}, {expected_sums_shape[1]}). "
-            f"Got {sums.shape}."
-        )
-    result_dtype = np.result_type(out_dtype, np.complex64)
-    tensor = (
-        translation_contraction_tensor(lmax=lmax_i, ab5=ab5, dtype=result_dtype)
-        if contraction_tensor is None
-        else np.asarray(contraction_tensor)
+    """Apply one source's structural sums to a vector or RHS matrix."""
+    prepared = (
+        projection
+        if projection is not None
+        else StructuralProjection.build(lmax=lmax, ab5=ab5, dtype=dtype)
     )
-    expected_tensor_shape = (nm, nm, order + 1, 2 * order + 1)
-    if tensor.shape != expected_tensor_shape:
-        raise ValueError(
-            f"`contraction_tensor` must have shape {expected_tensor_shape}. Got {tensor.shape}."
-        )
-    vec = np.asarray(vector, dtype=result_dtype).reshape(nm)
-    result = np.einsum(
-        "dpm,ijpm,j->di",
-        np.asarray(sums, dtype=result_dtype),
-        np.asarray(tensor, dtype=result_dtype),
-        vec,
-        optimize=True,
-    )
-    return np.asarray(result, dtype=out_dtype)
+    nm = n_modes(lmax)
+    values = np.asarray(vector, dtype=dtype)
+    if values.ndim == 1 and values.shape == (nm,):
+        states = values[None, :, None]
+    elif values.ndim == 2 and values.shape[0] == nm:
+        states = values[None, :, :]
+    else:
+        raise ValueError("Invalid source coefficient shape.")
+    sums = prepared.pack(np.asarray(structural_sums))[None, ...]
+    result = np.asarray(prepared.forward(sums, states), dtype=dtype)
+    return result[..., 0] if values.ndim == 1 else result
 
 
 def apply_structural_sums_to_vector_adjoint(
@@ -433,58 +507,26 @@ def apply_structural_sums_to_vector_adjoint(
     ab5: Array,
     vector: Array,
     dtype: npt.DTypeLike = np.complex128,
-    contraction_tensor: Array | None = None,
+    projection: StructuralProjection | None = None,
 ) -> Array:
-    """Apply the exact adjoint of ``apply_structural_sums_to_vector``.
-
-    ``structural_sums`` is destination-major while ``vector`` contains one
-    source vector per destination.  Contracting the conjugated structural
-    table and translation tensor directly avoids materialising dense blocks
-    when an Ewald matvec is used by an adjoint solver.
-    """
-    out_dtype = np.dtype(dtype)
-    lmax_i = int(lmax)
-    nm = n_modes(lmax_i)
-    order = 2 * lmax_i
-    sums = np.asarray(structural_sums)
-    expected_sums_shape = (order + 1, 2 * order + 1)
-    if sums.ndim != 3 or sums.shape[1:] != expected_sums_shape:
-        raise ValueError(
-            "`structural_sums` must have shape "
-            f"(n_destinations, {expected_sums_shape[0]}, {expected_sums_shape[1]}). "
-            f"Got {sums.shape}."
-        )
-    result_dtype = np.result_type(out_dtype, np.complex64)
-    tensor = (
-        translation_contraction_tensor(lmax=lmax_i, ab5=ab5, dtype=result_dtype)
-        if contraction_tensor is None
-        else np.asarray(contraction_tensor)
+    """Apply the Hermitian adjoint for one source and multiple destinations."""
+    prepared = (
+        projection
+        if projection is not None
+        else StructuralProjection.build(lmax=lmax, ab5=ab5, dtype=dtype)
     )
-    expected_tensor_shape = (nm, nm, order + 1, 2 * order + 1)
-    if tensor.shape != expected_tensor_shape:
-        raise ValueError(
-            f"`contraction_tensor` must have shape {expected_tensor_shape}. Got {tensor.shape}."
-        )
-    values = np.asarray(vector, dtype=result_dtype)
-    if values.ndim == 2 and values.shape == (sums.shape[0], nm):
-        values = values[:, :, None]
-        squeezed = True
-    elif values.ndim == 3 and values.shape[:2] == (sums.shape[0], nm):
-        squeezed = False
+    sums = prepared.pack(np.asarray(structural_sums))[None, ...]
+    values = np.asarray(vector, dtype=dtype)
+    if values.ndim == 2:
+        states = values[..., None]
+    elif values.ndim == 3:
+        states = values
     else:
-        raise ValueError(
-            "`vector` must have shape (n_destinations, n_modes) or (n_destinations, n_modes, nrhs)."
-        )
-    result = np.einsum(
-        "dpm,ijpm,dir->jr",
-        np.asarray(sums, dtype=result_dtype),
-        np.asarray(tensor, dtype=result_dtype),
-        np.conjugate(values),
-        optimize=True,
-    )
-    np.conjugate(result, out=result)
-    result = np.asarray(result, dtype=out_dtype)
-    return result[:, 0] if squeezed else result
+        raise ValueError("Invalid receiving coefficient shape.")
+    if states.shape[:2] != (sums.shape[1], n_modes(lmax)):
+        raise ValueError("Invalid receiving coefficient shape.")
+    result = np.conjugate(np.asarray(prepared.transpose(sums, np.conjugate(states))[0]))
+    return result[:, 0] if values.ndim == 2 else result
 
 
 def periodic_direct_structural_block(
@@ -529,6 +571,5 @@ __all__ = [
     "free_space_structural_sums",
     "periodic_direct_structural_block",
     "sparse_translation_contraction",
-    "translation_contraction_tensor",
     "transpose_sparse_translation_contraction",
 ]

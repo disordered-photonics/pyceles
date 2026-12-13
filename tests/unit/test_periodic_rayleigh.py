@@ -757,7 +757,9 @@ def test_hybrid_operator_is_exact_when_every_pair_is_in_near_band() -> None:
     assert hybrid._self_block_cache is not None
 
 
-def test_complex64_hybrid_stores_near_structural_sums_in_compute_dtype() -> None:
+def test_complex64_hybrid_stores_near_structural_sums_in_compute_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     positions = np.asarray(
         [[0.0, 0.0, 0.0], [100.0, 30.0, 100.0], [40.0, -20.0, 900.0]],
         dtype=float,
@@ -785,13 +787,17 @@ def test_complex64_hybrid_stores_near_structural_sums_in_compute_dtype() -> None
         circumscribing_radii=np.full(positions.shape[0], 40.0),
     )
 
+    def reject_block_projection():
+        raise AssertionError("Rayleigh must not prepare a batched block projection")
+
+    monkeypatch.setattr(hybrid, "_block_projection", reject_block_projection)
     hybrid.populate()
 
     assert hybrid._near_structural_sums is not None
     assert hybrid._near_structural_sums.dtype == np.dtype(np.complex64)
-    assert hybrid._near_contraction_tensor_cache is not None
+    assert hybrid._projection_cache is not None
     assert hybrid._ewald_shell_workspace is None
-    assert hybrid._structural_contraction_tensor is None
+    assert hybrid._block_projection_cache is None
 
 
 def test_hybrid_operator_uses_rayleigh_only_for_far_pairs() -> None:
@@ -929,7 +935,7 @@ def test_cupy_rayleigh_release_drops_only_ewald_preparation_state(
     )
     monkeypatch.setattr(operator, "_near_sparse_contraction_device", lambda: compact_sparse)
     operator._workspace = cast(Any, object())
-    operator._contraction_tensor_gpu = cast(Any, object())
+    operator._block_projection_gpu = cast(Any, object())
     operator._self_correction_gpu = cast(Any, object())
     operator._self_block_gpu = np.ones((1, 1), dtype=np.complex64)
     operator._near_structural_sums_gpu = np.ones((1, 1), dtype=np.complex64)
@@ -937,7 +943,7 @@ def test_cupy_rayleigh_release_drops_only_ewald_preparation_state(
     operator._release_rayleigh_preparation_state()
 
     assert operator._workspace is None
-    assert operator._contraction_tensor_gpu is None
+    assert operator._block_projection_gpu is None
     assert operator._self_correction_gpu is None
     assert operator._self_block_gpu is not None
     assert operator._near_structural_sums_gpu is not None

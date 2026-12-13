@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from _periodic_reference import translation_contraction_tensor
 from scipy.sparse import csr_matrix
 
 import pyceles as pcl
@@ -16,7 +17,7 @@ from pyceles.core.periodic.structural import (
     periodic_direct_structural_block,
     rectangular_projection_data,
     sparse_translation_contraction,
-    translation_contraction_tensor,
+    square_projection_data,
 )
 from pyceles.core.translation import (
     _translation_ab5_table_cached,
@@ -333,8 +334,6 @@ def test_batched_structural_blocks_match_single_block_assembly() -> None:
         + 1j * rng.normal(size=(4, order + 1, 2 * order + 1))
     ).astype(np.complex128)
     ab5 = translation_ab5_table(lmax, dtype=np.complex128)
-    tensor = translation_contraction_tensor(lmax=lmax, ab5=ab5)
-
     expected = np.zeros((sums.shape[0], n_modes(lmax), n_modes(lmax)), dtype=np.complex128)
     for d in range(sums.shape[0]):
         for _tau_dst, _l_dst, m_dst, dst_idx in iter_modes(lmax):
@@ -347,7 +346,6 @@ def test_batched_structural_blocks_match_single_block_assembly() -> None:
         structural_sums=sums,
         ab5=ab5,
         dtype=np.complex128,
-        contraction_tensor=tensor,
     )
 
     np.testing.assert_allclose(actual, expected, rtol=3e-15, atol=3e-15)
@@ -375,3 +373,75 @@ def test_sparse_translation_contraction_matches_dense_valid_channels(lmax: int) 
             start:stop
         ]
     np.testing.assert_array_equal(reconstructed, compact)
+
+
+@pytest.mark.parametrize("lmax", [1, 3, 5])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_single_block_and_square_projection_match_dense_reference(lmax, dtype):
+    rng = np.random.default_rng(128)
+    nm, order = n_modes(lmax), 2 * lmax
+    ab5 = translation_ab5_table(lmax, dtype=np.complex128)
+    sums = rng.normal(size=(4, order + 1, 2 * order + 1)) + 1j * rng.normal(
+        size=(4, order + 1, 2 * order + 1)
+    )
+    # Physical structural tables have only |m| <= p channels.
+    for degree in range(order + 1):
+        sums[:, degree, : order - degree] = 0
+        sums[:, degree, order + degree + 1 :] = 0
+    sums = sums.astype(dtype)
+    vector = (rng.normal(size=(nm, 3)) + 1j * rng.normal(size=(nm, 3))).astype(dtype)
+    receiver = (rng.normal(size=(4, nm, 3)) + 1j * rng.normal(size=(4, nm, 3))).astype(dtype)
+    dense = translation_contraction_tensor(lmax=lmax, ab5=ab5, dtype=dtype)
+    blocks = np.einsum("apm,ijpm->aij", sums, dense, optimize=True)
+    p, m, indptr, inputs, values = square_projection_data(lmax=lmax, ab5=ab5, dtype=dtype)
+    projection = csr_matrix((values, inputs, indptr), shape=(len(p) * nm, nm))
+    actual = np.stack(
+        [
+            block_from_structural_sums(lmax=lmax, structural_sums=s, ab5=ab5, dtype=dtype)
+            for s in sums
+        ]
+    )
+    projected = (projection @ vector).reshape(len(p), nm, 3)
+    forward = np.einsum("av,vir->air", sums[:, p, m], projected)
+    adjoint = np.conjugate(
+        projection.T
+        @ np.einsum("av,air->vir", sums[:, p, m], receiver.conj()).reshape(len(p) * nm, 3)
+    )
+    tol = 100 * np.finfo(np.empty((), dtype=dtype).real.dtype).eps
+    np.testing.assert_allclose(actual, blocks, rtol=tol, atol=tol)
+    np.testing.assert_allclose(forward, blocks @ vector, rtol=tol, atol=tol)
+    np.testing.assert_allclose(
+        adjoint, np.einsum("aij,air->jr", blocks.conj(), receiver), rtol=tol, atol=tol
+    )
+    assert forward.dtype == adjoint.dtype == np.dtype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_structural_projection_batched_actions(dtype):
+    from pyceles.core.periodic.structural import StructuralProjection
+
+    lmax = 3
+    nm, order = n_modes(lmax), 2 * lmax
+    rng = np.random.default_rng(42)
+    ab5 = translation_ab5_table(lmax)
+    sums = rng.normal(size=(2, 4, order + 1, 2 * order + 1)) + 1j * rng.normal(
+        size=(2, 4, order + 1, 2 * order + 1)
+    )
+    x = (rng.normal(size=(2, nm, 3)) + 1j * rng.normal(size=(2, nm, 3))).astype(dtype)
+    z = (rng.normal(size=(4, nm, 3)) + 1j * rng.normal(size=(4, nm, 3))).astype(dtype)
+    dense = translation_contraction_tensor(lmax=lmax, ab5=ab5, dtype=dtype)
+    blocks = np.einsum("sdpm,ijpm->sdij", sums.astype(dtype), dense)
+    action = StructuralProjection.build(lmax=lmax, ab5=ab5, dtype=dtype)
+    packed = action.pack(sums)
+    assembly = StructuralProjection.build(lmax=lmax, ab5=ab5, dtype=dtype, block_layout=True)
+    tol = 2e-5 if dtype == np.complex64 else 2e-13
+    np.testing.assert_allclose(assembly.blocks(packed), blocks, rtol=tol, atol=tol)
+    np.testing.assert_allclose(
+        action.forward(packed, x), np.einsum("sdij,sjr->dir", blocks, x), rtol=tol, atol=tol
+    )
+    np.testing.assert_allclose(
+        action.transpose(packed, z.conj()).conj(),
+        np.einsum("sdij,dir->sjr", blocks.conj(), z),
+        rtol=tol,
+        atol=tol,
+    )

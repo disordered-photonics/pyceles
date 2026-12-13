@@ -1284,6 +1284,7 @@ def test_periodic_cupy_rayleigh_indexed_wide_scan_overwrites_only_selected_modes
 
 def test_periodic_cupy_rayleigh_auto_eta_stays_finite_for_large_cell(
     cupy_runtime: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cp, _ = cupy_runtime
     k = 2.0 * np.pi / 366.6666666666667
@@ -1312,6 +1313,10 @@ def test_periodic_cupy_rayleigh_auto_eta_stays_finite_for_large_cell(
         circumscribing_radii=np.full(2, 100.0),
     )
 
+    def reject_dense_tensor(**kwargs) -> None:
+        raise AssertionError("Rayleigh must not prepare a dense contraction tensor")
+
+    monkeypatch.setattr(gpu, "_structural_projection_device", reject_dense_tensor)
     gpu.populate(show_progress=False)
 
     assert gpu._resolved_ewald_eta is not None

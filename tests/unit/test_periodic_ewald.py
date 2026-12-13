@@ -5,6 +5,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+from _periodic_reference import translation_contraction_tensor
 
 import pyceles as pcl
 import pyceles.core.periodic.ewald as ewald_module
@@ -42,7 +43,6 @@ from pyceles.core.periodic.structural import (
     apply_structural_sums_to_vector,
     blocks_from_structural_sums,
     direct_structural_sums_2d,
-    translation_contraction_tensor,
 )
 from pyceles.core.translation import translation_ab5_table
 
@@ -446,7 +446,6 @@ def test_periodic_structural_contraction_honors_complex64_compute_dtype() -> Non
         structural_sums=np.asarray(sums, dtype=np.complex128),
         ab5=ab5,
         dtype=np.complex64,
-        contraction_tensor=tensor,
     )
     expected = np.asarray(
         np.einsum(
@@ -458,7 +457,7 @@ def test_periodic_structural_contraction_honors_complex64_compute_dtype() -> Non
         dtype=np.complex64,
     )
     assert actual.dtype == np.dtype(np.complex64)
-    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)
 
     vector = rng.normal(size=nm) + 1j * rng.normal(size=nm)
     actual_vec = apply_structural_sums_to_vector(
@@ -467,7 +466,6 @@ def test_periodic_structural_contraction_honors_complex64_compute_dtype() -> Non
         ab5=ab5,
         vector=vector,
         dtype=np.complex64,
-        contraction_tensor=tensor,
     )
     expected_vec = np.asarray(
         np.einsum(
@@ -480,7 +478,7 @@ def test_periodic_structural_contraction_honors_complex64_compute_dtype() -> Non
         dtype=np.complex64,
     )
     assert actual_vec.dtype == np.dtype(np.complex64)
-    np.testing.assert_array_equal(actual_vec, expected_vec)
+    np.testing.assert_allclose(actual_vec, expected_vec, rtol=2e-6, atol=2e-6)
 
 
 def test_batch_ewald_fails_fast_on_nonfinite_shell(

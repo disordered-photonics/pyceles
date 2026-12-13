@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import numpy.typing as npt
 
-from pyceles.core.indexing import n_modes
+from pyceles.core.indexing import n_modes, particle_states
 from pyceles.core.lattice import RectangularLattice2D, canonical_cell_points
 from pyceles.core.radial import passive_wavenumber
 from pyceles.core.translation import translation_block
@@ -86,10 +86,12 @@ def apply_periodic_direct_sum(
     out_dtype = np.dtype(dtype)
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
     ns = pos.shape[0]
-    nm = n_modes(int(lmax))
-    arr = np.asarray(x, dtype=out_dtype).reshape(ns, nm)
+    values = np.asarray(x, dtype=out_dtype)
+    arr = particle_states(values, ns, lmax)
     wave_number = passive_wavenumber(k)
     y = np.zeros_like(arr, dtype=out_dtype)
+    if arr.shape[-1] == 0:
+        return y.reshape(values.shape)
 
     for i in range(ns):
         for j in range(ns):
@@ -106,7 +108,7 @@ def apply_periodic_direct_sum(
                 exclude_zero_shift=(i == j),
             )
             y[i] += wij @ arr[j]
-    return y.reshape(ns * nm)
+    return y.reshape(values.shape)
 
 
 def apply_periodic_direct_sum_adjoint(
@@ -125,11 +127,13 @@ def apply_periodic_direct_sum_adjoint(
     out_dtype = np.dtype(dtype)
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
     ns = pos.shape[0]
-    nm = n_modes(int(lmax))
-    arr = np.asarray(x, dtype=out_dtype).reshape(ns, nm)
+    values = np.asarray(x, dtype=out_dtype)
+    arr = particle_states(values, ns, lmax)
     arr_conj = np.conjugate(arr)
     wave_number = passive_wavenumber(k)
     y = np.zeros_like(arr, dtype=out_dtype)
+    if arr.shape[-1] == 0:
+        return y.reshape(values.shape)
     for i in range(ns):
         for j in range(ns):
             wij = periodic_direct_sum_block(
@@ -145,7 +149,7 @@ def apply_periodic_direct_sum_adjoint(
                 exclude_zero_shift=(i == j),
             )
             y[j] += np.conjugate(wij.T @ arr_conj[i])
-    return y.reshape(ns * nm)
+    return y.reshape(values.shape)
 
 
 __all__ = [

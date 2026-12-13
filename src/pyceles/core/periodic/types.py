@@ -7,8 +7,28 @@ from typing import Literal
 
 import numpy as np
 
+from pyceles._arrays import expose_read_only_view, owned_read_only_view
+from pyceles.core.geometry_bounds import snapshot_particle_positions
 from pyceles.core.lattice import RectangularLattice2D, real_transverse_wavevector
 from pyceles.core.sources import BlochPlaneWave, DipoleCollection, DipoleSource, PlaneWave, Source
+
+
+def snapshot_periodic_geometry(
+    positions: np.ndarray,
+    k_parallel: np.ndarray,
+    radii: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Own geometry shared by periodic plans, certificates and pair caches."""
+    points = snapshot_particle_positions(positions)
+    bloch = expose_read_only_view(real_transverse_wavevector(k_parallel))
+    if radii is None:
+        return points, bloch, None
+    radius = np.asarray(radii, dtype=float)
+    if radius.shape != (len(points),) or np.any(~np.isfinite(radius)) or np.any(radius < 0):
+        raise ValueError(
+            "Circumscribing radii must be finite, nonnegative and match the particles."
+        )
+    return points, bloch, owned_read_only_view(radius)
 
 
 @dataclass(frozen=True)

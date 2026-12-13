@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from importlib import import_module
 from typing import Any
 
 import numpy as np
@@ -36,7 +37,6 @@ from pyceles.core.periodic.rayleigh import (
     prepare_rayleigh_plan,
     rayleigh_near_cache_estimate,
     resolve_rayleigh_mode_chunk_size,
-    valid_structural_indices,
 )
 from pyceles.core.periodic.rayleigh_cupy import (
     _scan_far_indexed_cupy,
@@ -46,10 +46,14 @@ from pyceles.core.periodic.rayleigh_cupy import (
 )
 from pyceles.core.periodic.scalar import structural_sum_m_normalization
 from pyceles.core.periodic.structural import (
+    StructuralProjection,
+    _single_structural_block,
+    pack_structural_channels,
     sparse_translation_contraction,
-    translation_contraction_tensor,
+    structural_channel_indices,
     transpose_sparse_translation_contraction,
 )
+from pyceles.core.periodic.types import snapshot_periodic_geometry
 from pyceles.core.radial import passive_wavenumber
 
 from .base import SourceBlockBatch
@@ -137,17 +141,17 @@ class CuPyPeriodicCouplingOperator:
     accum_dtype: np.dtype | None = None
     cache_blocks: bool = False
     circumscribing_radii: Array | None = None
+    cache_structural_sums: bool = False
+    _ewald_structural_cache_gpu: Any | None = field(default=None, init=False, repr=False)
     _positions_gpu: Any | None = field(default=None, init=False, repr=False)
     _workspace: CupyEwaldShellWorkspace | None = field(default=None, init=False, repr=False)
     _resolved_ewald_eta: float | None = field(default=None, init=False, repr=False)
     _resolved_shell_counts: tuple[int, int] | None = field(default=None, init=False, repr=False)
     _z_coordinate_scale: float | None = field(default=None, init=False, repr=False)
-    _contraction_tensor_gpu: Any | None = field(default=None, init=False, repr=False)
+    _projection_gpu: StructuralProjection | None = field(default=None, init=False, repr=False)
+    _block_projection_gpu: StructuralProjection | None = field(default=None, init=False, repr=False)
     _self_correction_gpu: Any | None = field(default=None, init=False, repr=False)
     _dense_w_cache_gpu: Any | None = field(default=None, init=False, repr=False)
-    _source_index_gpu_cache: dict[tuple[int, ...], Any] = field(
-        default_factory=dict, init=False, repr=False
-    )
     _rayleigh_plan_cache: RayleighPlan | None = field(default=None, init=False, repr=False)
     _rayleigh_arrays_gpu: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _rayleigh_scan_chunk_size: int | None = field(default=None, init=False, repr=False)
@@ -170,6 +174,9 @@ class CuPyPeriodicCouplingOperator:
 
     def __post_init__(self) -> None:
         self.k = passive_wavenumber(self.k)
+        self.positions, self.k_parallel, self.circumscribing_radii = snapshot_periodic_geometry(
+            self.positions, self.k_parallel, self.circumscribing_radii
+        )
         self.dtype = np.dtype(self.dtype)
         self.accum_dtype = self.dtype if self.accum_dtype is None else np.dtype(self.accum_dtype)
         if self.dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
@@ -191,6 +198,12 @@ class CuPyPeriodicCouplingOperator:
             raise NotImplementedError(
                 "CuPy periodic coupling supports periodic methods 'ewald' and 'rayleigh'."
             )
+        if self.cache_structural_sums and (
+            self.cache_blocks or self.periodic.options.method != "ewald"
+        ):
+            raise ValueError(
+                "Structural caching is exclusive to standalone Ewald without dense block caching."
+            )
         if self.periodic.options.method == "rayleigh" and self.cache_blocks:
             raise ValueError(
                 "`cache_translation_blocks=True` is incompatible with periodic "
@@ -199,7 +212,7 @@ class CuPyPeriodicCouplingOperator:
 
     @property
     def n_particles(self) -> int:
-        return int(np.asarray(self.positions).reshape(-1, 3).shape[0])
+        return int(self.positions.shape[0])
 
     @property
     def n_modes(self) -> int:
@@ -264,16 +277,22 @@ class CuPyPeriodicCouplingOperator:
             )
         return self._workspace
 
-    def _contraction_tensor_device(self) -> Any:
-        cp = self._cupy()
-        if self._contraction_tensor_gpu is None:
-            tensor_np = translation_contraction_tensor(
-                lmax=int(self.lmax),
-                ab5=np.asarray(self.ab5),
+    def _structural_projection_device(self, *, block_layout: bool = False) -> StructuralProjection:
+        prepared = self._block_projection_gpu if block_layout else self._projection_gpu
+        if prepared is None:
+            prepared = StructuralProjection.build(
+                lmax=self.lmax,
+                ab5=self.ab5,
                 dtype=self.dtype,
+                block_layout=block_layout,
+                xp=self._cupy(),
+                sparse_factory=import_module("cupyx.scipy.sparse").csr_matrix,
             )
-            self._contraction_tensor_gpu = cp.asarray(tensor_np, dtype=self.dtype)
-        return self._contraction_tensor_gpu
+            if block_layout:
+                self._block_projection_gpu = prepared
+            else:
+                self._projection_gpu = prepared
+        return prepared
 
     def _z_coordinate_scale_value(self) -> float:
         if self._z_coordinate_scale is None:
@@ -289,88 +308,81 @@ class CuPyPeriodicCouplingOperator:
             self._self_correction_gpu = cp.asarray(value, dtype=cp.complex128)
         return self._self_correction_gpu
 
-    def _source_batch_size(self, *, for_dense_assembly: bool = False) -> int:
-        """Return an internal source chunk size bounded by temporary device memory."""
+    def _source_batch_size(self, *, for_dense_assembly: bool = False, nrhs: int = 1) -> int:
+        """Bound explicit contraction buffers, including RHS-dependent projection scratch.
+
+        The 256 MiB target is a soft source-batch target, not a bound on the
+        shell evaluator's internal temporaries or cuSPARSE/cuBLAS workspace.
+        At least one source is evaluated at a time.
+        """
+        order = 2 * self.lmax
+        nv = (order + 1) ** 2
+        wide = np.dtype(np.complex128).itemsize
+        itemsize = self.dtype.itemsize
+        # Wide rectangular table, gathered wide channels and native packed channels.
+        bytes_per_source = self.n_particles * (
+            (order + 1) * (2 * order + 1) * wide + nv * (wide + itemsize)
+        )
+        if self._ewald_structural_cache_gpu is not None:
+            # Cached channel views are resident. Allow a contraction packing copy.
+            bytes_per_source = self.n_particles * nv * itemsize
         if self.cache_blocks or for_dense_assembly:
-            bytes_per_source = self.n_particles * self.n_modes * self.n_modes * self.dtype.itemsize
-            target_bytes = 256 * 1024**2
+            bytes_per_source += self.n_particles * self.n_modes**2 * itemsize
             max_sources = 16
         else:
-            order = 2 * int(self.lmax)
-            bytes_per_source = (
-                self.n_particles * (order + 1) * (2 * order + 1) * np.dtype(np.complex128).itemsize
-            )
-            target_bytes = 256 * 1024**2
-            # Cache-off matvecs retain no pair data between calls, so let the
-            # temporary-memory budget set the launch size rather than imposing
-            # an additional fixed source-count cap.
+            # Include a possible contiguous transpose/packing copy as well as
+            # the projected states used by the forward and transpose actions.
+            bytes_per_source += 2 * nv * self.n_modes * nrhs * itemsize
+            bytes_per_source += 2 * self.n_modes * nrhs * itemsize
             max_sources = self.n_particles
-        return max(1, min(self.n_particles, max_sources, target_bytes // max(bytes_per_source, 1)))
+        return max(
+            1, min(self.n_particles, max_sources, (256 * 1024**2) // max(bytes_per_source, 1))
+        )
 
-    def _source_batches(self, *, for_dense_assembly: bool = False) -> Iterable[tuple[int, ...]]:
-        batch_size = int(self._source_batch_size(for_dense_assembly=for_dense_assembly))
+    def _source_batches(
+        self, *, for_dense_assembly: bool = False, nrhs: int = 1
+    ) -> Iterable[range]:
+        batch_size = self._source_batch_size(for_dense_assembly=for_dense_assembly, nrhs=nrhs)
         for start in range(0, self.n_particles, batch_size):
-            stop = min(self.n_particles, start + batch_size)
-            yield tuple(range(start, stop))
+            yield range(start, min(self.n_particles, start + batch_size))
 
-    def _source_index_device(self, source_indices: tuple[int, ...]) -> Any:
-        key = tuple(int(i) for i in source_indices)
-        cached = self._source_index_gpu_cache.get(key)
-        if cached is not None:
-            return cached
-        cp = self._cupy()
-        out = cp.asarray(key, dtype=cp.int64)
-        self._source_index_gpu_cache[key] = out
-        return out
-
-    def _add_self_corrections(self, sums: Any, *, source_indices: tuple[int, ...]) -> None:
-        if len(source_indices) == 0:
-            return
-        order = int(sums.shape[2] - 1)
-        cp = self._cupy()
-        rows = cp.arange(len(source_indices), dtype=cp.int64)
-        cols = cp.asarray(source_indices, dtype=cp.int64)
-        sums[rows, cols, 0, order] = sums[rows, cols, 0, order] + self._self_correction_device()
-
-    def _structural_sums_for_sources(self, source_indices: tuple[int, ...]) -> Any:
-        key = tuple(int(i) for i in source_indices)
-        if len(key) == 0:
-            cp = self._cupy()
-            order = 2 * int(self.lmax)
-            return cp.zeros((0, self.n_particles, order + 1, 2 * order + 1), dtype=cp.complex128)
-        cp = self._cupy()
-        pos = self._positions_device()
-        src = pos[self._source_index_device(key)]
-        rel = src[:, None, :] - pos[None, :, :]
+    def _structural_sums_for_pairs(self, relative: Any) -> Any:
         real_count, reciprocal_count = self._shell_counts()
-        sums = ewald_structural_sums_2d_fixed_cupy(
-            relative_source_minus_destination=rel.reshape(-1, 3),
-            lmax_struct=int(self.lmax),
+        return ewald_structural_sums_2d_fixed_cupy(
+            relative_source_minus_destination=relative.reshape(-1, 3),
+            lmax_struct=self.lmax,
             workspace=self._workspace_device(),
-            real_shell_count=int(real_count),
-            reciprocal_shell_count=int(reciprocal_count),
+            real_shell_count=real_count,
+            reciprocal_shell_count=reciprocal_count,
             coordinate_scale=self._z_coordinate_scale_value(),
         )
+
+    def _structural_sums_for_sources(self, sources: range) -> Any:
+        cp = self._cupy()
+        pos = self._positions_device()
+        src = pos[sources.start : sources.stop]
+        rel = src[:, None, :] - pos[None, :, :]
+        sums = self._structural_sums_for_pairs(rel)
         sums = cp.asarray(sums, dtype=cp.complex128).reshape(
-            len(key),
+            len(sources),
             self.n_particles,
             2 * int(self.lmax) + 1,
             4 * int(self.lmax) + 1,
         )
-        self._add_self_corrections(sums, source_indices=key)
+        rows = cp.arange(len(sources), dtype=cp.int64)
+        sums[rows, rows + sources.start, 0, 2 * self.lmax] += self._self_correction_device()
         return sums
 
-    def _compute_blocks_for_sources(self, source_indices: tuple[int, ...]) -> Any:
-        key = tuple(int(i) for i in source_indices)
-        cp = self._cupy()
-        sums = self._structural_sums_for_sources(key)
-        tensor = self._contraction_tensor_device()
-        return cp.einsum(
-            "sdpm,ijpm->sdij",
-            sums.astype(self.dtype, copy=False),
-            tensor,
-            optimize=True,
-        ).astype(self.dtype, copy=False)
+    def _packed_sums_for_sources(self, sources: range, projection: StructuralProjection) -> Any:
+        cache = self._ewald_structural_cache_gpu
+        if cache is not None:
+            return cache[sources.start : sources.stop]
+        return projection.pack(self._structural_sums_for_sources(sources))
+
+    def _compute_blocks_for_sources(self, sources: range) -> Any:
+        projection = self._structural_projection_device(block_layout=True)
+        packed = self._packed_sums_for_sources(sources, projection)
+        return projection.blocks(packed)
 
     def _rayleigh_plan(self) -> RayleighPlan:
         plan = self._rayleigh_plan_cache
@@ -550,10 +562,10 @@ class CuPyPeriodicCouplingOperator:
         if self._near_structural_sums_gpu is None:
             return
         # Preserve the sparse contraction used by repeated near applies, then
-        # release the full structural tensor and reciprocal/real Ewald tables.
+        # release reciprocal/real Ewald preparation tables.
         self._near_sparse_contraction_device()
         self._workspace = None
-        self._contraction_tensor_gpu = None
+        self._block_projection_gpu = None
         self._self_correction_gpu = None
 
     def _self_block_device(self) -> Any:
@@ -576,12 +588,9 @@ class CuPyPeriodicCouplingOperator:
             1, order + 1, 2 * order + 1
         )[0]
         structural[0, order] += self._self_correction_device()
-        self._self_block_gpu = cp.einsum(
-            "pm,ijpm->ij",
-            structural.astype(self.dtype, copy=False),
-            self._contraction_tensor_device(),
-            optimize=True,
-        ).astype(self.dtype, copy=False)
+        self._self_block_gpu = _single_structural_block(
+            lmax=int(self.lmax), structural_sums=structural, ab5=self.ab5, dtype=self.dtype, xp=cp
+        )
         return self._self_block_gpu
 
     @staticmethod
@@ -608,7 +617,7 @@ class CuPyPeriodicCouplingOperator:
         total += pending("weights", plan.weights, self.dtype)
 
         destinations, sources = self._near_pairs()
-        degrees, orders = valid_structural_indices(int(self.lmax))
+        degrees, orders = structural_channel_indices(2 * int(self.lmax))
         total += pending("near_sources", sources, np.int32)
         total += pending("near_destinations", destinations, np.int32)
         for prefix, adjoint in (("near_forward", False), ("near_adjoint", True)):
@@ -665,7 +674,7 @@ class CuPyPeriodicCouplingOperator:
         cp = self._cupy()
         destinations, sources = self._near_pairs()
         order = 2 * int(self.lmax)
-        degrees, orders = valid_structural_indices(int(self.lmax))
+        degrees, orders = structural_channel_indices(2 * int(self.lmax))
         total = int(destinations.size)
         memory_plan = self._near_cache_plan()
         try:
@@ -686,7 +695,6 @@ class CuPyPeriodicCouplingOperator:
         degree_gpu = self._rayleigh_device_array("near_structural_degrees", degrees, dtype=cp.int32)
         order_gpu = self._rayleigh_device_array("near_structural_orders", orders, dtype=cp.int32)
         pos = self._positions_device()
-        real_count, reciprocal_count = self._shell_counts()
         structural_width = (order + 1) * (2 * order + 1)
         bytes_per_pair = structural_width * np.dtype(np.complex128).itemsize + int(
             degrees.size
@@ -711,20 +719,12 @@ class CuPyPeriodicCouplingOperator:
             src = src_gpu[start:stop]
             dst = dst_gpu[start:stop]
             rel = pos[src] - pos[dst]
-            local = ewald_structural_sums_2d_fixed_cupy(
-                relative_source_minus_destination=rel,
-                lmax_struct=int(self.lmax),
-                workspace=self._workspace_device(),
-                real_shell_count=int(real_count),
-                reciprocal_shell_count=int(reciprocal_count),
-                coordinate_scale=self._z_coordinate_scale_value(),
-            )
+            local = self._structural_sums_for_pairs(rel)
             local = cp.asarray(local, dtype=cp.complex128).reshape(
                 stop - start, order + 1, 2 * order + 1
             )
-            compact = cp.ascontiguousarray(
-                local[:, degree_gpu, order_gpu],
-                dtype=self.dtype,
+            compact = pack_structural_channels(
+                local, degree_gpu, order_gpu, dtype=self.dtype, xp=cp
             )
             sums_gpu[start:stop] = compact
             del rel, local, compact
@@ -818,6 +818,10 @@ class CuPyPeriodicCouplingOperator:
     def _apply_rayleigh_gpu(self, x: Array | object) -> Any:
         cp = self._cupy()
         arr, squeezed = self._reshape_input_device(x)
+        if arr.shape[-1] == 0:
+            return self._flatten_rayleigh_output_device(
+                self._cupy().empty_like(arr), squeezed=squeezed
+            )
 
         plan = self._rayleigh_plan()
         order = self._rayleigh_device_array("sort_order", plan.sort_order, dtype=cp.int32)
@@ -994,36 +998,66 @@ class CuPyPeriodicCouplingOperator:
             )
         return y
 
-    def _dense_blocks_for_sources(self, source_indices: tuple[int, ...]) -> Any:
+    def _dense_blocks_for_sources(self, sources: range) -> Any:
         """Recover source-major blocks from the flattened dense cache."""
-        key = tuple(int(i) for i in source_indices)
         matrix = self._dense_w_cache_gpu
         if matrix is None:
             raise RuntimeError("Periodic dense block cache has not been populated.")
-        cp = self._cupy()
         nm = int(self.n_modes)
-        if len(key) == 0:
-            return cp.empty((0, self.n_particles, nm, nm), dtype=self.dtype)
-        if key == tuple(range(key[0], key[0] + len(key))):
-            columns = matrix[:, key[0] * nm : (key[-1] + 1) * nm]
-        else:
-            source_index = cp.asarray(key, dtype=cp.int64)
-            mode_index = cp.arange(nm, dtype=cp.int64)
-            columns = matrix[:, (source_index[:, None] * nm + mode_index).reshape(-1)]
-        return columns.reshape(self.n_particles, nm, len(key), nm).transpose(2, 0, 1, 3)
+        columns = matrix[:, sources.start * nm : sources.stop * nm]
+        return columns.reshape(self.n_particles, nm, len(sources), nm).transpose(2, 0, 1, 3)
+
+    def _populate_structural_cache_device(self, *, show_progress: bool) -> None:
+        if self._ewald_structural_cache_gpu is not None:
+            return
+        cp = self._cupy()
+        projection = self._structural_projection_device()
+        ns, nv = self.n_particles, (2 * self.lmax + 1) ** 2
+        cache_bytes = ns * ns * nv * self.dtype.itemsize
+        reserve = 256 * 1024**2
+        snapshot = cupy_allocator_snapshot(
+            cp, apply_pool_limit=True, required_fresh_allocation_bytes=cache_bytes
+        )
+        if not cupy_allocation_fits_guarded_device(
+            snapshot,
+            total_required_bytes=cache_bytes + reserve,
+            largest_allocation_bytes=cache_bytes,
+        ):
+            raise MemoryError(
+                "Periodic Ewald structural cache does not fit the guarded device budget including fill reserve."
+            )
+        try:
+            cache = cp.empty((ns, ns, nv), dtype=self.dtype)
+        except cp.cuda.memory.OutOfMemoryError as exc:
+            raise MemoryError("Periodic Ewald structural cache allocation failed.") from exc
+        batches = self._source_batches()
+        progress = (
+            tqdm(total=ns, desc="Populate periodic structural cache (CuPy)")
+            if show_progress
+            else None
+        )
+        try:
+            for sources in batches:
+                packed = self._packed_sums_for_sources(sources, projection)
+                cache[sources.start : sources.stop] = packed
+                del packed
+                if progress is not None:
+                    progress.update(len(sources))
+        finally:
+            if progress is not None:
+                progress.close()
+        self._ewald_structural_cache_gpu = cache
+        self._workspace = None
+        self._self_correction_gpu = None
 
     def populate(self, *, show_progress: bool = False) -> None:
-        """Eagerly populate reusable periodic coupling data.
+        """Prepare the cache selected by the periodic coupling policy.
 
-        For ``method='rayleigh'`` this prepares the reciprocal projection tables
-        and sparse exact-near structural cache. For cache-on Ewald it builds one
-        contiguous device-side dense ``W`` matrix.
-
-        Cache-on periodic solves already accept the full ``O(N^2 n_mode^2)``
-        storage cost.  Keeping that payload as source-major 4-D chunks made
-        every Krylov matvec launch one general ``einsum`` per chunk.  Flattening
-        the same blocks once into ``W[destination_mode, source_mode]`` lets the
-        hot path use a single cuBLAS matrix-vector or matrix-matrix product.
+        Rayleigh caches exact-near structural channels for pairs in its
+        vertical band. Dense Ewald caches one contiguous device matrix
+        ``W[destination_mode, source_mode]`` for BLAS actions. Compact Ewald
+        retains source-major structural channels and contracts them during
+        each action. Both Ewald caches include all directed particle pairs.
         """
         if self.periodic.options.method == "rayleigh":
             plan = self._rayleigh_plan()
@@ -1036,6 +1070,9 @@ class CuPyPeriodicCouplingOperator:
             self._self_block_device()
             self._populate_near_structural_sums_device(show_progress=show_progress)
             self._release_rayleigh_preparation_state()
+            return
+        if self.cache_structural_sums:
+            self._populate_structural_cache_device(show_progress=show_progress)
             return
         if not self.cache_blocks or self._dense_w_cache_gpu is not None:
             return
@@ -1058,7 +1095,7 @@ class CuPyPeriodicCouplingOperator:
         if not cupy_allocation_fits_guarded_device(
             snapshot,
             total_required_bytes=required_bytes,
-            largest_allocation_bytes=max(matrix_bytes, transient_reserve_bytes),
+            largest_allocation_bytes=matrix_bytes,
         ):
             available_bytes = cupy_guarded_available_bytes(snapshot)
             raise MemoryError(
@@ -1087,43 +1124,48 @@ class CuPyPeriodicCouplingOperator:
             2, 0, 1, 3
         )
         try:
-            for source_indices in self._source_batches():
-                key = tuple(int(i) for i in source_indices)
-                blocks = self._compute_blocks_for_sources(key)
-                matrix_blocks[key[0] : key[-1] + 1] = blocks
+            for sources in self._source_batches():
+                blocks = self._compute_blocks_for_sources(sources)
+                matrix_blocks[sources.start : sources.stop] = blocks
                 del blocks
                 if progress is not None:
-                    progress.update(len(key))
+                    progress.update(len(sources))
         finally:
             if progress is not None:
                 progress.close()
         self._dense_w_cache_gpu = matrix
+        self._block_projection_gpu = None
+        self._workspace = None
+        self._self_correction_gpu = None
 
     def iter_source_block_batches(
         self, *, show_progress: bool = False, for_dense_assembly: bool = False
     ) -> Iterable[SourceBlockBatch]:
         """Yield cached or ephemeral source-major blocks for dense assembly."""
-        batches: Iterable[tuple[int, ...]] = self._source_batches(
-            for_dense_assembly=for_dense_assembly
-        )
+        if self.cache_structural_sums:
+            self.populate(show_progress=show_progress)
+        batches: Iterable[range] = self._source_batches(for_dense_assembly=True)
         if show_progress:
-            batch_size = self._source_batch_size(for_dense_assembly=for_dense_assembly)
+            batch_size = self._source_batch_size(for_dense_assembly=True)
             batches = tqdm(
                 batches,
                 total=(self.n_particles + batch_size - 1) // batch_size,
                 desc="Build periodic source blocks (CuPy)",
             )
-        for source_indices in batches:
-            key = tuple(int(i) for i in source_indices)
-            blocks = (
-                self._dense_blocks_for_sources(key)
-                if self._dense_w_cache_gpu is not None
-                else self._compute_blocks_for_sources(key)
-            )
-            yield SourceBlockBatch(source_indices=key, blocks=blocks)
-            # Do not retain the previous ephemeral batch while computing its
-            # replacement. Dense-cache views remain owned by the cache itself.
-            del blocks
+        try:
+            for sources in batches:
+                blocks = (
+                    self._dense_blocks_for_sources(sources)
+                    if self._dense_w_cache_gpu is not None
+                    else self._compute_blocks_for_sources(sources)
+                )
+                yield SourceBlockBatch(source_indices=tuple(sources), blocks=blocks)
+                # Do not retain the previous ephemeral batch while computing its
+                # replacement. Dense-cache views remain owned by the cache itself.
+                del blocks
+        finally:
+            if self.cache_structural_sums:
+                self._block_projection_gpu = None
 
     def supports_source_block_dense_assembly(self) -> bool:
         """Return whether exact Ewald source blocks match the configured apply."""
@@ -1135,6 +1177,8 @@ class CuPyPeriodicCouplingOperator:
         cp = self._cupy()
         arr, squeezed = self._reshape_input_device(x)
 
+        if arr.shape[2] == 0 or self.n_particles == 0:
+            return self._flatten_rayleigh_output_device(cp.empty_like(arr), squeezed=squeezed)
         if self.cache_blocks:
             self.populate(show_progress=False)
             matrix = self._dense_w_cache_gpu
@@ -1144,21 +1188,31 @@ class CuPyPeriodicCouplingOperator:
                 return matrix @ arr.reshape(self.n_particles * self.n_modes)
             return matrix @ arr.reshape(self.n_particles * self.n_modes, int(arr.shape[2]))
 
-        y = cp.zeros_like(arr, dtype=self.dtype)
-        tensor = self._contraction_tensor_device()
-        for source_indices in self._source_batches():
-            source_indexer = self._source_index_device(source_indices)
-            sums = self._structural_sums_for_sources(source_indices)
-            y += cp.einsum(
-                "sdpm,ijpm,sjr->dir",
-                sums.astype(self.dtype, copy=False),
-                tensor,
-                arr[source_indexer],
-                optimize=True,
-            )
-        if squeezed:
-            return y.reshape(self.n_particles * self.n_modes)
-        return y.reshape(self.n_particles * self.n_modes, int(arr.shape[2]))
+        return self._apply_structural_ewald_gpu(arr, squeezed=squeezed, adjoint=False)
+
+    def _apply_structural_ewald_gpu(self, arr: Any, *, squeezed: bool, adjoint: bool) -> Any:
+        cp = self._cupy()
+        y = cp.zeros_like(arr)
+        nrhs = int(arr.shape[2])
+        if nrhs == 0 or self.n_particles == 0:
+            return self._flatten_rayleigh_output_device(y, squeezed=squeezed)
+        if self.cache_structural_sums:
+            self.populate(show_progress=False)
+        projection = self._structural_projection_device()
+        states = cp.conjugate(arr) if adjoint else arr
+        for sources in self._source_batches(nrhs=nrhs):
+            packed = self._packed_sums_for_sources(sources, projection)
+            # These batches are contiguous source ranges; no advanced-index copy.
+            source_slice = slice(sources.start, sources.stop)
+            if adjoint:
+                contribution = projection.transpose(packed, states)
+                cp.conjugate(contribution, out=contribution)
+                y[source_slice] = contribution
+                del contribution
+            else:
+                y += projection.forward(packed, states[source_slice])
+            del packed
+        return self._flatten_rayleigh_output_device(y, squeezed=squeezed)
 
     def apply(self, x: Array | object) -> Array | object:
         out = self._apply_gpu(x)
@@ -1166,6 +1220,10 @@ class CuPyPeriodicCouplingOperator:
 
     def _apply_rayleigh_adjoint_gpu(self, x: Array | object) -> Any:
         arr, squeezed = self._reshape_input_device(x)
+        if arr.shape[-1] == 0:
+            return self._flatten_rayleigh_output_device(
+                self._cupy().empty_like(arr), squeezed=squeezed
+            )
         y = self._apply_rayleigh_far_adjoint_reshaped_gpu(arr)
         self._apply_rayleigh_near_adjoint_reshaped_gpu(arr, target=y)
         return self._flatten_rayleigh_output_device(y, squeezed=squeezed)
@@ -1174,6 +1232,8 @@ class CuPyPeriodicCouplingOperator:
         """Apply the exact adjoint of the fixed-shell Ewald matvec."""
         cp = self._cupy()
         arr, squeezed = self._reshape_input_device(x)
+        if arr.shape[2] == 0 or self.n_particles == 0:
+            return self._flatten_rayleigh_output_device(cp.empty_like(arr), squeezed=squeezed)
         if self.cache_blocks:
             self.populate(show_progress=False)
             matrix = self._dense_w_cache_gpu
@@ -1188,26 +1248,7 @@ class CuPyPeriodicCouplingOperator:
                 return result[:, 0]
             return result
 
-        y = cp.zeros_like(arr, dtype=self.dtype)
-        tensor = self._contraction_tensor_device()
-        arr_conj = cp.conjugate(arr)
-        for source_indices in self._source_batches():
-            source_indexer = self._source_index_device(source_indices)
-            sums = self._structural_sums_for_sources(source_indices)
-            # Reuse forward structural storage via Hx = conj(M.T @ conj(x)).
-            # This replaces conjugated tensor/sum replicas with one vector-sized
-            # conjugation scratch shared by all source batches.
-            contribution = cp.einsum(
-                "sdpm,ijpm,dir->sjr",
-                sums.astype(self.dtype, copy=False),
-                tensor,
-                arr_conj,
-                optimize=True,
-            )
-            cp.conjugate(contribution, out=contribution)
-            y[source_indexer] = contribution
-        flat = y.reshape(self.n_particles * self.n_modes, int(arr.shape[2]))
-        return flat[:, 0] if squeezed else flat
+        return self._apply_structural_ewald_gpu(arr, squeezed=squeezed, adjoint=True)
 
     def apply_adjoint(self, x: Array | object) -> Array | object:
         """Apply ``W^H`` for the configured periodic discretization."""

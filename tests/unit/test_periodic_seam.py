@@ -419,13 +419,12 @@ def test_prepare_matvec_periodic_complex64_contraction_follows_operator_dtype() 
     assert coupling.ab5.dtype == np.dtype(np.complex64)
     # Exercise the policy even if a caller supplies a wider translation table.
     coupling.ab5 = translation_ab5_table(1, dtype=np.complex128)
-    assert coupling._contraction_tensor().dtype == np.dtype(np.complex64)
+    assert coupling._block_projection().matrix.dtype == np.dtype(np.complex64)
 
     prepared.populate_coupling(show_progress=False)
-    assert coupling._ewald_block_cache
-    assert all(
-        block.dtype == np.dtype(np.complex64) for block in coupling._ewald_block_cache.values()
-    )
+    assert coupling._dense_w_cache is not None
+    assert coupling._dense_w_cache.dtype == np.dtype(np.complex64)
+    assert coupling._dense_w_cache.flags.c_contiguous
 
     x = np.arange(n_modes(1), dtype=np.float32).astype(np.complex64) + np.complex64(0.25j)
     y = prepared.apply_W(x)
@@ -484,7 +483,7 @@ def test_periodic_ewald_operator_matches_explicit_blocks_for_two_particle_cell()
     )
 
 
-def test_periodic_ewald_coupling_populate_fills_private_block_cache() -> None:
+def test_periodic_ewald_coupling_populate_fills_dense_matrix() -> None:
     spec = pcl.PeriodicSpec(
         lattice=pcl.RectangularLattice2D(360.0, 390.0),
         options=pcl.PeriodicOptions(method="ewald", eta=0.02, real_shells=4, reciprocal_shells=4),
@@ -508,7 +507,10 @@ def test_periodic_ewald_coupling_populate_fills_private_block_cache() -> None:
 
     prepared.populate_coupling(show_progress=False)
 
-    assert set(prepared.coupling._ewald_block_cache) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+    matrix = prepared.coupling._dense_w_cache
+    assert matrix is not None
+    assert matrix.shape == (2 * n_modes(1), 2 * n_modes(1))
+    assert matrix.flags.c_contiguous
 
 
 def test_periodic_ewald_apply_keeps_block_cache_empty_when_disabled() -> None:
@@ -529,10 +531,10 @@ def test_periodic_ewald_apply_keeps_block_cache_empty_when_disabled() -> None:
         show_progress=False,
     )
     assert isinstance(prepared.coupling, PeriodicCouplingOperator)
-    assert prepared.coupling._ewald_block_cache == {}
+    assert prepared.coupling._dense_w_cache is None
     x = (np.arange(12, dtype=np.float64) + 0.3j).astype(np.complex128)
     _ = prepared.apply_W(x)
-    assert prepared.coupling._ewald_block_cache == {}
+    assert prepared.coupling._dense_w_cache is None
 
 
 def test_periodic_dense_assembly_streams_without_populating_cache() -> None:
@@ -553,8 +555,6 @@ def test_periodic_dense_assembly_streams_without_populating_cache() -> None:
         show_progress=False,
     )
     assert isinstance(prepared.coupling, PeriodicCouplingOperator)
-    sentinel_cache = {(99, 99): np.eye(n_modes(1), dtype=np.complex128)}
-    prepared.coupling._ewald_block_cache = dict(sentinel_cache)
 
     dense = _assemble_dense_operator_for_prepared(
         prepared=prepared,
@@ -570,10 +570,7 @@ def test_periodic_dense_assembly_streams_without_populating_cache() -> None:
     assert dense.shape == (2 * n_modes(1), 2 * n_modes(1))
     np.testing.assert_allclose(dense, expected, rtol=1e-12, atol=1e-12)
     assert prepared.coupling.cache_blocks is False
-    assert set(prepared.coupling._ewald_block_cache) == set(sentinel_cache)
-    np.testing.assert_array_equal(
-        prepared.coupling._ewald_block_cache[(99, 99)], sentinel_cache[(99, 99)]
-    )
+    assert prepared.coupling._dense_w_cache is None
 
 
 def test_periodic_dense_assembly_applies_nondiagonal_particle_t_blocks() -> None:
@@ -621,7 +618,7 @@ def test_periodic_dense_assembly_applies_nondiagonal_particle_t_blocks() -> None
 
     np.testing.assert_allclose(dense, expected, rtol=1e-12, atol=1e-12)
     assert prepared.coupling.cache_blocks is False
-    assert prepared.coupling._ewald_block_cache == {}
+    assert prepared.coupling._dense_w_cache is None
 
 
 def test_prepare_matvec_periodic_does_not_build_radial_lut(
@@ -686,6 +683,16 @@ def test_periodic_direct_sum_window_zero_matches_pairwise_reference() -> None:
         rtol=1e-12,
         atol=1e-12,
     )
+
+    rhs = np.column_stack((x, x.conj(), 2j * x))
+    assert isinstance(periodic_prepared.coupling, PeriodicCouplingOperator)
+    for action in (periodic_prepared.coupling.apply, periodic_prepared.coupling.apply_adjoint):
+        np.testing.assert_allclose(
+            action(rhs),
+            np.column_stack([action(column) for column in rhs.T]),
+            rtol=1e-12,
+            atol=1e-12,
+        )
 
 
 def test_periodic_direct_sum_includes_self_images() -> None:
