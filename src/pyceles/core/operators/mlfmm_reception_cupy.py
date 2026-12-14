@@ -523,6 +523,7 @@ class CuPyMLFMMRegularReception:
             cupy=cp,
             stream_stats=None,
             receive=receive,
+            selected_leaves=leaves,
         )
 
     def apply(self, coeffs: Any, targets: np.ndarray) -> Any:

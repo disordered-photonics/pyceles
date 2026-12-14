@@ -1779,7 +1779,7 @@ def _matched_sorted_rows(
     selected_ids: Any,
     cupy: Any,
 ) -> tuple[Any, Any] | None:
-    """Return `(selected_rows, container_rows)` for sorted integer ids."""
+    """Return increasing row pairs for the intersection of sorted unique ids."""
 
     selected = cupy.asarray(selected_ids, dtype=cupy.int32).reshape(-1)
     container = cupy.asarray(container_ids, dtype=cupy.int32).reshape(-1)
@@ -2542,21 +2542,22 @@ def _iter_zero_directional_frontiers_for_level(
     frontier_box_cap: int,
     nrhs: int,
     cupy: Any,
+    selected_ids: Any | None = None,
 ) -> Iterator[tuple[list[tuple[Any, Any]], tuple[range, ...]]]:
     """Allocate one frontier after resolving its chunk ranges without payloads.
 
-    The yielded list is consumed before advancing this iterator. The paired
-    host ranges describe the existing device-id slices without readbacks.
-    Clearing the list on resume releases the previous frontier before allocating
-    the next one;
-    no directional lookahead chunk remains live during recursive traversal.
+    The host ranges index the supplied selection or the full level when none is
+    given. Clearing the consumed list releases the previous frontier before
+    allocation of the next one.
     """
 
-    n_boxes = int(level.n_boxes)
+    level_box_ids = (
+        cupy.arange(level.n_boxes, dtype=cupy.int32) if selected_ids is None else selected_ids
+    )
+    n_boxes = int(level_box_ids.size)
     chunk_box_cap = int(chunk_box_cap)
     if chunk_box_cap <= 0:
         raise ValueError("Directional chunk capacity must be positive.")
-    level_box_ids = cupy.arange(n_boxes, dtype=cupy.int32)
     ndirs = int(level.grid.n_directions)
     next_box = 0
     while next_box < n_boxes:
@@ -2789,6 +2790,7 @@ def _iter_child_chunk_specs_streamed(
     nrhs: int,
     cupy: Any,
     stream_stats: dict[str, object] | None,
+    selected_batches: dict[Offset3, CuPyOffsetBatchData] | None = None,
 ) -> Iterator[tuple[int, Any, list[tuple[Offset3, Any, Any]]]]:
     """Yield child incoming chunk specs before allocating their payloads."""
 
@@ -2806,11 +2808,9 @@ def _iter_child_chunk_specs_streamed(
         key="incoming_child_chunk_cap",
         size=child_chunk_box_cap,
     )
+    batches = transfer_down.batches_by_shift if selected_batches is None else selected_batches
     child_ids_unique, child_matches_by_group = _build_compact_streamed_schedules(
-        batches=(
-            (shift, batch.src_indices, batch.dst_indices)
-            for shift, batch in transfer_down.batches_by_shift.items()
-        ),
+        batches=((shift, batch.src_indices, batch.dst_indices) for shift, batch in batches.items()),
         destination_id_groups=(box_ids_sorted,),
         chunk_size=int(child_chunk_box_cap),
         cupy=cupy,
@@ -3635,6 +3635,7 @@ def _stream_incoming_frontier(
     stream_stats: dict[str, object] | None,
     receive: Callable[[Any, Any], None] | None = None,
     frontier_ranges: tuple[range, ...] | None = None,
+    selected_child_batches: dict[int, dict[Offset3, CuPyOffsetBatchData]] | None = None,
 ) -> None:
     """Apply one incoming frontier window recursively."""
 
@@ -3709,6 +3710,9 @@ def _stream_incoming_frontier(
             f"{int(level_idx)}."
         )
     child_level = int(transfer_down.child_level)
+    selected_batches = (
+        None if selected_child_batches is None else selected_child_batches.get(level_idx)
+    )
     child_frontier_box_cap = _forward_frontier_box_cap(
         levels=levels,
         level_idx=child_level,
@@ -3745,6 +3749,7 @@ def _stream_incoming_frontier(
             nrhs=int(nrhs),
             cupy=cupy,
             stream_stats=stream_stats,
+            selected_batches=selected_batches,
         ):
             if next_child_level != child_level:
                 raise RuntimeError(
@@ -3771,6 +3776,7 @@ def _stream_incoming_frontier(
                     cupy=cupy,
                     stream_stats=stream_stats,
                     receive=receive,
+                    selected_child_batches=selected_child_batches,
                 )
                 child_frontier = []
                 child_frontier_boxes = 0
@@ -3812,6 +3818,38 @@ def _stream_incoming_frontier(
         cupy=cupy,
         stream_stats=stream_stats,
         receive=receive,
+        selected_child_batches=selected_child_batches,
+    )
+
+
+def _selected_incoming_schedule(
+    hierarchy: CuPyMLFMMSampledData, *, leaves: Any, cupy: Any
+) -> tuple[Any | None, dict[int, dict[Offset3, CuPyOffsetBatchData]]]:
+    """Walk selected leaves back to their ancestors using the prepared transfers."""
+    selected = cupy.asarray(leaves, dtype=cupy.int32)
+    selected_batches: dict[int, dict[Offset3, CuPyOffsetBatchData]] = {}
+    for level in range(hierarchy.leaf_level, hierarchy.hf_start_level, -1):
+        if int(selected.size) == hierarchy.levels[level].n_boxes:
+            return None, selected_batches
+        child_batches = {}
+        for shift, batch in hierarchy.transfers[level - 1].batches_by_shift.items():
+            matched = _matched_sorted_rows(
+                container_ids=batch.src_indices, selected_ids=selected, cupy=cupy
+            )
+            if matched is not None:
+                child_rows, rows = matched
+                child_batches[shift] = CuPyOffsetBatchData(
+                    selected[child_rows], batch.dst_indices[rows]
+                )
+        selected_batches[level - 1] = child_batches
+        selected = cupy.unique(
+            cupy.concatenate(tuple(batch.dst_indices for batch in child_batches.values()))
+        )
+    return (
+        None
+        if int(selected.size) == hierarchy.levels[hierarchy.hf_start_level].n_boxes
+        else selected,
+        selected_batches,
     )
 
 
@@ -3826,6 +3864,7 @@ def _apply_sampled_far(
     cupy: Any,
     stream_stats: dict[str, object] | None,
     receive: Callable[[Any, Any], None] | None = None,
+    selected_leaves: Any | None = None,
 ) -> Any:
     """Apply sampled far interactions by streaming selected destination frontiers."""
 
@@ -3847,6 +3886,11 @@ def _apply_sampled_far(
     hf_start = int(hierarchy.hf_start_level)
     leaf_level = int(hierarchy.leaf_level)
     start_level = levels[hf_start]
+    top_ids, selected_child_batches = (
+        (None, None)
+        if selected_leaves is None
+        else _selected_incoming_schedule(hierarchy, leaves=selected_leaves, cupy=cupy)
+    )
     top_chunk_box_cap = _level_chunk_box_cap(
         level=start_level,
         nrhs=int(nrhs),
@@ -3873,6 +3917,7 @@ def _apply_sampled_far(
         frontier_box_cap=int(top_frontier_box_cap),
         nrhs=int(nrhs),
         cupy=cupy,
+        selected_ids=top_ids,
     ):
         _stream_incoming_frontier(
             levels=levels,
@@ -3886,13 +3931,14 @@ def _apply_sampled_far(
             level_idx=int(hf_start),
             leaf_level=int(leaf_level),
             frontier_chunks=top_frontier,
-            frontier_ranges=top_ranges,
+            frontier_ranges=top_ranges if top_ids is None else None,
             x_states=x_states,
             y_out=y_far,
             nrhs=int(nrhs),
             cupy=cupy,
             stream_stats=stream_stats,
             receive=receive,
+            selected_child_batches=selected_child_batches,
         )
         top_frontier.clear()
     _record_stream_pool_peak(cupy, stream_stats)

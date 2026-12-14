@@ -569,7 +569,7 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
     monkeypatch.setattr(runtime, "_record_stream_pool_peak", lambda *_args, **_kwargs: None)
     budget = 10 * runtime._level_group_bytes_per_box(level=levels[0], nrhs=1)
 
-    def apply() -> tuple[np.ndarray, dict[str, Any]]:
+    def apply(selected: np.ndarray | None = None) -> tuple[np.ndarray, dict[str, Any]]:
         result = np.empty((64, 2, 1, 1), dtype=np.complex128)
         visits = np.zeros(64, dtype=np.int32)
         stats: dict[str, Any] = {}
@@ -588,12 +588,23 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
             cupy=_NumpyDevice(),
             stream_stats=stats,
             receive=receive,
+            selected_leaves=selected,
         )
-        np.testing.assert_array_equal(visits, 1)
+        expected_visits = np.ones(64, dtype=np.int32)
+        if selected is not None:
+            expected_visits.fill(0)
+            expected_visits[selected] = 1
+        np.testing.assert_array_equal(visits, expected_visits)
         assert stats["frontier_in_flight_peak_bytes"] <= budget
         return result, stats
 
     actual, balanced = apply()
+    targets = np.asarray([0, 5, 21, 63], dtype=np.int32)
+    selected, selected_stats = apply(targets)
+    np.testing.assert_array_equal(selected[targets], actual[targets])
+    assert selected_stats["work_sizes_by_level"]["2"]["incoming_frontier_boxes"]["sum"] == len(
+        targets
+    )
 
     def greedy(**kwargs: Any) -> int:
         return runtime._level_group_box_cap(
