@@ -150,7 +150,11 @@ def test_streamed_far_schedules_match_direct_pairs(
         (1, 0, 0): np.array([1.2 + 0.3j, -0.5j]),
         (0, 1, 0): np.array([0.4j, -1.1 + 0.2j]),
     }
-    level: Any = SimpleNamespace(n_boxes=10, far_offset_batches=batches, offset_diagonals=diagonals)
+    level: Any = SimpleNamespace(
+        n_boxes=10,
+        far_offset_batches=batches,
+        offset_diagonals={key: runtime.CuPyM2LWeights(value) for key, value in diagonals.items()},
+    )
     rng = np.random.default_rng(945)
     values = rng.normal(size=(10, 2, 2, 2)) + 1j * rng.normal(size=(10, 2, 2, 2))
     values.setflags(write=False)
@@ -182,9 +186,14 @@ def test_streamed_far_schedules_match_direct_pairs(
         rows: Any,
         source: Any,
         source_rows: Any,
-        diagonal: Any,
+        weights: runtime.CuPyM2LWeights,
+        *,
+        conjugate_weights: bool = False,
         **_kwargs: Any,
     ) -> None:
+        diagonal = weights.values
+        if conjugate_weights:
+            diagonal = diagonal.conj()
         target[rows] += source[source_rows] * diagonal[None, None, :, None]
 
     monkeypatch.setattr(runtime, "_build_outgoing_subset_streamed", build)

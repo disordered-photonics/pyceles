@@ -110,7 +110,7 @@ def test_prepared_accumulation_needs_no_device_bounds_reductions(
                 data.reshape(-1, 2, ndir, nrhs) * w[None, None, :, None]
             )
         else:
-            _, ndir, nrhs, source_rows, rows, data, w, out = args
+            _, ndir, nrhs, _, source_rows, rows, data, w, out = args
             out.reshape(-1, 2, ndir, nrhs)[rows] += (
                 data.reshape(-1, 2, ndir, nrhs)[source_rows] * w[None, None, :, None]
             )
@@ -122,14 +122,16 @@ def test_prepared_accumulation_needs_no_device_bounds_reductions(
         elif kind == "weighted":
             runtime._weighted_add_at_complex128(output, rows, values, weights, **kwargs)
         else:
-            runtime._weighted_gather_add_complex128(output, rows, source, src, weights, **kwargs)
+            runtime._weighted_gather_add_complex128(
+                output, rows, source, src, runtime.CuPyM2LWeights(weights), **kwargs
+            )
 
     factory = {
         "assign": "_assign_unique_complex128_raw_kernel",
         "weighted": "_weighted_add_unique_complex128_raw_kernel",
         "gather": "_weighted_gather_add_unique_complex128_raw_kernel",
     }[kind]
-    monkeypatch.setattr(runtime, factory, lambda: launch)
+    monkeypatch.setattr(runtime, factory, lambda *_: launch)
     expected = target.copy()
     if kind == "assign":
         expected[dst] = values
@@ -539,6 +541,57 @@ def test_sampled_vectors_match_schedule_keys_and_shape(kind: str) -> None:
     )
     with pytest.raises(ValueError, match=r"keys must match|must have shape"):
         runtime._upload_level(level, cupy=np)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("reciprocal", [True, False])
+@pytest.mark.parametrize("reverse_first", [False, True])
+def test_m2l_weight_storage_preserves_both_offset_diagonals(
+    cupy_runtime, reciprocal: bool, reverse_first: bool
+) -> None:
+    cupy, _ = cupy_runtime
+    grid = runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=3)
+    offset, opposite = (2, 0, 0), (-2, 0, 0)
+    indices = np.arange(grid.n_directions, dtype=float)
+    values = indices + 1j * (indices + 1) ** 2
+    reverse = np.roll(values.reshape(4, 3)[:, ::-1], 2, axis=0).reshape(-1)
+    if not reciprocal:
+        reverse = reverse.copy()
+        reverse[1] += 0.25 + 0.5j
+    diagonals = {offset: values, opposite: reverse}
+    if reverse_first:
+        diagonals = dict(reversed(tuple(diagonals.items())))
+    host = runtime.CuPyHostLevelData(
+        level=2,
+        n_boxes=2,
+        translator_order=1,
+        grid=grid,
+        far_offset_batches={
+            offset: (np.array([0]), np.array([1])),
+            opposite: (np.array([1]), np.array([0])),
+        },
+        offset_diagonals=diagonals,
+    )
+    weights = runtime._upload_level(host, cupy=cupy).offset_diagonals
+    assert (weights[offset].values is weights[opposite].values) == reciprocal
+    rows = cupy.array([0], dtype=cupy.int32)
+    shape = (1, 2, grid.n_directions, 2)
+    for key, diagonal in diagonals.items():
+        for conjugate in (False, True):
+            target = cupy.zeros(shape, dtype=cupy.complex128)
+            runtime._weighted_gather_add_complex128(
+                target,
+                rows,
+                cupy.ones_like(target),
+                rows,
+                weights[key],
+                cupy=cupy,
+                conjugate_weights=conjugate,
+            )
+            expected = diagonal.conj() if conjugate else diagonal
+            np.testing.assert_array_equal(
+                cupy.asnumpy(target), np.broadcast_to(expected[None, None, :, None], shape)
+            )
 
 
 @pytest.mark.parametrize("kind", ["directions", "basis"])

@@ -187,6 +187,14 @@ class CuPyLeafApplyGroupData:
 
 
 @dataclass(frozen=True)
+class CuPyM2LWeights:
+    """Device diagonal and polar grid size when read in antipodal order."""
+
+    values: Any
+    antipodal_n_beta: int = 0
+
+
+@dataclass(frozen=True)
 class CuPyMLFMMLevelData:
     """Device sampled translation data for one occupied level."""
 
@@ -195,7 +203,7 @@ class CuPyMLFMMLevelData:
     translator_order: int
     grid: DirectionalGridShape
     far_offset_batches: dict[Offset3, CuPyOffsetBatchData]
-    offset_diagonals: dict[Offset3, Any]
+    offset_diagonals: dict[Offset3, CuPyM2LWeights]
     transfer_scratch_directions: int = 0
 
 
@@ -737,6 +745,21 @@ def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
         n_directions=grid.n_directions,
         name=f"level[{level.level}].diagonals",
     )
+    device_diagonals: dict[Offset3, CuPyM2LWeights] = {}
+    for offset, diagonal in level.offset_diagonals.items():
+        dx, dy, dz = offset
+        opposite = (-dx, -dy, -dz)
+        if grid.n_alpha % 2 == 0 and opposite in device_diagonals:
+            previous = level.offset_diagonals[opposite].reshape(grid.n_alpha, grid.n_beta)
+            antipodal = np.roll(previous[:, ::-1], grid.n_alpha // 2, axis=0).reshape(-1)
+            if np.array_equal(diagonal, antipodal):
+                device_diagonals[offset] = CuPyM2LWeights(
+                    device_diagonals[opposite].values, grid.n_beta
+                )
+                continue
+        device_diagonals[offset] = CuPyM2LWeights(
+            cupy.asarray(np.ascontiguousarray(diagonal, dtype=np.complex128))
+        )
     return CuPyMLFMMLevelData(
         level=level.level,
         n_boxes=level.n_boxes,
@@ -749,7 +772,7 @@ def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
             n_source_rows=level.n_boxes,
             n_destination_rows=level.n_boxes,
         ),
-        offset_diagonals=_upload_sampled_vectors(level.offset_diagonals, cupy=cupy),
+        offset_diagonals=device_diagonals,
     )
 
 
@@ -1392,7 +1415,9 @@ def _weighted_add_unique_complex128_raw_kernel() -> Any:
 
 
 @cache
-def _weighted_gather_add_unique_complex128_raw_kernel() -> Any:
+def _weighted_gather_add_unique_complex128_raw_kernel(
+    conjugate_weights: bool, antipodal: bool
+) -> Any:
     cupy, _ = import_cupy()
     source = r"""
     #include <cupy/complex.cuh>
@@ -1400,6 +1425,7 @@ def _weighted_gather_add_unique_complex128_raw_kernel() -> Any:
         const long long n_pairs,
         const long long n_dirs,
         const long long nrhs,
+        const int n_beta,
         const int* src,
         const int* dst,
         const complex<double>* source_values,
@@ -1421,11 +1447,25 @@ def _weighted_gather_add_unique_complex128_raw_kernel() -> Any:
             const long long dst_row = dst[pair_idx];
             const long long src_idx = ((src_row * 2LL + chan) * n_dirs + dir) * nrhs + rhs;
             const long long out_idx = ((dst_row * 2LL + chan) * n_dirs + dir) * nrhs + rhs;
-            out[out_idx] += source_values[src_idx] * weights[dir];
+    #ifdef ANTIPODAL_WEIGHTS
+            const int polar = (int)dir % n_beta;
+            const long long shift = dir < n_dirs / 2 ? n_dirs / 2 : -n_dirs / 2;
+            const long long weight_dir = dir + shift + n_beta - 1 - 2 * polar;
+    #else
+            const long long weight_dir = dir;
+    #endif
+            complex<double> weight = weights[weight_dir];
+    #ifdef CONJUGATE_WEIGHTS
+            weight = complex<double>(weight.real(), -weight.imag());
+    #endif
+            out[out_idx] += source_values[src_idx] * weight;
         }
     }
     """
-    return cupy.RawKernel(source, "weighted_gather_add_unique_complex128")
+    options: tuple[str, ...] = ("-DCONJUGATE_WEIGHTS",) if conjugate_weights else ()
+    if antipodal:
+        options += ("-DANTIPODAL_WEIGHTS",)
+    return cupy.RawKernel(source, "weighted_gather_add_unique_complex128", options=options)
 
 
 def _assign_at_complex128(
@@ -1543,9 +1583,10 @@ def _weighted_gather_add_complex128(
     dst_indices: Any,
     source_values: Any,
     src_indices: Any,
-    weights: Any,
+    weights: CuPyM2LWeights,
     *,
     cupy: Any,
+    conjugate_weights: bool = False,
 ) -> None:
     """Gather and add directional rows using a prepared index schedule."""
 
@@ -1562,7 +1603,7 @@ def _weighted_gather_add_complex128(
     tgt = cupy.asarray(target)
     if tgt.dtype != cupy.complex128 or not tgt.flags.c_contiguous:
         raise ValueError("Directional target must be C-contiguous complex128.")
-    w = cupy.ascontiguousarray(weights, dtype=cupy.complex128).reshape(-1)
+    w = cupy.ascontiguousarray(weights.values, dtype=cupy.complex128).reshape(-1)
     if not src_arr.flags.c_contiguous:
         raise ValueError("Directional source must be C-contiguous.")
     if src_arr.ndim != 4 or tgt.ndim != 4:
@@ -1591,7 +1632,8 @@ def _weighted_gather_add_complex128(
     threads = 256
     total = int(src.size) * _SAMPLED_DIRECTIONAL_CHANNELS * int(w.size) * int(src_arr.shape[3])
     blocks = max(1, (total + threads - 1) // threads)
-    kernel = _weighted_gather_add_unique_complex128_raw_kernel()
+    n_beta = weights.antipodal_n_beta
+    kernel = _weighted_gather_add_unique_complex128_raw_kernel(conjugate_weights, n_beta != 0)
     kernel(
         (int(blocks),),
         (threads,),
@@ -1599,6 +1641,7 @@ def _weighted_gather_add_complex128(
             np.int64(int(src.size)),
             np.int64(int(w.size)),
             np.int64(int(src_arr.shape[3])),
+            np.int32(n_beta),
             src,
             dst,
             src_arr.reshape(-1),
@@ -2551,7 +2594,7 @@ def _iter_zero_directional_frontiers_for_level(
 
 def _iter_level_far_interactions(
     level: CuPyMLFMMLevelData,
-) -> Iterator[tuple[CuPyOffsetBatchData, Any]]:
+) -> Iterator[tuple[CuPyOffsetBatchData, CuPyM2LWeights]]:
     """Yield ordinary same-level M2L batches."""
 
     for offset, batch in level.far_offset_batches.items():
@@ -3446,8 +3489,9 @@ def _apply_same_level_far_adjoint_streamed_chunk_group(
                     source_local,
                     incoming_adjoint,
                     destination_local,
-                    cupy.conjugate(diagonal),
+                    diagonal,
                     cupy=cupy,
+                    conjugate_weights=True,
                 )
         incoming_adjoint = None
 
