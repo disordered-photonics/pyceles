@@ -63,28 +63,26 @@ class _ReceivingTranslationTables:
 
 
 @cache
-def _translation_blocks_rect_raw_kernel(max_degree: int, dtype_name: str) -> Any:
-    """Return a cached RawKernel for rectangular exact-near translation blocks.
-
-    Launch policy is one CUDA block per source-target pair. This keeps the
-    expensive spherical precompute (radial, `P_p^m`, `exp(i m phi)`) shared once
-    per pair instead of duplicating it across `(out_mode, in_mode)` tiles.
-    """
+def _receive_near_pairs_kernel(
+    max_degree: int, compute_dtype_name: str, accum_dtype_name: str, lanes_per_mode: int
+) -> Any:
+    """Share angular/radial data per pair and contract one receiving mode per lane group."""
 
     cupy, _ = import_cupy()
     degree = int(max_degree)
-    out_dtype = np.dtype(dtype_name)
-    if out_dtype == np.dtype(np.complex64):
+    compute_dtype = np.dtype(compute_dtype_name)
+    if compute_dtype == np.dtype(np.complex64):
         real_t = "float"
         complex_t = "complex<float>"
-    elif out_dtype == np.dtype(np.complex128):
+    elif compute_dtype == np.dtype(np.complex128):
         real_t = "double"
         complex_t = "complex<double>"
     else:
         raise ValueError(
             "Translation GPU kernel supports only complex64/complex128 output dtypes. "
-            f"Got {out_dtype!r}."
+            f"Got {compute_dtype!r}."
         )
+    accum_t = "float" if np.dtype(accum_dtype_name) == np.dtype(np.complex64) else "double"
     n_orders = degree + 1
     n_p_pdm = n_orders * (n_orders + 1) // 2
     n_phase = 2 * n_orders - 1
@@ -123,7 +121,7 @@ def _translation_blocks_rect_raw_kernel(max_degree: int, dtype_name: str) -> Any
         return {complex_t}(re_val, im_val);
     }}
 
-    extern "C" __global__ void mlfmm_translation_blocks_rect(
+    extern "C" __global__ void mlfmm_receive_near_pairs(
         const int n_pairs,
         const int n_out_modes,
         const int n_in_modes,
@@ -140,7 +138,11 @@ def _translation_blocks_rect_raw_kernel(max_degree: int, dtype_name: str) -> Any
         const int* pair_offset,
         const int* pair_pmin,
         const int* pair_pcount,
-        {complex_t}* out_blocks
+        const int* sources,
+        const {complex_t}* coefficients,
+        const long long source_stride,
+        const long long mode_stride,
+        complex<{accum_t}>* contributions
     ) {{
         const int pair_idx = blockIdx.x;
         if (pair_idx >= n_pairs) {{
@@ -148,7 +150,6 @@ def _translation_blocks_rect_raw_kernel(max_degree: int, dtype_name: str) -> Any
         }}
         const int tid = threadIdx.x;
         const int n_threads = blockDim.x;
-        const int n_mode_pairs = n_out_modes * n_in_modes;
 
         __shared__ {real_t} r_shared;
         __shared__ {real_t} ct_shared;
@@ -179,9 +180,8 @@ def _translation_blocks_rect_raw_kernel(max_degree: int, dtype_name: str) -> Any
         __syncthreads();
 
         if (r_shared <= ({real_t})0.0) {{
-            for (int flat = tid; flat < n_mode_pairs; flat += n_threads) {{
-                const long long flat_idx = (long long)pair_idx * (long long)n_mode_pairs + (long long)flat;
-                out_blocks[flat_idx] = {complex_t}(0, 0);
+            for (int mode = tid; mode < n_out_modes; mode += n_threads) {{
+                contributions[(long long)pair_idx * n_out_modes + mode] = complex<{accum_t}>(0, 0);
             }}
             return;
         }}
@@ -206,38 +206,75 @@ def _translation_blocks_rect_raw_kernel(max_degree: int, dtype_name: str) -> Any
         }}
         __syncthreads();
 
-        for (int flat = tid; flat < n_mode_pairs; flat += n_threads) {{
-            const int out_idx = flat / n_in_modes;
-            const int in_idx = flat - out_idx * n_in_modes;
-            const int delta_m = mode_m_in[in_idx] - mode_m_out[out_idx];
-            const int phase_idx = delta_m + {degree};
-            const int table_idx = flat;
-            const int base = pair_offset[table_idx];
-            const int p_min = pair_pmin[table_idx];
-            const int p_count = pair_pcount[table_idx];
-            {real_t} re_acc = ({real_t})0.0;
-            {real_t} im_acc = ({real_t})0.0;
-            for (int ip = 0; ip < p_count; ++ip) {{
-                const int p = p_min + 2 * ip;
-                const int ab_idx = base + ip;
-                const {real_t} plm = p_pdm_shared[p * (p + 1) / 2 + abs(delta_m)];
-                const {real_t} re_abp = re_ab[ab_idx] * plm;
-                const {real_t} im_abp = im_ab[ab_idx] * plm;
-                const {real_t} re_abpr = re_abp * re_radial_shared[p] - im_abp * im_radial_shared[p];
-                const {real_t} im_abpr = re_abp * im_radial_shared[p] + im_abp * re_radial_shared[p];
-                const {real_t} re_phase =
-                    re_abpr * cos_mphi_shared[phase_idx] - im_abpr * sin_mphi_shared[phase_idx];
-                const {real_t} im_phase =
-                    re_abpr * sin_mphi_shared[phase_idx] + im_abpr * cos_mphi_shared[phase_idx];
-                re_acc += re_phase;
-                im_acc += im_phase;
+        constexpr int width = {lanes_per_mode};
+        const int lane = tid % width;
+        const unsigned mask = (0xffffffffu >> (32 - width)) << (tid % 32 - lane);
+        const {complex_t}* source = coefficients + sources[pair_idx] * source_stride;
+        for (int out_idx = tid / width; out_idx < n_out_modes; out_idx += n_threads / width) {{
+            complex<{accum_t}> sum(0, 0);
+            for (int in_idx = lane; in_idx < n_in_modes; in_idx += width) {{
+                const int delta_m = mode_m_in[in_idx] - mode_m_out[out_idx];
+                const int phase_idx = delta_m + {degree};
+                const int table_idx = out_idx * n_in_modes + in_idx;
+                const int base = pair_offset[table_idx];
+                const int p_min = pair_pmin[table_idx];
+                const int p_count = pair_pcount[table_idx];
+                {real_t} re_acc = 0;
+                {real_t} im_acc = 0;
+                for (int ip = 0; ip < p_count; ++ip) {{
+                    const int p = p_min + 2 * ip;
+                    const int ab_idx = base + ip;
+                    const {real_t} plm = p_pdm_shared[p * (p + 1) / 2 + abs(delta_m)];
+                    const {real_t} re_abp = re_ab[ab_idx] * plm;
+                    const {real_t} im_abp = im_ab[ab_idx] * plm;
+                    const {real_t} re_abpr = re_abp * re_radial_shared[p] - im_abp * im_radial_shared[p];
+                    const {real_t} im_abpr = re_abp * im_radial_shared[p] + im_abp * re_radial_shared[p];
+                    const {real_t} re_phase =
+                        re_abpr * cos_mphi_shared[phase_idx] - im_abpr * sin_mphi_shared[phase_idx];
+                    const {real_t} im_phase =
+                        re_abpr * sin_mphi_shared[phase_idx] + im_abpr * cos_mphi_shared[phase_idx];
+                    re_acc += re_phase;
+                    im_acc += im_phase;
+                }}
+                // Finish each translation element in compute precision before widening.
+                const {complex_t} coefficient = source[in_idx * mode_stride];
+                sum += complex<{accum_t}>(re_acc, im_acc) *
+                       complex<{accum_t}>(coefficient.real(), coefficient.imag());
             }}
-            const long long flat_idx = (long long)pair_idx * (long long)n_mode_pairs + (long long)flat;
-            out_blocks[flat_idx] = {complex_t}(re_acc, im_acc);
+            {accum_t} re = sum.real(), im = sum.imag();
+            for (int offset = width / 2; offset > 0; offset /= 2) {{
+                re += __shfl_down_sync(mask, re, offset, width);
+                im += __shfl_down_sync(mask, im, offset, width);
+            }}
+            if (lane == 0) {{
+                contributions[(long long)pair_idx * n_out_modes + out_idx] = complex<{accum_t}>(re, im);
+            }}
         }}
     }}
     """
-    return cupy.RawKernel(source, "mlfmm_translation_blocks_rect")
+    return cupy.RawKernel(source, "mlfmm_receive_near_pairs")
+
+
+@cache
+def _accumulate_near_pair_segments_kernel() -> Any:
+    """Sum each query in its own accumulation state across pair batches."""
+    cupy, _ = import_cupy()
+    return cupy.ElementwiseKernel(
+        "raw T contributions, raw int32 rows, raw int32 offsets, int32 n_modes",
+        "raw T out",
+        """
+        const int segment = i / n_modes;
+        const int mode = i % n_modes;
+        const long long destination = (long long)rows[segment] * n_modes + mode;
+        T value = out[destination];
+        const int stop = offsets[segment + 1];
+        for (int pair = offsets[segment]; pair < stop; ++pair) {
+            value += contributions[(long long)pair * n_modes + mode];
+        }
+        out[destination] = value;
+        """,
+        "mlfmm_accumulate_near_pair_segments",
+    )
 
 
 class CuPyMLFMMRegularReception:
@@ -286,7 +323,6 @@ class CuPyMLFMMRegularReception:
             if self.lmax_out == self.lmax_in
             else self._cupy.asarray(basis, order="C")
         )
-        self._near_block_buffer: Any = None
 
     @cached_property
     def _near_radials(self) -> tuple[NativeRadialInterval, _ReceivingTranslationTables]:
@@ -320,68 +356,64 @@ class CuPyMLFMMRegularReception:
         )
         return domain, tables
 
-    def _near_pair_blocks(
-        self, pair_deltas: np.ndarray, tables: _ReceivingTranslationTables
+    def _near_pair_contributions(
+        self,
+        pair_deltas: np.ndarray,
+        sources: np.ndarray,
+        values: Any,
+        tables: _ReceivingTranslationTables,
     ) -> Any:
-        """Build one certified batch of rectangular blocks in receiver scratch."""
+        """Translate and contract one certified batch with its device source states."""
         cp = self._cupy
         dtype = self.compute_dtype
         real_dtype = np.float32 if dtype == np.dtype(np.complex64) else np.float64
-        deltas = cp.asarray(pair_deltas, dtype=real_dtype).reshape(-1, 3)
-        n_pairs = int(deltas.shape[0])
-        nmodes_out, nmodes_in = tables.nmodes_out, tables.nmodes_in
-        required = n_pairs * nmodes_out * nmodes_in
-        buffer = self._near_block_buffer
-        if buffer is None or int(buffer.size) < required or buffer.dtype != dtype:
-            buffer = cp.empty((required,), dtype=dtype)
-            self._near_block_buffer = buffer
-        blocks = buffer[:required].reshape(n_pairs, nmodes_out, nmodes_in)
-
-        kernel = _translation_blocks_rect_raw_kernel(tables.max_degree, dtype.str)
-        props = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())
-        max_grid_pairs = int(props["maxGridSize"][0])
-        max_threads = int(props["maxThreadsPerBlock"])
-        if max_threads >= 256:
-            threads = 256
-        elif max_threads >= 128:
-            threads = 128
-        else:
-            threads = 64
-        chunk_pairs = max(1, min(max_grid_pairs, n_pairs))
-        for start in range(0, n_pairs, chunk_pairs):
-            end = min(n_pairs, start + chunk_pairs)
-            count = end - start
-            kernel(
-                (count,),
-                (threads,),
-                (
-                    np.int32(count),
-                    np.int32(nmodes_out),
-                    np.int32(nmodes_in),
-                    deltas[start:end].reshape(-1),
-                    tables.mode_m_out,
-                    tables.mode_m_in,
-                    tables.re_radial,
-                    tables.im_radial,
-                    real_dtype(tables.inv_dr),
-                    np.int32(tables.last_index),
-                    tables.legendre_coeffs,
-                    tables.compact_re_ab,
-                    tables.compact_im_ab,
-                    tables.pair_offset,
-                    tables.pair_pmin,
-                    tables.pair_pcount,
-                    blocks[start:end].reshape(-1),
-                ),
-            )
-        return blocks
+        n_pairs = len(sources)
+        contributions = cp.empty((n_pairs, tables.nmodes_out), dtype=self.accum_dtype)
+        width = min(32, max(8, 1 << (tables.nmodes_in - 1).bit_length()))
+        kernel = _receive_near_pairs_kernel(
+            tables.max_degree, dtype.str, self.accum_dtype.str, width
+        )
+        kernel(
+            (n_pairs,),
+            (256,),
+            (
+                np.int32(n_pairs),
+                np.int32(tables.nmodes_out),
+                np.int32(tables.nmodes_in),
+                cp.asarray(pair_deltas, dtype=real_dtype),
+                tables.mode_m_out,
+                tables.mode_m_in,
+                tables.re_radial,
+                tables.im_radial,
+                real_dtype(tables.inv_dr),
+                np.int32(tables.last_index),
+                tables.legendre_coeffs,
+                tables.compact_re_ab,
+                tables.compact_im_ab,
+                tables.pair_offset,
+                tables.pair_pmin,
+                tables.pair_pcount,
+                cp.asarray(sources, dtype=cp.int32),
+                values,
+                np.int64(values.strides[0] // dtype.itemsize),
+                np.int64(values.strides[1] // dtype.itemsize),
+                contributions,
+            ),
+        )
+        return contributions
 
     def _near_pairs(
         self, owners: np.ndarray, pair_cap: int, active: np.ndarray
-    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        """Pack only queried rows' near sources, bounding pair metadata too."""
+    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Pack source ids and query segments directly, preserving pair order.
+
+        Each batch has one segment per participating query, possibly continuing
+        that query from the preceding batch. Offsets index the packed sources.
+        """
         geometry = self._geometry
-        sources, rows = [], []
+        sources: list[np.ndarray] = []
+        destinations: list[int] = []
+        starts: list[int] = []
         count = 0
         for row, owner in enumerate(owners):
             for source_leaf in geometry.near_leaves[geometry.particle_leaf[owner]]:
@@ -389,20 +421,31 @@ class CuPyMLFMMRegularReception:
                 source_ids = source_ids[(source_ids != owner) & active[source_ids]]
                 cursor = 0
                 while cursor < len(source_ids):
+                    if not destinations or destinations[-1] != row:
+                        destinations.append(row)
+                        starts.append(count)
                     take = min(pair_cap - count, len(source_ids) - cursor)
                     sources.append(source_ids[cursor : cursor + take])
-                    rows.append(np.full(take, row, dtype=np.int32))
                     count += take
                     cursor += take
                     if count == pair_cap:
-                        yield np.concatenate(rows), np.concatenate(sources)
-                        sources, rows, count = [], [], 0
+                        yield (
+                            np.asarray(destinations, dtype=np.int32),
+                            np.asarray([*starts, count], dtype=np.int32),
+                            np.concatenate(sources),
+                        )
+                        sources, destinations, starts, count = [], [], [], 0
         if count:
-            yield np.concatenate(rows), np.concatenate(sources)
+            yield (
+                np.asarray(destinations, dtype=np.int32),
+                np.asarray([*starts, count], dtype=np.int32),
+                np.concatenate(sources),
+            )
 
     def _receive_near(self, values: Any, owners: np.ndarray, active: np.ndarray) -> Any:
         cp = self._cupy
-        out = cp.zeros((len(owners), n_modes(self.lmax_out)), dtype=self.accum_dtype)
+        nm = n_modes(self.lmax_out)
+        out = cp.zeros((len(owners), nm), dtype=self.accum_dtype)
         free_bytes = cupy_allocator_memory_info(cp)["effective_free_bytes"]
         budget = min(
             _NEAR_RECEIVE_MAX_BYTES,
@@ -411,30 +454,37 @@ class CuPyMLFMMRegularReception:
                 int(free_bytes * _NEAR_RECEIVE_FRACTION_OF_EFFECTIVE_FREE),
             ),
         )
+        # Displacement, source id, pair contribution, and up to one segment per pair.
         bytes_per_pair = (
-            n_modes(self.lmax_out)
-            * n_modes(self.lmax_in)
-            * (self.compute_dtype.itemsize + self.accum_dtype.itemsize)
+            3 * (self.compute_dtype.itemsize // 2)
+            + 3 * np.dtype(np.int32).itemsize
+            + nm * self.accum_dtype.itemsize
         )
         pair_cap = max(1, budget // bytes_per_pair)
         positions = self._geometry.positions
-        for rows, sources in self._near_pairs(owners, pair_cap, active):
-            delta = positions[owners[rows]] - positions[sources]
+        for destinations, offsets, sources in self._near_pairs(owners, pair_cap, active):
+            # Expand owner ids only for Cartesian displacements. The reduction
+            # consumes the segment metadata directly, not a second row list.
+            pair_owners = np.repeat(owners[destinations], np.diff(offsets))
+            delta = positions[pair_owners] - positions[sources]
+            del pair_owners
             distances = np.linalg.norm(delta, axis=1)
             domain, tables = self._near_radials
             domain.validate(
                 float(distances.min()), float(distances.max()), context="MLFMM exact-near reception"
             )
-            blocks = self._near_pair_blocks(delta, tables)
-            contribution = cp.einsum(
-                "pij,pj->pi",
-                blocks.astype(self.accum_dtype, copy=False),
-                values[sources, :, 0].astype(self.accum_dtype, copy=False),
+            contribution = self._near_pair_contributions(delta, sources, values, tables)
+            # Each mode has one writer. Start with the previous batch's sum
+            # so another query or a new batch boundary cannot change its order.
+            _accumulate_near_pair_segments_kernel()(
+                contribution,
+                cp.asarray(destinations),
+                cp.asarray(offsets),
+                np.int32(nm),
+                out,
+                size=destinations.size * nm,
             )
-            unique, starts = np.unique(rows, return_index=True)
-            # Packed pair rows are sorted. Segmented sums avoid unsupported or
-            # nondeterministic complex atomics at repeated destination rows.
-            out[cp.asarray(unique)] += cp.add.reduceat(contribution, cp.asarray(starts), axis=0)
+            del contribution
         return out
 
     def visit_batches(

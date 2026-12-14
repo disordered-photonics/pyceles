@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from functools import cache
+from math import fsum
 from typing import Any
 
 import numpy as np
@@ -391,9 +392,167 @@ def test_single_precision_near_reception_matches_numpy_with_requested_accumulati
     # GPU storage needs its own representable-radius guard; simply narrowing
     # the shared complex128 LUT during upload can overflow its leading rows.
     assert receiver._near_radials[0].dtype == np.dtype(np.complex64)
-    actual = receiver.apply(cupy.asarray(values), targets)
+    strided = cupy.empty((len(values), 2 * values.shape[1]), dtype=cupy.complex64)[:, ::2]
+    strided[...] = cupy.asarray(values)
+    actual = receiver.apply(strided, targets)
     assert actual.dtype == np.dtype(accum_dtype)
     assert np.linalg.norm(asnumpy(actual) - reference) / np.linalg.norm(reference) < 2e-6
+
+
+@pytest.mark.gpu
+def test_fused_near_reception_spans_multiple_input_modes_per_lane(
+    sampled_mlfmm_positions, cupy_runtime
+):
+    from pyceles.core.operators.prepare import prepare_mlfmm_reception
+
+    cupy, _ = cupy_runtime
+    positions = sampled_mlfmm_positions(2)
+    k = 1.33 + 0.04j
+    receiver = prepare_mlfmm_reception(
+        lmax_in=4,
+        lmax_out=3,
+        k=k,
+        positions=positions,
+        circumscribing_radii=np.full(len(positions), 0.04),
+        lut_dr=2 * np.pi / 8192,
+        compute_dtype=np.complex128,
+        accum_dtype=np.complex128,
+        backend="cupy",
+        options=MLFMMOptions(max_leaf_particles=2, max_depth=2),
+    )
+    assert isinstance(receiver, CuPyMLFMMRegularReception)
+    source = 1 + np.argmin(np.linalg.norm(positions[1:] - positions[0], axis=1))
+    delta = positions[0] - positions[source]
+    domain, tables = receiver._near_radials
+    distance = float(np.linalg.norm(delta))
+    domain.validate(distance, distance)
+    modes = np.arange(n_modes(4), dtype=np.float64)
+    states = np.cos(modes) + 1j * np.sin(modes)
+    values = cupy.zeros((len(positions), n_modes(4), 1), dtype=cupy.complex128)
+    values[source, :, 0] = cupy.asarray(states)
+    actual = receiver._near_pair_contributions(delta[None], np.asarray([source]), values, tables)
+    lut = receiver._geometry.make_radial_lut()
+    expected = translation_block_rect(3, 4, k, delta, radial_lut=lut) @ states
+    assert_allclose(asnumpy(actual)[0], expected, rtol=2e-12, atol=2e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype,exponent", [(np.complex64, 30), (np.complex128, 60)])
+def test_near_segment_accumulation_is_independent_of_preceding_query(cupy_runtime, dtype, exponent):
+    """A huge preceding sum must not erase a small neighbouring segment."""
+    from pyceles.core.operators.mlfmm_reception_cupy import _accumulate_near_pair_segments_kernel
+
+    cupy, _ = cupy_runtime
+    large = float(2**exponent)
+    terms = np.asarray(
+        [[large + 1j * large, -large + 1j * large], [1 + 2j, 3 - 4j], [2 - 1j, -1 + 2j]],
+        dtype=dtype,
+    )
+    expected = np.asarray([terms[0], [3 + 1j, 2 - 2j], [0, 0]], dtype=dtype)
+    kernel = _accumulate_near_pair_segments_kernel()
+    for batches in (
+        ((terms, [0, 1], [0, 1, 3]),),
+        ((terms[:2], [0, 1], [0, 1, 2]), (terms[2:], [1], [0, 1])),
+    ):
+        out = cupy.zeros((3, 2), dtype=dtype)
+        for contributions, rows, offsets in batches:
+            kernel(
+                cupy.asarray(contributions),
+                cupy.asarray(rows, dtype=cupy.int32),
+                cupy.asarray(offsets, dtype=cupy.int32),
+                np.int32(2),
+                out,
+                size=len(rows) * 2,
+            )
+        np.testing.assert_array_equal(asnumpy(out), expected)
+
+
+@pytest.mark.gpu
+def test_fused_near_segment_reduction_matches_accurate_pair_sum(
+    reception_hierarchy, cupy_runtime, monkeypatch
+):
+    """Isolate reduction error from per-pair translation evaluation."""
+    cupy, _ = cupy_runtime
+    coupling, _, _ = reception_hierarchy(2, 1.33 + 0.04j)
+    positions = coupling.positions
+    receiver = CuPyMLFMMRegularReception(
+        coupling.hierarchy,
+        lmax_out=2,
+        compute_dtype=np.complex128,
+        accum_dtype=np.complex128,
+        radial_lut=coupling.radial_lut,
+    )
+    geometry = receiver._geometry
+    rng = np.random.default_rng(746)
+    shape = (len(positions), n_modes(receiver.lmax_in), 1)
+    host_values = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    active = np.ones(len(positions), dtype=bool)
+    active[3] = False
+    host_values[~active] = 0
+    values = cupy.asarray(host_values)
+    owners = np.asarray([0, 1, 0, len(positions) - 1], dtype=np.intp)
+    _, tables = receiver._near_radials
+    expected = np.zeros((len(owners), n_modes(2)), dtype=np.complex128)
+    allowance = np.zeros(expected.shape, dtype=float)
+    pair_counts = np.zeros(len(owners), dtype=int)
+    eps = np.finfo(float).eps
+    particle_ids = np.arange(len(positions))
+    for row, owner in enumerate(owners):
+        leaf = geometry.particle_leaf[owner]
+        # Enumerate independently of the batched near-pair iterator.
+        neighbors = {
+            second if first == leaf else first
+            for first, second in geometry.partition.leaf_near_pairs
+            if first == leaf or second == leaf
+        }
+        sources = np.flatnonzero(
+            active & (particle_ids != owner) & np.isin(geometry.particle_leaf, list(neighbors))
+        )
+        pair_counts[row] = len(sources)
+        if not len(sources):
+            continue
+        terms = asnumpy(
+            receiver._near_pair_contributions(
+                positions[owner] - positions[sources], sources, values, tables
+            )
+        )
+        for mode, column in enumerate(terms.T):
+            expected[row, mode] = complex(fsum(column.real), fsum(column.imag))
+        # Scale the roundoff allowance by the absolute sum of the pair terms.
+        # The independent block oracle above covers their modal contraction.
+        allowance[row] = 8 * eps * (len(sources) + 1) * np.sum(np.abs(terms), axis=0)
+
+    assert pair_counts.max() > 3
+    original_pairs = receiver._near_pairs
+
+    def tiled_pairs(owners, _pair_cap, active):
+        return original_pairs(owners, cap, active)
+
+    monkeypatch.setattr(receiver, "_near_pairs", tiled_pairs)
+    results = []
+    expected_pairs = [
+        (row, int(source))
+        for row, owner in enumerate(owners)
+        for leaf in geometry.near_leaves[geometry.particle_leaf[owner]]
+        for source in geometry.partition.leaves[leaf].particle_indices
+        if source != owner and active[source]
+    ]
+    for cap in (1, 3, int(pair_counts.sum())):
+        pairs: list[tuple[int, int]] = []
+        for rows, offsets, sources in original_pairs(owners, cap, active):
+            assert rows.dtype == offsets.dtype == np.dtype(np.int32)
+            assert np.all(np.diff(rows) > 0)
+            assert offsets[0] == 0 and offsets[-1] == len(sources) <= cap
+            assert np.all(np.diff(offsets) > 0)
+            pairs.extend(
+                zip(np.repeat(rows, np.diff(offsets)).tolist(), sources.tolist(), strict=True)
+            )
+        assert pairs == expected_pairs
+        actual = asnumpy(receiver._receive_near(values, owners, active))
+        assert np.all(np.abs(actual - expected) <= allowance), cap
+        results.append(actual)
+    for actual in results[1:]:
+        np.testing.assert_array_equal(actual, results[0])
 
 
 def test_receiving_radial_storage_reuses_grid_and_resamples_only_for_higher_degree(
