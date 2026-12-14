@@ -17,7 +17,7 @@ from .mlfmm_directional import DirectionalGridShape
 
 
 @cache
-def _emit_kernel(dtype: str) -> Any:
+def _emit_kernel(dtype: str, *, lossless: bool) -> Any:
     from pyceles._optional import import_cupy
 
     cp, _ = import_cupy()
@@ -35,13 +35,15 @@ def _emit_kernel(dtype: str) -> Any:
             const long long os0, const long long os1, const long long os2, const long long os3,
             complex<double>* out) {{
           long long i = (long long)blockDim.x * blockIdx.x + threadIdx.x;
-          long long total = (long long)count * 2 * ndir * nrhs;
+          long long total = (long long)count * ndir * nrhs;
           if (i >= total) return;
           int rhs = i % nrhs; long long t = i / nrhs;
-          int direction = t % ndir; t /= ndir;
-          int channel = t % 2; int row = t / 2;
+          int direction = t % ndir; int row = t / ndir;
           int group = group_rows[row];
-          complex<double> sum(0, 0);
+          // Both polarization channels share the phase and particle coefficients.
+          complex<double> sum0(0, 0), sum1(0, 0);
+          const complex<double>* basis0 = basis + (long long)direction * nm;
+          const complex<double>* basis1 = basis0 + (long long)ndir * nm;
           for (int j = 0; j < occupancy; ++j) {{
             long long pair = (long long)group * occupancy + j;
             int particle = indices[pair];
@@ -49,29 +51,41 @@ def _emit_kernel(dtype: str) -> Any:
             for (int a = 0; a < 3; ++a)
               dot += delta[3 * pair + a] * directions[3 * direction + a];
             // delta is centre minus particle: G(k) has exp(+ik dot).
-            double magnitude = exp(-ki * dot);
             double sine, cosine; sincos(kr * dot, &sine, &cosine);
-            complex<double> phase(magnitude * cosine, magnitude * sine);
-            complex<double> field(0, 0);
+        #ifndef LOSSLESS_HOST
+            double magnitude = exp(-ki * dot);
+            cosine *= magnitude;
+            sine *= magnitude;
+        #endif
+            complex<double> phase(cosine, sine);
+            complex<double> field0(0, 0), field1(0, 0);
             for (int m = 0; m < nm; ++m) {{
               complex<{coeff}> value = x[particle * xs0 + m * xs1 + rhs * xs2];
-              field += basis[((long long)channel * ndir + direction) * nm + m] *
-                       complex<double>((double)value.real(), (double)value.imag());
+              complex<double> coefficient((double)value.real(), (double)value.imag());
+              field0 += basis0[m] * coefficient;
+              field1 += basis1[m] * coefficient;
             }}
-            sum += phase * field;
+            sum0 += phase * field0;
+            sum1 += phase * field1;
           }}
-          out[target_rows[row] * os0 + channel * os1 + direction * os2 + rhs * os3] = sum;
+          long long output = target_rows[row] * os0 + direction * os2 + rhs * os3;
+          out[output] = sum0;
+          out[output + os1] = sum1;
         }}
         """,
         "direct_emit",
+        options=("-DLOSSLESS_HOST",) if lossless else (),
     )
 
 
 @cache
-def _receive_kernel() -> Any:
+def _receive_kernel(width: int, *, lossless: bool) -> Any:
     from pyceles._optional import import_cupy
 
     cp, _ = import_cupy()
+    options: tuple[str, ...] = (f"-DPHASE_TILE_WIDTH={width}",)
+    if lossless:
+        options += ("-DLOSSLESS_HOST",)
     return cp.RawKernel(
         r"""
         #include <cupy/complex.cuh>
@@ -84,33 +98,56 @@ def _receive_kernel() -> Any:
             const long long is0, const long long is1, const long long is2, const long long is3,
             const long long os0, const long long os1, const long long os2,
             complex<double>* out) {
-          long long i = (long long)blockDim.x * blockIdx.x + threadIdx.x;
-          long long total = (long long)count * occupancy * nm * nrhs;
-          if (i >= total) return;
-          int rhs = i % nrhs; long long t = i / nrhs;
-          int mode = t % nm; t /= nm;
-          int occ = t % occupancy; int row = t / occupancy;
-          long long pair = (long long)group_rows[row] * occupancy + occ;
-          int particle = indices[pair];
+          constexpr int width = PHASE_TILE_WIDTH;
+          const long long i = (long long)blockDim.x * blockIdx.x + threadIdx.x;
+          const int lane = threadIdx.x % width;
+          const int mode_tiles = (nm * nrhs + width - 1) / width;
+          const long long tile = i / width;
+          const long long p = tile / mode_tiles;
+          if (p >= (long long)count * occupancy) return;
+          const int item = (tile % mode_tiles) * width + lane;
+          const int mode = item / nrhs, rhs = item % nrhs;
+          const int row = p / occupancy;
+          const long long pair = (long long)group_rows[row] * occupancy + p % occupancy;
+          const complex<double>* field = incoming + incoming_rows[row] * is0 + rhs * is3;
+          const unsigned mask = (0xffffffffu >> (32 - width)) << ((threadIdx.x % 32) - lane);
           complex<double> sum(0, 0);
-          for (int d = 0; d < ndir; ++d) {
-            double dot = 0;
-            for (int a = 0; a < 3; ++a)
-              dot += delta[3 * pair + a] * directions[3 * d + a];
-            // G(k).H has exp(-i conj(k) dot); its magnitude matches G(k).
-            double magnitude = exp(-ki * dot);
-            double sine, cosine; sincos(-kr * dot, &sine, &cosine);
-            complex<double> phase(magnitude * cosine, magnitude * sine);
-            for (int c = 0; c < 2; ++c) {
-              complex<double> b = basis[((long long)c * ndir + d) * nm + mode];
-              sum += complex<double>(b.real(), -b.imag()) * phase *
-                     incoming[incoming_rows[row] * is0 + c * is1 + d * is2 + rhs * is3];
+          // Each lane prepares one phase in the tile. The same lanes then
+          // accumulate different modes/RHS in the original direction order.
+          for (int start = 0; start < ndir; start += width) {
+            double real = 0, imag = 0;
+            const int phase_dir = start + lane;
+            if (phase_dir < ndir) {
+              double dot = 0;
+              for (int a = 0; a < 3; ++a)
+                dot += delta[3 * pair + a] * directions[3 * phase_dir + a];
+              // G(k).H has exp(-i conj(k) dot); its magnitude matches G(k).
+              sincos(-kr * dot, &imag, &real);
+        #ifndef LOSSLESS_HOST
+              double magnitude = exp(-ki * dot);
+              real *= magnitude;
+              imag *= magnitude;
+        #endif
+            }
+            const int stop = min(width, ndir - start);
+            for (int j = 0; j < stop; ++j) {
+              const double phase_re = __shfl_sync(mask, real, j, width);
+              const double phase_im = __shfl_sync(mask, imag, j, width);
+              if (mode < nm) {
+                const int d = start + j;
+                complex<double> phase(phase_re, phase_im);
+                for (int c = 0; c < 2; ++c) {
+                  complex<double> b = basis[((long long)c * ndir + d) * nm + mode];
+                  sum += complex<double>(b.real(), -b.imag()) * phase * field[c * is1 + d * is2];
+                }
+              }
             }
           }
-          out[particle * os0 + mode * os1 + rhs * os2] += sum;
+          if (mode < nm) out[indices[pair] * os0 + mode * os1 + rhs * os2] += sum;
         }
         """,
         "direct_receive_adjoint",
+        options=options,
     )
 
 
@@ -156,10 +193,10 @@ def emit_particle_directions(
     if basis.shape != (2, ndir, nm) or out.shape[1:] != (2, ndir, nrhs):
         raise ValueError("Direct emission basis/output shape mismatch.")
     count = int(group_rows.size)
-    total = count * 2 * ndir * nrhs
+    total = count * ndir * nrhs
     if not total:
         return
-    _emit_kernel(coefficients.dtype.name)(
+    _emit_kernel(coefficients.dtype.name, lossless=k.imag == 0.0)(
         ((total + 127) // 128,),
         (128,),
         (
@@ -212,10 +249,12 @@ def receive_particle_directions(
     if basis.shape != (2, ndir, nm) or incoming.shape[1:] != (2, ndir, nrhs):
         raise ValueError("Direct reception basis/incoming shape mismatch.")
     count = int(group_rows.size)
-    total = count * int(occupancy) * nm * nrhs
-    if not total:
+    outputs = nm * nrhs
+    if not count * int(occupancy) * outputs:
         return
-    _receive_kernel()(
+    width = min(32, max(8, 1 << (outputs - 1).bit_length()))
+    total = count * int(occupancy) * ((outputs + width - 1) // width) * width
+    _receive_kernel(width, lossless=k.imag == 0.0)(
         ((total + 127) // 128,),
         (128,),
         (

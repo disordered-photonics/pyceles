@@ -400,23 +400,32 @@ def test_native_leaf_chunk_budget_preserves_forward_and_adjoint(
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize(("dtype", "degree"), [(np.complex64, 1), (np.complex128, 3)])
+@pytest.mark.parametrize(
+    ("dtype", "degree", "nrhs"),
+    [
+        (np.complex64, 1, 1),  # width 8, padded final lanes
+        (np.complex128, 2, 1),  # width 16, exact tile
+        (np.complex64, 1, 3),  # width 32, padded final lanes
+        (np.complex128, 3, 3),  # width 32, multiple tiles per particle
+    ],
+)
+@pytest.mark.parametrize("k", [1.3, 1.3 + 0.08j])
 def test_native_kernels_preserve_strided_rhs_and_add_into_strided_output(
-    cupy_runtime, dtype, degree
+    cupy_runtime, dtype, degree, nrhs, k
 ):
     from pyceles.core.operators import mlfmm_leaf_cupy
 
     cp, _ = cupy_runtime
     rng = np.random.default_rng(510)
-    k = 1.3 + 0.08j
     grid, basis = sampled_particle_basis(degree, 9)
     particles = np.array([1, 4, 0], dtype=np.int32)
     deltas = np.array([[0.2, -0.3, 0.1], [0, 0, 0], [-0.3, 0.3, -0.3]])
     states_host = (
-        rng.normal(size=(5, n_modes(degree), 6)) + 1j * rng.normal(size=(5, n_modes(degree), 6))
+        rng.normal(size=(5, n_modes(degree), 2 * nrhs))
+        + 1j * rng.normal(size=(5, n_modes(degree), 2 * nrhs))
     ).astype(dtype)
     states = cp.asarray(states_host)[..., ::2]
-    emitted_storage = cp.full((1, 2, len(grid.directions), 6), 7, cp.complex128)
+    emitted_storage = cp.full((1, 2, len(grid.directions), 2 * nrhs), 7, cp.complex128)
     emitted = emitted_storage[..., ::2]
     rows = cp.zeros(1, cp.int32)
     common = dict(
@@ -435,11 +444,11 @@ def test_native_kernels_preserve_strided_rhs_and_add_into_strided_output(
     )
     cp.testing.assert_allclose(emitted[0], cp.asarray(expected), rtol=2e-12, atol=2e-12)
     cp.testing.assert_array_equal(emitted_storage[..., 1::2], 7)
-    channels_host = rng.normal(size=(1, 2, len(grid.directions), 6)) + 1j * rng.normal(
-        size=(1, 2, len(grid.directions), 6)
+    channels_host = rng.normal(size=(1, 2, len(grid.directions), 2 * nrhs)) + 1j * rng.normal(
+        size=(1, 2, len(grid.directions), 2 * nrhs)
     )
     channels = cp.asarray(channels_host)[..., ::2]
-    output = cp.ones((5, n_modes(degree), 6), cp.complex128)
+    output = cp.ones((5, n_modes(degree), 2 * nrhs), cp.complex128)
     mlfmm_leaf_cupy.receive_particle_directions(
         channels, incoming_rows=rows, out=output[..., ::2], **common
     )
