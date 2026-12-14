@@ -3960,7 +3960,6 @@ class _StreamedFarMemoryPlan:
     stream_transient_budget_bytes: int
     frontier_bytes_budget: int
     source_outgoing_bytes_budget: int
-    safety_margin_bytes: int
     unmodeled_temp_reserve_bytes: int
     pool_limit_bytes: int
     pool_limit_applied: bool
@@ -3969,7 +3968,6 @@ class _StreamedFarMemoryPlan:
     largest_single_allocation_bytes: int = 0
     guaranteed_fresh_allocation_bytes: int = 0
     fragmentation_guard_bytes: int = 0
-    retry_count: int = 0
 
 
 def _record_stream_pool_peak(cupy: Any, stream_stats: dict[str, object] | None) -> None:
@@ -3998,7 +3996,6 @@ def _streamed_far_memory_plan(
 ) -> _StreamedFarMemoryPlan:
     """Resolve source/frontier budgets from one active-memory plan."""
 
-    safety_margin = 0
     active_headroom = max(
         0,
         int(snapshot.effective_device_limit_bytes) - int(snapshot.pool_used_bytes),
@@ -4052,7 +4049,6 @@ def _streamed_far_memory_plan(
         stream_transient_budget_bytes=int(stream_transient_budget),
         frontier_bytes_budget=int(frontier_budget),
         source_outgoing_bytes_budget=int(source_budget),
-        safety_margin_bytes=int(safety_margin),
         unmodeled_temp_reserve_bytes=int(unmodeled_temp_reserve),
         pool_limit_bytes=int(snapshot.pool_limit_bytes),
         pool_limit_applied=bool(snapshot.pool_limit_applied),
