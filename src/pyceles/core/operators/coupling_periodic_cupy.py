@@ -609,14 +609,15 @@ class CuPyPeriodicCouplingOperator:
                 return 0
             return int(size) * int(np.dtype(dtype).itemsize)
 
-        total += pending("sort_order", plan.sort_order.size, np.int32)
-        total += pending("inverse_order", plan.inverse_order.size, np.int32)
-        total += pending("sorted_z", plan.sorted_z.size, np.float64)
-        total += pending("gamma", plan.gamma.size, np.complex128)
-        total += pending("sorted_xy_phase", plan.sorted_xy_phase.size, self.dtype)
-        total += pending("source_tables", plan.source_tables.size, self.dtype)
-        total += pending("destination_tables", plan.destination_tables.size, self.dtype)
-        total += pending("weights", plan.weights.size, self.dtype)
+        if plan.has_far_particle_pairs:
+            total += pending("sort_order", plan.sort_order.size, np.int32)
+            total += pending("inverse_order", plan.inverse_order.size, np.int32)
+            total += pending("sorted_z", plan.sorted_z.size, np.float64)
+            total += pending("gamma", plan.gamma.size, np.complex128)
+            total += pending("sorted_xy_phase", plan.sorted_xy_phase.size, self.dtype)
+            total += pending("source_tables", plan.source_tables.size, self.dtype)
+            total += pending("destination_tables", plan.destination_tables.size, self.dtype)
+            total += pending("weights", plan.weights.size, self.dtype)
 
         if estimate.pair_count:
             total += pending("near_sources", estimate.pair_count, np.int32)
@@ -737,6 +738,8 @@ class CuPyPeriodicCouplingOperator:
         """Apply the Hermitian adjoint of the stored reciprocal Rayleigh field."""
         cp = self._cupy()
         plan = self._rayleigh_plan()
+        if not plan.has_far_particle_pairs:
+            return cp.zeros(arr.shape, dtype=arr.dtype)
         order = self._rayleigh_device_array("sort_order", plan.sort_order, dtype=cp.int32)
         inverse = self._rayleigh_device_array("inverse_order", plan.inverse_order, dtype=cp.int32)
         z = self._rayleigh_device_array("sorted_z", plan.sorted_z, dtype=cp.float64)
@@ -818,15 +821,12 @@ class CuPyPeriodicCouplingOperator:
                 del incoming
         return y_sorted[inverse]
 
-    def _apply_rayleigh_gpu(self, x: Array | object) -> Any:
+    def _apply_rayleigh_far_reshaped_gpu(self, arr: Any) -> Any:
+        """Apply the reciprocal field for particle pairs outside the exact band."""
         cp = self._cupy()
-        arr, squeezed = self._reshape_input_device(x)
-        if arr.shape[-1] == 0:
-            return self._flatten_rayleigh_output_device(
-                self._cupy().empty_like(arr), squeezed=squeezed
-            )
-
         plan = self._rayleigh_plan()
+        if not plan.has_far_particle_pairs:
+            return cp.zeros(arr.shape, dtype=arr.dtype)
         order = self._rayleigh_device_array("sort_order", plan.sort_order, dtype=cp.int32)
         inverse = self._rayleigh_device_array("inverse_order", plan.inverse_order, dtype=cp.int32)
         z = self._rayleigh_device_array("sorted_z", plan.sorted_z, dtype=cp.float64)
@@ -906,7 +906,14 @@ class CuPyPeriodicCouplingOperator:
                     optimize=True,
                 )
                 del incoming
-        y = y_sorted[inverse]
+        return y_sorted[inverse]
+
+    def _apply_rayleigh_gpu(self, x: Array | object) -> Any:
+        cp = self._cupy()
+        arr, squeezed = self._reshape_input_device(x)
+        if arr.shape[-1] == 0:
+            return self._flatten_rayleigh_output_device(cp.empty_like(arr), squeezed=squeezed)
+        y = self._apply_rayleigh_far_reshaped_gpu(arr)
         y += cp.einsum("ij,ajr->air", self._self_block_device(), arr, optimize=True)
 
         self._populate_near_structural_sums_device(show_progress=False)

@@ -837,18 +837,19 @@ def test_periodic_cupy_rayleigh_hybrid_matches_numpy_scan_and_near_cache(
     assert gpu._rayleigh_plan_cache is not None
 
 
+@pytest.mark.parametrize("upper_height", (300.0, 820.0))
 @pytest.mark.parametrize(
     ("dtype", "rtol", "atol"),
     ((np.complex128, 2e-8, 2e-9), (np.complex64, 3e-5, 3e-6)),
 )
 def test_periodic_cupy_rayleigh_complex_host_apply_and_adjoint_match_numpy(
-    cupy_runtime: tuple[Any, Any], dtype: Any, rtol: float, atol: float
+    cupy_runtime: tuple[Any, Any], dtype: Any, rtol: float, atol: float, upper_height: float
 ) -> None:
     cp, _ = cupy_runtime
     lmax = 1
     k = (2.0 * np.pi / 550.0) * (1.0 + 0.025j)
     positions = np.asarray(
-        [[0.0, 0.0, 0.0], [170.0, -80.0, 140.0], [-90.0, 60.0, 820.0]],
+        [[0.0, 0.0, 0.0], [170.0, -80.0, 140.0], [-90.0, 60.0, upper_height]],
         dtype=float,
     )
     radii = np.full(positions.shape[0], 40.0)
@@ -893,6 +894,7 @@ def test_periodic_cupy_rayleigh_complex_host_apply_and_adjoint_match_numpy(
     cp.cuda.Stream.null.synchronize()
 
     np.testing.assert_allclose(cp.asnumpy(actual), expected, rtol=rtol, atol=atol)
+    assert ("sorted_xy_phase" in gpu._rayleigh_arrays_gpu) == (upper_height > 300.0)
     lhs = cp.vdot(actual, y_gpu)
     rhs = cp.vdot(x_gpu, actual_adjoint)
     discrepancy = float(cp.asnumpy(cp.abs(lhs - rhs)))

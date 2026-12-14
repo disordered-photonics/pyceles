@@ -393,7 +393,8 @@ def test_rayleigh_plan_rejects_exact_wood_anomaly() -> None:
         )
 
 
-def test_semiseparable_rayleigh_scan_matches_explicit_far_blocks() -> None:
+@pytest.mark.parametrize("z_cut", (220.0, np.nextafter(760.0, 0.0), 760.0))
+def test_semiseparable_rayleigh_scan_matches_explicit_far_blocks(z_cut: float) -> None:
     k = 2.0 * np.pi / 550.0
     lattice = pcl.RectangularLattice2D(ax=900.0, ay=850.0)
     positions = np.asarray(
@@ -411,7 +412,7 @@ def test_semiseparable_rayleigh_scan_matches_explicit_far_blocks() -> None:
         positions=positions,
         lattice=lattice,
         k_parallel=np.asarray([0.0004, -0.0002]),
-        z_cut=220.0,
+        z_cut=z_cut,
         half_width=5,
         dtype=np.complex128,
     )
@@ -440,14 +441,15 @@ def test_semiseparable_rayleigh_scan_matches_explicit_far_blocks() -> None:
     np.testing.assert_allclose(actual, expected, rtol=3e-13, atol=3e-13)
 
 
-def test_rayleigh_point_scan_matches_explicit_far_blocks() -> None:
+@pytest.mark.parametrize("upper_height", (180.0, 900.0))
+def test_rayleigh_point_scan_matches_explicit_far_blocks(upper_height: float) -> None:
     lmax = 2
     k = 2.0 * np.pi / 550.0
     source_positions = np.asarray(
         [
             [0.0, 0.0, 0.0],
             [170.0, -80.0, 180.0],
-            [-90.0, 60.0, 900.0],
+            [-90.0, 60.0, upper_height],
         ]
     )
     points = np.asarray(

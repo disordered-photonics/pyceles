@@ -292,6 +292,14 @@ class RayleighPlan:
     def n_modes_reciprocal(self) -> int:
         return int(self.gamma.size)
 
+    @property
+    def has_far_particle_pairs(self) -> bool:
+        """Whether the extreme particle heights span more than the exact band."""
+        return (
+            self.sorted_z.size > 1
+            and float(self.sorted_z[-1]) - float(self.sorted_z[0]) > self.z_cut
+        )
+
 
 def build_rayleigh_plan(
     *,
@@ -709,6 +717,10 @@ def apply_rayleigh_far_numpy(
         raise ValueError("Rayleigh input must have shape (N, Nm) or (N, Nm, nrhs).")
     if arr.shape[0] != plan.sort_order.size:
         raise ValueError("Rayleigh input particle count does not match the plan.")
+    if arr.shape[1] != plan.source_tables.shape[-1]:
+        raise ValueError("Rayleigh input mode count does not match the plan.")
+    if not plan.has_far_particle_pairs:
+        return np.zeros(arr_raw.shape, dtype=plan.source_tables.dtype)
     order = plan.sort_order
     arr_sorted = np.asarray(arr[order], dtype=plan.source_tables.dtype)
     phase_sorted = plan.sorted_xy_phase
@@ -783,6 +795,10 @@ def apply_rayleigh_far_adjoint_numpy(
         raise ValueError("Rayleigh input must have shape (N, Nm) or (N, Nm, nrhs).")
     if arr.shape[0] != plan.sort_order.size:
         raise ValueError("Rayleigh input particle count does not match the plan.")
+    if arr.shape[1] != plan.source_tables.shape[-1]:
+        raise ValueError("Rayleigh input mode count does not match the plan.")
+    if not plan.has_far_particle_pairs:
+        return np.zeros(arr_raw.shape, dtype=plan.source_tables.dtype)
 
     arr_sorted = np.asarray(arr[plan.sort_order], dtype=plan.source_tables.dtype)
     phase_sorted = plan.sorted_xy_phase
