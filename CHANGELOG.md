@@ -15,9 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Finite MLFMM uses one sampled hierarchy and streams bounded CuPy
   frontiers at every sampled depth. Reciprocal offsets share interaction
-  indices and reuse translator evaluations during setup. Selected reception
-  prepares its own exact-near queries. CuPy memory diagnostics now report
-  `sampled_streaming` and one far workspace.
+  indices and reuse translator evaluations during setup. CuPy also shares
+  exactly antipodal translator storage, conjugates weights in the adjoint
+  gather, reuses direct leaf-boundary phases, and contracts real interpolation
+  factors with FP64 GEMMs. Opposite transfer octants share one phase table.
+  Selected reception prepares its own exact-near queries, prunes unrequested
+  incoming frontiers, and fuses rectangular near translations with contraction
+  on CuPy. CuPy memory diagnostics report `sampled_streaming` and one far
+  workspace.
 - Finite translations and periodic receiving projections use the actual
   source and receiver orders. The low-level `RadialLUT` constructor and
   `with_storage` take `max_degree` explicitly. For equal source and receiver
@@ -26,7 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and block assembly. Dense Ewald caches use one modal matrix and BLAS
   actions on both NumPy and CuPy. NumPy Rayleigh near coupling retains a
   sparse projection. NumPy Ewald and direct-sum actions accept RHS matrices,
-  and prepared periodic operators snapshot their geometry.
+  and prepared periodic operators snapshot their geometry. Rayleigh counts
+  exact-near pairs before expanding device-bound pair metadata and skips the
+  particle reciprocal scan when the entire height span is within the exact band.
 
 ### Fixed
 - Native finite translations share a normalized Legendre recurrence.
@@ -35,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Finite translations validate angular table shape and radial degree and
   wavenumber. Scattered-field lookups prepare and validate supplied radial
   grids in the requested compute precision.
+- CuPy MLFMM selected exact-near reception accumulates each query independently
+  across memory-bounded pair batches, without cross-query cancellation.
+- Rayleigh exact-near boundaries use the same floating-point subtraction
+  predicate as the reciprocal scan. Failed compact Ewald cache fills release
+  their temporary preparation state on both backends.
 
 ## [0.7.0] - 2026-12-10
 

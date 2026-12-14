@@ -101,8 +101,14 @@ backends. This is internal: particle coefficients retain their canonical SVWF
 layout. Each leaf grid has a shared particle radiation-pattern basis; occupied
 leaves are grouped by particle count. NumPy tiles phase evaluation and CuPy
 uses direct emission and reception kernels, without storing a particle-by-angle
-phase table or intermediate box-centred modal coefficients. The exact-near
-CuPy kernel evaluates translations on the fly without forming dense pair blocks.
+phase table or intermediate box-centred modal coefficients. CuPy emission
+shares phase work across polarization channels, and reception shares phases
+across mode tiles. The exact-near CuPy kernel evaluates translations on the fly
+without forming dense pair blocks. Selected CuPy reception keeps the complete
+outgoing source hierarchy but restricts incoming states to requested leaves and
+their ancestors. Its rectangular exact-near action contracts translations
+without materializing pair blocks and accumulates each query independently,
+including when its pairs span multiple batches.
 Sampled-far transport and its adjoint use complex128 on both backends, regardless
 of the exact-near compute precision. The adjoint is the Hermitian adjoint of the
 prepared sampled operator, not of an independently evaluated pairwise operator.
@@ -203,7 +209,11 @@ it visits. Translation between source order `lmax_in` and receiving order
 Transfers between levels resample angular grids using global Fourier/polar
 interpolation with the proper vector-field pole parity.
 The downward map is the transpose of its upward partner; both share the same
-real factors. The upward interpolation uses the full source grid but cannot
+real factors. Opposite octants share the centre-shift phase table; the
+adjoint conjugates the actual physical phase. Opposite M2L offsets share device
+translator storage when their diagonals match the antipodal permutation
+exactly. Adjoint weight conjugation takes place in the native gather kernel.
+The upward interpolation uses the full source grid but cannot
 recover unresolved angular content; centre-shift phases can add such content.
 Depth two needs no interlevel transfer. `angular_grid_factor` refines angular
 sampling independently of the Hankel cutoff (default 1), increasing directional
@@ -382,7 +392,12 @@ orders for output and near-field evaluation. For exterior near fields, choose
   pairwise blocks, but a dense same-height layer remains effectively
   quadratic.
 - The compact repeated-apply cache must fit the guarded device-memory budget;
-  preparation fails instead of silently switching hot matvecs to host staging.
+  preparation counts directed non-self pairs before expanding host pair arrays
+  and fails instead of silently switching hot matvecs to host staging.
+- The exact band and far scan use the same height-difference predicate. When
+  all particle heights fit within the exact band, particle forward and adjoint
+  actions skip the zero reciprocal contribution. Off-layer point reception may
+  still need reciprocal propagation.
 - Near-field evaluation uses the same vertical split as the Rayleigh solve for
   in-slab points. For repeated horizontal destination planes, CuPy reuses
   source-side reciprocal work; pass the complete point cloud in one call when
