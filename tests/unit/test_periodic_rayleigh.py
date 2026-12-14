@@ -1036,7 +1036,7 @@ def test_rayleigh_near_cache_memory_plan_keeps_small_cache_on_device() -> None:
 
 
 @pytest.mark.fake_gpu
-def test_cupy_near_owner_metadata_is_stable_and_cached() -> None:
+def test_cupy_near_owner_metadata_is_stable_and_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     # Include an inactive owner and asymmetric degrees in the two directions.
     positions = np.zeros((5, 3), dtype=float)
     operator = CuPyPeriodicCouplingOperator(
@@ -1053,19 +1053,42 @@ def test_cupy_near_owner_metadata_is_stable_and_cached() -> None:
     )
     sources = np.asarray([0, 0, 1, 2, 4, 4], dtype=np.int32)
     destinations = np.asarray([4, 1, 0, 0, 0, 2], dtype=np.int32)
+    indptr = np.asarray([0, 2, 3, 4, 4, 6], dtype=np.int64)
+    operator._near_indptr = indptr
     operator._near_sources = sources
     operator._near_destinations = destinations
+    original_argsort = np.argsort
+    original_bincount = np.bincount
+    sorted_groups = []
+    counted_groups = []
+
+    def record_argsort(values, *args, **kwargs):
+        sorted_groups.append(values)
+        return original_argsort(values, *args, **kwargs)
+
+    def record_bincount(values, *args, **kwargs):
+        counted_groups.append(values)
+        return original_bincount(values, *args, **kwargs)
+
+    monkeypatch.setattr(np, "argsort", record_argsort)
+    monkeypatch.setattr(np, "bincount", record_bincount)
     for adjoint in (False, True):
         grouping = sources if adjoint else destinations
         metadata = operator._near_owner_metadata(adjoint=adjoint)
         pointers, order, owners = metadata
-        np.testing.assert_array_equal(order, np.argsort(grouping, kind="stable"))
-        counts = np.bincount(grouping, minlength=positions.shape[0])
+        np.testing.assert_array_equal(order, original_argsort(grouping, kind="stable"))
+        counts = original_bincount(grouping, minlength=positions.shape[0])
+        if adjoint:
+            assert pointers is indptr
         np.testing.assert_array_equal(np.diff(pointers), counts)
         np.testing.assert_array_equal(owners, np.flatnonzero(counts))
         assert pointers[0] == 0
         assert pointers[-1] == sources.size
         assert operator._near_owner_metadata(adjoint=adjoint) is metadata
+    assert len(sorted_groups) == 1
+    assert sorted_groups[0] is destinations
+    assert len(counted_groups) == 1
+    np.testing.assert_array_equal(counted_groups[0], destinations)
 
 
 @pytest.mark.reference

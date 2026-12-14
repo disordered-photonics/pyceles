@@ -156,6 +156,7 @@ class CuPyPeriodicCouplingOperator:
     _rayleigh_plan_cache: RayleighPlan | None = field(default=None, init=False, repr=False)
     _rayleigh_arrays_gpu: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _rayleigh_scan_chunk_size: int | None = field(default=None, init=False, repr=False)
+    _near_indptr: Array | None = field(default=None, init=False, repr=False)
     _near_destinations: Array | None = field(default=None, init=False, repr=False)
     _near_sources: Array | None = field(default=None, init=False, repr=False)
     _near_owner_metadata_cache: dict[str, tuple[Array, Array, Array]] = field(
@@ -491,10 +492,15 @@ class CuPyPeriodicCouplingOperator:
 
     def _near_pairs(self) -> tuple[Array, Array]:
         """Return flat source-major exact-near destination/source indices."""
-        if self._near_destinations is None or self._near_sources is None:
-            _indptr, destinations, sources = near_pair_csr(
+        if (
+            self._near_indptr is None
+            or self._near_destinations is None
+            or self._near_sources is None
+        ):
+            indptr, destinations, sources = near_pair_csr(
                 self.positions, self._rayleigh_plan().z_cut
             )
+            self._near_indptr = indptr
             self._near_destinations = destinations
             self._near_sources = sources
         return self._near_destinations, self._near_sources
@@ -507,13 +513,21 @@ class CuPyPeriodicCouplingOperator:
         if cached is not None:
             return cached
         destinations, sources = self._near_pairs()
-        grouped_by = sources if adjoint else destinations
-        pair_order = np.argsort(grouped_by, kind="stable").astype(np.int32, copy=False)
-        counts = np.bincount(np.asarray(grouped_by, dtype=np.int64), minlength=self.n_particles)
-        owner_ptr = np.empty(self.n_particles + 1, dtype=np.int64)
-        owner_ptr[0] = 0
-        np.cumsum(counts, out=owner_ptr[1:])
-        owners = np.flatnonzero(counts).astype(np.int32, copy=False)
+        if adjoint:
+            # The source-major CSR already owns the adjoint segments. Keep
+            # the identity array required by the existing native kernel.
+            assert self._near_indptr is not None
+            owner_ptr = self._near_indptr
+            pair_order = np.arange(sources.size, dtype=np.int32)
+        else:
+            pair_order = np.argsort(destinations, kind="stable").astype(np.int32, copy=False)
+            counts = np.bincount(
+                np.asarray(destinations, dtype=np.int64), minlength=self.n_particles
+            )
+            owner_ptr = np.empty(self.n_particles + 1, dtype=np.int64)
+            owner_ptr[0] = 0
+            np.cumsum(counts, out=owner_ptr[1:])
+        owners = np.flatnonzero(owner_ptr[1:] != owner_ptr[:-1]).astype(np.int32, copy=False)
         metadata = (owner_ptr, pair_order, owners)
         self._near_owner_metadata_cache[key] = metadata
         return metadata
