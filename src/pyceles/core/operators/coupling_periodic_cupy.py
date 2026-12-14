@@ -36,6 +36,7 @@ from pyceles.core.periodic.rayleigh import (
     near_pair_csr,
     prepare_rayleigh_plan,
     rayleigh_near_cache_estimate,
+    rayleigh_near_pair_counts,
     resolve_rayleigh_mode_chunk_size,
 )
 from pyceles.core.periodic.rayleigh_cupy import (
@@ -597,38 +598,37 @@ class CuPyPeriodicCouplingOperator:
     def _format_gib(nbytes: int) -> str:
         return f"{float(nbytes) / float(1024**3):.2f} GiB"
 
-    def _remaining_rayleigh_device_bytes(self) -> int:
+    def _remaining_rayleigh_device_bytes(
+        self, *, plan: RayleighPlan, estimate: RayleighNearCacheEstimate, near_owners: int
+    ) -> int:
         """Estimate persistent Rayleigh arrays not yet uploaded to the device."""
-        plan = self._rayleigh_plan()
         total = 0
 
-        def pending(name: str, value: Any, dtype: Any) -> int:
+        def pending(name: str, size: int, dtype: Any) -> int:
             if name in self._rayleigh_arrays_gpu:
                 return 0
-            return int(np.asarray(value).size) * int(np.dtype(dtype).itemsize)
+            return int(size) * int(np.dtype(dtype).itemsize)
 
-        total += pending("sort_order", plan.sort_order, np.int32)
-        total += pending("inverse_order", plan.inverse_order, np.int32)
-        total += pending("sorted_z", plan.sorted_z, np.float64)
-        total += pending("gamma", plan.gamma, np.complex128)
-        total += pending("sorted_xy_phase", plan.sorted_xy_phase, self.dtype)
-        total += pending("source_tables", plan.source_tables, self.dtype)
-        total += pending("destination_tables", plan.destination_tables, self.dtype)
-        total += pending("weights", plan.weights, self.dtype)
+        total += pending("sort_order", plan.sort_order.size, np.int32)
+        total += pending("inverse_order", plan.inverse_order.size, np.int32)
+        total += pending("sorted_z", plan.sorted_z.size, np.float64)
+        total += pending("gamma", plan.gamma.size, np.complex128)
+        total += pending("sorted_xy_phase", plan.sorted_xy_phase.size, self.dtype)
+        total += pending("source_tables", plan.source_tables.size, self.dtype)
+        total += pending("destination_tables", plan.destination_tables.size, self.dtype)
+        total += pending("weights", plan.weights.size, self.dtype)
 
-        destinations, sources = self._near_pairs()
-        degrees, orders = structural_channel_indices(2 * int(self.lmax))
-        total += pending("near_sources", sources, np.int32)
-        total += pending("near_destinations", destinations, np.int32)
-        for prefix, adjoint in (("near_forward", False), ("near_adjoint", True)):
-            owner_ptr, pair_order, owners = self._near_owner_metadata(adjoint=adjoint)
-            total += pending(f"{prefix}_owner_ptr", owner_ptr, np.int64)
-            total += pending(f"{prefix}_pair_order", pair_order, np.int32)
-            total += pending(f"{prefix}_owners", owners, np.int32)
-        total += pending("near_structural_degrees", degrees, np.int32)
-        total += pending("near_structural_orders", orders, np.int32)
-        if self._positions_gpu is None:
-            total += self.n_particles * 3 * int(np.dtype(np.float64).itemsize)
+        if estimate.pair_count:
+            total += pending("near_sources", estimate.pair_count, np.int32)
+            total += pending("near_destinations", estimate.pair_count, np.int32)
+            for prefix in ("near_forward", "near_adjoint"):
+                total += pending(f"{prefix}_owner_ptr", self.n_particles + 1, np.int64)
+                total += pending(f"{prefix}_pair_order", estimate.pair_count, np.int32)
+                total += pending(f"{prefix}_owners", near_owners, np.int32)
+            total += pending("near_structural_degrees", estimate.structural_channels, np.int32)
+            total += pending("near_structural_orders", estimate.structural_channels, np.int32)
+            if self._positions_gpu is None:
+                total += self.n_particles * 3 * int(np.dtype(np.float64).itemsize)
         return int(total)
 
     def _near_cache_plan(self) -> RayleighNearCacheMemoryPlan:
@@ -636,17 +636,20 @@ class CuPyPeriodicCouplingOperator:
         if plan is not None:
             return plan
         cp = self._cupy()
-        destinations, _sources = self._near_pairs()
+        rayleigh_plan = self._rayleigh_plan()
+        pair_count, near_owners = rayleigh_near_pair_counts(rayleigh_plan)
         # Materialize the compact contraction metadata before taking the pool
         # snapshot, so its actual allocation is included without estimating a
         # dense tensor that the repeated-apply path no longer stores.
         self._near_sparse_contraction_device()
         estimate = rayleigh_near_cache_estimate(
-            pair_count=int(destinations.size),
+            pair_count=pair_count,
             lmax=int(self.lmax),
             dtype=self.dtype,
         )
-        remaining = self._remaining_rayleigh_device_bytes()
+        remaining = self._remaining_rayleigh_device_bytes(
+            plan=rayleigh_plan, estimate=estimate, near_owners=near_owners
+        )
         snapshot = cupy_allocator_snapshot(
             cp,
             apply_pool_limit=True,
@@ -672,11 +675,11 @@ class CuPyPeriodicCouplingOperator:
         if self._near_structural_sums_gpu is not None:
             return
         cp = self._cupy()
+        memory_plan = self._near_cache_plan()
         destinations, sources = self._near_pairs()
         order = 2 * int(self.lmax)
         degrees, orders = structural_channel_indices(2 * int(self.lmax))
         total = int(destinations.size)
-        memory_plan = self._near_cache_plan()
         try:
             sums_gpu = cp.empty((total, degrees.size), dtype=self.dtype)
         except cp.cuda.memory.OutOfMemoryError as exc:

@@ -178,6 +178,29 @@ def test_near_point_source_csr_keeps_boundary_pairs_exact() -> None:
     assert source_indices.dtype == np.dtype(np.int32)
 
 
+@pytest.mark.parametrize(
+    ("z", "cut"),
+    [
+        ([1124.0, 1024.0, 1123.0], np.nextafter(100.0, 0.0)),
+        ([1e16, -0.75, -0.5, 0.0, -1.25], 1e16),
+    ],
+)
+def test_rayleigh_near_bounds_match_the_scan_subtraction(z, cut) -> None:
+    pos = np.column_stack((np.zeros((len(z), 2)), z))
+    heights = pos[:, 2]
+    expected = np.abs(heights[:, None] - heights[None, :]) <= cut
+    _, points, point_sources = near_point_source_csr(pos, pos, cut)
+    actual = np.zeros_like(expected)
+    actual[points, point_sources] = True
+    np.testing.assert_array_equal(actual, expected)
+
+    np.fill_diagonal(expected, False)
+    _, destinations, sources = near_pair_csr(pos, cut)
+    actual.fill(False)
+    actual[destinations, sources] = True
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_default_wavelength_band_keeps_exact_boundary_near() -> None:
     k = 2.0 * np.pi / 500.0
     z_cut = resolve_rayleigh_z_cut(
@@ -208,6 +231,16 @@ def test_near_pair_csr_returns_source_major_nonself_pairs() -> None:
     np.testing.assert_array_equal(indptr, np.asarray([0, 1, 2, 4, 6]))
     np.testing.assert_array_equal(destinations, np.asarray([3, 2, 1, 3, 2, 0]))
     np.testing.assert_array_equal(sources, np.asarray([0, 1, 2, 2, 3, 3]))
+
+
+def test_near_pair_csr_skips_only_self_among_equal_heights() -> None:
+    positions = np.asarray([[0.0, 0.0, 5.0], [1.0, 0.0, 10.0], [2.0, 0.0, 5.0]])
+
+    indptr, destinations, sources = near_pair_csr(positions, 0.0)
+
+    np.testing.assert_array_equal(indptr, [0, 1, 1, 2])
+    np.testing.assert_array_equal(destinations, [2, 0])
+    np.testing.assert_array_equal(sources, [0, 2])
 
 
 def test_rayleigh_workspace_chunk_is_a_memory_aware_upper_bound() -> None:
@@ -901,6 +934,41 @@ def test_rayleigh_near_cache_memory_plan_rejects_guarded_device_oversubscription
             ),
             remaining_rayleigh_device_bytes=remaining,
         )
+
+
+@pytest.mark.fake_gpu
+def test_cupy_rayleigh_rejects_dense_plan_before_expanding_host_pairs(monkeypatch) -> None:
+    from pyceles.core.operators import coupling_periodic_cupy as operator_module
+
+    operator = CuPyPeriodicCouplingOperator(
+        lmax=1,
+        k=2 * np.pi / 550.0,
+        positions=np.zeros((8192, 3)),
+        ab5=translation_ab5_table(1, dtype=np.complex64),
+        periodic=PeriodicSpec(
+            lattice=pcl.RectangularLattice2D(900.0, 850.0),
+            options=PeriodicOptions(method="rayleigh", rayleigh_reciprocal_shells=1),
+        ),
+        k_parallel=np.zeros(2),
+        dtype=np.dtype(np.complex64),
+    )
+
+    def reject_pair_allocation():
+        pytest.fail("Near pairs were materialized before the residency check.")
+
+    available = 2 * 1024**3
+    monkeypatch.setattr(operator, "_cupy", lambda: None)
+    monkeypatch.setattr(operator, "_near_sparse_contraction_device", lambda: None)
+    monkeypatch.setattr(operator, "_near_pairs", reject_pair_allocation)
+    monkeypatch.setattr(
+        operator_module,
+        "cupy_allocator_snapshot",
+        lambda *args, **kwargs: _allocator_snapshot(
+            available=available, guaranteed_fresh=available
+        ),
+    )
+    with pytest.raises(MemoryError, match=r"requires 4\.50 GiB"):
+        operator._populate_near_structural_sums_device()
 
 
 @pytest.mark.fake_gpu

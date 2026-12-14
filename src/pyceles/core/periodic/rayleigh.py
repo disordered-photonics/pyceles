@@ -1029,6 +1029,49 @@ def rayleigh_block(
     )
 
 
+def _near_z_bounds(sorted_z: Array, source_z: Array, z_cut: float) -> tuple[Array, Array]:
+    """Find the near band using the same subtraction predicate as the far scan."""
+    n = sorted_z.size
+    if not n:
+        empty_bounds = np.zeros(source_z.size, dtype=np.intp)
+        return empty_bounds, empty_bounds.copy()
+
+    def boundary(threshold: float, *, upper: bool) -> Array:
+        compare = np.less_equal if upper else np.less
+        guess = np.searchsorted(sorted_z, source_z + threshold, side="right" if upper else "left")
+        # A rounded source_z + threshold can move the boundary relative to
+        # the subtraction used by the scan. Verify the neighbouring points.
+        left_ok = (guess == 0) | compare(sorted_z[np.maximum(guess - 1, 0)] - source_z, threshold)
+        right_ok = (guess == n) | ~compare(sorted_z[np.minimum(guess, n - 1)] - source_z, threshold)
+        repair = np.flatnonzero(~(left_ok & right_ok))
+        if not repair.size:
+            return guess
+
+        # On cancellation, more than one sample can round onto the same
+        # cutoff. Search the whole uncertain side using the scan predicate.
+        source = source_z[repair]
+        lo = np.where(left_ok[repair], guess[repair], 0)
+        hi = np.where(right_ok[repair], guess[repair], n)
+        active = lo < hi
+        while np.any(active):
+            mid = (lo + hi) // 2
+            before = compare(sorted_z[np.minimum(mid, n - 1)] - source, threshold)
+            lo = np.where(active & before, mid + 1, lo)
+            hi = np.where(active & ~before, mid, hi)
+            active = lo < hi
+        guess[repair] = lo
+        return guess
+
+    return boundary(-float(z_cut), upper=False), boundary(float(z_cut), upper=True)
+
+
+def rayleigh_near_pair_counts(plan: RayleighPlan) -> tuple[int, int]:
+    """Count non-self directed pairs and participating particles before allocation."""
+    lo, hi = _near_z_bounds(plan.sorted_z, plan.sorted_z, plan.z_cut)
+    counts = hi - lo - 1
+    return int(np.sum(counts, dtype=np.int64)), int(np.count_nonzero(counts))
+
+
 def near_pair_csr(positions: npt.ArrayLike, z_cut: float) -> tuple[Array, Array, Array]:
     """Return source-major CSR data for exact non-self near pairs.
 
@@ -1041,39 +1084,27 @@ def near_pair_csr(positions: npt.ArrayLike, z_cut: float) -> tuple[Array, Array,
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
     n = int(pos.shape[0])
     index_dtype = _compact_particle_index_dtype(n)
-    if n == 0:
-        empty = np.zeros((0,), dtype=index_dtype)
-        return np.zeros((1,), dtype=np.int64), empty, empty
     z = pos[:, 2]
     order = np.argsort(z, kind="stable").astype(index_dtype, copy=False)
-    sorted_z = z[order]
-    lo = np.searchsorted(sorted_z, z - float(z_cut), side="left")
-    hi = np.searchsorted(sorted_z, z + float(z_cut), side="right")
-    counts_with_self = np.asarray(hi - lo, dtype=np.int64)
-
-    # The vertically sparse case is the intended large-N regime. Avoid
-    # materializing an N-entry temporary pair table when every band contains
-    # only the source itself.
-    if np.all(counts_with_self == 1) and np.array_equal(order[lo], np.arange(n, dtype=index_dtype)):
-        empty = np.zeros((0,), dtype=index_dtype)
-        return np.zeros((n + 1,), dtype=np.int64), empty, empty
-
-    indptr_with_self = np.empty((n + 1,), dtype=np.int64)
-    indptr_with_self[0] = 0
-    np.cumsum(counts_with_self, out=indptr_with_self[1:])
-    total = int(indptr_with_self[-1])
-    sources = np.repeat(np.arange(n, dtype=index_dtype), counts_with_self)
-    offsets = np.arange(total, dtype=np.int64) - indptr_with_self[sources]
-    destinations = order[lo[sources] + offsets]
-    keep = destinations != sources
-    sources = np.asarray(sources[keep], dtype=index_dtype)
-    destinations = np.asarray(destinations[keep], dtype=index_dtype)
-
-    counts = np.bincount(sources, minlength=n).astype(np.int64, copy=False)
+    lo, hi = _near_z_bounds(z[order], z, z_cut)
+    counts = hi - lo - 1  # Each band includes its source once.
     indptr = np.empty((n + 1,), dtype=np.int64)
     indptr[0] = 0
     np.cumsum(counts, out=indptr[1:])
-    return indptr, destinations, sources
+    total = int(indptr[-1])
+    if total == 0:
+        empty = np.empty((0,), dtype=index_dtype)
+        return indptr, empty, empty
+
+    particle_ids = np.arange(n, dtype=index_dtype)
+    sorted_rows = np.empty_like(order)
+    sorted_rows[order] = particle_ids
+    sources = np.repeat(particle_ids, counts)
+    rows = np.arange(total, dtype=np.int64)
+    rows -= indptr[sources]
+    rows += lo[sources]
+    rows += rows >= sorted_rows[sources]
+    return indptr, order[rows], sources
 
 
 def near_point_source_csr(
@@ -1093,8 +1124,7 @@ def near_point_source_csr(
     order = np.argsort(pts[:, 2], kind="stable").astype(index_dtype, copy=False)
     sorted_z = pts[order, 2]
     source_z = sources_pos[:, 2]
-    lo = np.searchsorted(sorted_z, source_z - float(z_cut), side="left")
-    hi = np.searchsorted(sorted_z, source_z + float(z_cut), side="right")
+    lo, hi = _near_z_bounds(sorted_z, source_z, z_cut)
     counts = np.asarray(hi - lo, dtype=np.int64)
     indptr = np.empty((n_sources + 1,), dtype=np.int64)
     indptr[0] = 0
@@ -1121,6 +1151,7 @@ __all__ = [
     "prepare_rayleigh_plan",
     "rayleigh_block",
     "rayleigh_near_cache_estimate",
+    "rayleigh_near_pair_counts",
     "reciprocal_modes",
     "resolve_rayleigh_half_width",
     "resolve_rayleigh_mode_chunk_size",
