@@ -1054,11 +1054,11 @@ class CuPyPeriodicCouplingOperator:
                 if progress is not None:
                     progress.update(len(sources))
         finally:
+            self._workspace = None
+            self._self_correction_gpu = None
             if progress is not None:
                 progress.close()
         self._ewald_structural_cache_gpu = cache
-        self._workspace = None
-        self._self_correction_gpu = None
 
     def populate(self, *, show_progress: bool = False) -> None:
         """Prepare the cache selected by the periodic coupling policy.

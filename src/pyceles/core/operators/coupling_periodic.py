@@ -472,25 +472,27 @@ class PeriodicCouplingOperator:
         sources: Iterable[int] = range(ns)
         if show_progress:
             sources = tqdm(sources, total=ns, desc="Populate periodic structural cache")
-        for source in sources:
-            sums = periodic_ewald_sums_for_source(
-                source_index=source,
-                lmax=self.lmax,
-                k=self.k,
-                positions=self.positions,
-                lattice=self.periodic.lattice,
-                k_parallel=self.k_parallel,
-                eta=self._ewald_eta(),
-                real_shells=options.real_shells,
-                reciprocal_shells=options.reciprocal_shells,
-                shell_tolerance=options.shell_tolerance,
-                max_shells=options.max_shells,
-                workspace=self._workspace(),
-            )
-            cache[source] = projection.pack(sums)
-            del sums
+        try:
+            for source in sources:
+                sums = periodic_ewald_sums_for_source(
+                    source_index=source,
+                    lmax=self.lmax,
+                    k=self.k,
+                    positions=self.positions,
+                    lattice=self.periodic.lattice,
+                    k_parallel=self.k_parallel,
+                    eta=self._ewald_eta(),
+                    real_shells=options.real_shells,
+                    reciprocal_shells=options.reciprocal_shells,
+                    shell_tolerance=options.shell_tolerance,
+                    max_shells=options.max_shells,
+                    workspace=self._workspace(),
+                )
+                cache[source] = projection.pack(sums)
+                del sums
+        finally:
+            self._ewald_shell_workspace = None
         self._ewald_structural_cache = cache
-        self._ewald_shell_workspace = None
 
     def populate(self, *, show_progress: bool = False) -> None:
         """Prepare the cache selected by the periodic coupling policy.

@@ -212,6 +212,27 @@ def test_numpy_dense_cache_population_is_transactional(monkeypatch):
     assert op._dense_w_cache is not None
 
 
+def test_numpy_failed_compact_cache_fill_releases_preparation(monkeypatch):
+    import pyceles.core.operators.coupling_periodic as operator_module
+
+    op = PeriodicCouplingOperator(**_case(np.complex128), cache_structural_sums=True)
+    compute = operator_module.periodic_ewald_sums_for_source
+
+    def fail(**kwargs):
+        if kwargs["source_index"] == 1:
+            raise RuntimeError("failed source")
+        return compute(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operator_module, "periodic_ewald_sums_for_source", fail)
+        with pytest.raises(RuntimeError, match="failed source"):
+            op.populate()
+    assert op._ewald_structural_cache is None
+    assert op._ewald_shell_workspace is None
+    op.populate()
+    assert op._ewald_structural_cache is not None
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("cache_blocks", [False, True])
 @pytest.mark.parametrize("close_early", [False, True])
@@ -231,23 +252,28 @@ def test_cupy_streamed_block_assembly_releases_projection(cache_blocks, close_ea
 
 
 @pytest.mark.gpu
-def test_cupy_failed_dense_cache_fill_releases_preparation(monkeypatch):
-    op = CuPyPeriodicCouplingOperator(**_case(np.complex128), cache_blocks=True)
+@pytest.mark.parametrize("compact", [False, True])
+def test_cupy_failed_cache_fill_releases_preparation(monkeypatch, compact):
+    op = CuPyPeriodicCouplingOperator(
+        **_case(np.complex128), cache_blocks=not compact, cache_structural_sums=compact
+    )
     monkeypatch.setattr(op, "_source_batch_size", lambda **_: 1)
-    compute = op._compute_blocks_for_sources
+    compute = op._structural_sums_for_sources
 
     def fail(sources):
         if sources.start == 1:
             raise RuntimeError("failed source")
         return compute(sources)
 
-    monkeypatch.setattr(op, "_compute_blocks_for_sources", fail)
-    with pytest.raises(RuntimeError, match="failed source"):
-        op.populate()
+    with monkeypatch.context() as patch:
+        patch.setattr(op, "_structural_sums_for_sources", fail)
+        with pytest.raises(RuntimeError, match="failed source"):
+            op.populate()
     assert op._dense_w_cache_gpu is None
+    assert op._ewald_structural_cache_gpu is None
     assert op._block_projection_gpu is None
     assert op._workspace is None
     assert op._self_correction_gpu is None
-    monkeypatch.setattr(op, "_compute_blocks_for_sources", compute)
     op.populate()
-    assert op._dense_w_cache_gpu is not None
+    assert (op._ewald_structural_cache_gpu is not None) == compact
+    assert (op._dense_w_cache_gpu is not None) == (not compact)
