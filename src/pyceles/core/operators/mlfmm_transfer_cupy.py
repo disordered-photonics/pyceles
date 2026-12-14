@@ -92,8 +92,12 @@ def apply_directional_transfer(values: Any, transfer: CuPyDirectionalTransfer, *
 
     def contract(operation: Any, polar: Any, azimuth: Any) -> Any:
         # Widen operands inside the parity ufunc, without a full input copy.
-        array = operation(first, opposite, dtype=cupy.complex128)
-        array *= 0.5
+        parity = operation(first, opposite, dtype=cupy.complex128)
+        parity *= 0.5
+        # Both factors are real. Treat real and imaginary lanes as independent
+        # FP64 RHS throughout both contractions and the final recombination.
+        array = cupy.ascontiguousarray(parity).view(cupy.float64)
+        del parity
         stages = ((polar, -2), (azimuth, -3))
         if not transfer.polar_first:
             stages = stages[::-1]
@@ -115,7 +119,7 @@ def apply_directional_transfer(values: Any, transfer: CuPyDirectionalTransfer, *
     result = cupy.empty(
         (*values.shape[:-2], out_alpha, out_beta, values.shape[-1]), dtype=cupy.complex128
     )
-    first_out, opposite_out = cupy.split(result, 2, axis=-3)
+    first_out, opposite_out = cupy.split(result.view(cupy.float64), 2, axis=-3)
     cupy.add(symmetric, antisymmetric, out=first_out)
     cupy.subtract(symmetric, antisymmetric, out=opposite_out)
     return result.reshape(*values.shape[:-2], out_alpha * out_beta, values.shape[-1])

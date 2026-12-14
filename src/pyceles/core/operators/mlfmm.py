@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from itertools import pairwise, product
 from time import perf_counter
@@ -165,7 +165,9 @@ class MLFMMTransferOperators:
     """Sampled parent/child transfers grouped by child-to-parent shift.
 
     Each shift's child and parent ids are strictly increasing. Across shifts,
-    child ids form a disjoint cover of the child level.
+    child ids form a disjoint cover of the child level. A phase describes the
+    child-to-parent displacement for its octant. The reverse displacement
+    is the child-to-parent displacement of the opposite octant.
     """
 
     child_level: int
@@ -173,8 +175,7 @@ class MLFMMTransferOperators:
     interpolation: DirectionalTransfer
     anterpolation: DirectionalTransfer
     batches_by_shift: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]]
-    phase_up_by_shift: dict[tuple[int, int, int], np.ndarray]
-    phase_down_by_shift: dict[tuple[int, int, int], np.ndarray]
+    phase_by_octant: dict[tuple[int, int, int], np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -708,6 +709,15 @@ def _far_offset_index_bytes(
     return sum(indices.nbytes for indices in arrays.values())
 
 
+def _opposite_octant(octant: tuple[int, int, int]) -> tuple[int, int, int]:
+    x, y, z = octant
+    return 1 - x, 1 - y, 1 - z
+
+
+def _transfer_phase_octants(octants: Collection[tuple[int, int, int]]) -> set[tuple[int, int, int]]:
+    return set(octants) | {_opposite_octant(octant) for octant in octants}
+
+
 def _transfer_schedule_nbytes(transfers: tuple[MLFMMTransferOperators, ...]) -> dict[str, int]:
     """Return packed transfer bytes split by maps, phases, and grouped indices."""
 
@@ -723,9 +733,7 @@ def _transfer_schedule_nbytes(transfers: tuple[MLFMMTransferOperators, ...]) -> 
         for child_idx, parent_idx in transfer.batches_by_shift.values():
             batch_index_bytes += int(np.asarray(child_idx, dtype=np.int64).nbytes)
             batch_index_bytes += int(np.asarray(parent_idx, dtype=np.int64).nbytes)
-        for phase in transfer.phase_up_by_shift.values():
-            phase_bytes += int(np.asarray(phase, dtype=np.complex128).nbytes)
-        for phase in transfer.phase_down_by_shift.values():
+        for phase in transfer.phase_by_octant.values():
             phase_bytes += int(np.asarray(phase, dtype=np.complex128).nbytes)
     return {
         "map_bytes": int(map_bytes),
@@ -1142,19 +1150,14 @@ def build_sampled_mlfmm_hierarchy(
             children = np.flatnonzero(membership == octant)
             batches[int(x), int(y), int(z)] = children, parents_by_level[child_level][children]
 
-        phase_up: dict[tuple[int, int, int], np.ndarray] = {}
-        phase_down: dict[tuple[int, int, int], np.ndarray] = {}
+        phase_by_octant: dict[tuple[int, int, int], np.ndarray] = {}
         child_half_size = partition.root_half_size / (1 << child_level)
-        for shift in batches:
+        for octant in _transfer_phase_octants(batches.keys()):
             # Parent minus child centre, from the exact integer octant.
             # Do not subtract two large absolute physical coordinates.
-            up_delta = (1 - 2 * np.asarray(shift, dtype=float)) * child_half_size
-            phase_up[shift] = np.asarray(
-                np.exp(1j * complex(k) * (parent.grid.directions @ up_delta)),
-                dtype=np.complex128,
-            )
-            phase_down[shift] = np.asarray(
-                np.exp(1j * complex(k) * (parent.grid.directions @ (-up_delta))),
+            delta = (1 - 2 * np.asarray(octant, dtype=float)) * child_half_size
+            phase_by_octant[octant] = np.asarray(
+                np.exp(1j * complex(k) * (parent.grid.directions @ delta)),
                 dtype=np.complex128,
             )
         transfers.append(
@@ -1164,8 +1167,7 @@ def build_sampled_mlfmm_hierarchy(
                 interpolation=interpolation,
                 anterpolation=anterpolation,
                 batches_by_shift=batches,
-                phase_up_by_shift=phase_up,
-                phase_down_by_shift=phase_down,
+                phase_by_octant=phase_by_octant,
             )
         )
 
@@ -1196,9 +1198,9 @@ def _aggregate_parent_directions(
     )
     for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
         phase = (
-            transfer.phase_down_by_shift[shift].conj()
+            transfer.phase_by_octant[_opposite_octant(shift)].conj()
             if adjoint
-            else transfer.phase_up_by_shift[shift]
+            else transfer.phase_by_octant[shift]
         )
         mapped = apply_directional_transfer(child[child_ids], transfer.interpolation)
         mapped *= phase[None, None, :, None]
@@ -1221,9 +1223,9 @@ def _disaggregate_child_directions(
     )
     for shift, (child_ids, parent_ids) in transfer.batches_by_shift.items():
         phase = (
-            transfer.phase_up_by_shift[shift].conj()
+            transfer.phase_by_octant[shift].conj()
             if adjoint
-            else transfer.phase_down_by_shift[shift]
+            else transfer.phase_by_octant[_opposite_octant(shift)]
         )
         shifted = parent[parent_ids]
         shifted *= phase[None, None, :, None]

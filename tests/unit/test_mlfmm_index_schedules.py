@@ -605,7 +605,7 @@ def test_leaf_boundary_rejects_malformed_native_array_shape(kind: str) -> None:
         )
 
 
-@pytest.mark.parametrize("kind", ["phase", "factor"])
+@pytest.mark.parametrize("kind", ["phase", "phase_keys", "factor"])
 def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> None:
     from types import SimpleNamespace
 
@@ -616,12 +616,14 @@ def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> No
     # source/target sizes but exchange their angular axes.
     a_shape = (1, 3) if kind == "factor" else (2, 3)
     b_shape = (4, 3) if kind == "factor" else (2, 3)
+    phases = {shift: np.ones(8)}
+    if kind != "phase_keys":
+        phases[(1, 1, 1)] = np.ones(18 if kind == "phase" else 8)
     transfer: Any = SimpleNamespace(
         parent_level=0,
         child_level=1,
         batches_by_shift={shift: (np.array([0]), np.array([0]))},
-        phase_up_by_shift={shift: np.ones(8)},
-        phase_down_by_shift={shift: np.ones(18 if kind == "phase" else 8)},
+        phase_by_octant=phases,
         interpolation=runtime.DirectionalTransfer(
             np.ones(a_shape), np.ones(a_shape), np.ones(b_shape), np.ones(b_shape)
         ),
@@ -630,7 +632,9 @@ def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> No
         0: SimpleNamespace(n_boxes=1, grid=parent),
         1: SimpleNamespace(n_boxes=1, grid=child),
     }
-    with pytest.raises(ValueError, match=r"must have shape|both adjacent angular grids"):
+    with pytest.raises(
+        ValueError, match=r"must have shape|keys must match|both adjacent angular grids"
+    ):
         runtime._upload_transfer(transfer, levels=levels, cupy=np)
 
 

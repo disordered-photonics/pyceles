@@ -10,6 +10,7 @@ from pyceles.core.operators import PairwiseCouplingOperator, prepare_matvec
 from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMOptions,
+    _opposite_octant,
     prepare_mlfmm_coupling,
     resolve_mlfmm_plan,
 )
@@ -89,10 +90,12 @@ def absorbing_hierarchy(request, sampled_mlfmm_positions):
                 delta = parent_center - child_center
                 phase = host * (parent.grid.directions @ delta)
                 np.testing.assert_allclose(
-                    transfer.phase_up_by_shift[shift], np.exp(1j * phase), rtol=1e-14
+                    transfer.phase_by_octant[shift], np.exp(1j * phase), rtol=1e-14
                 )
                 np.testing.assert_allclose(
-                    transfer.phase_down_by_shift[shift], np.exp(-1j * phase), rtol=1e-14
+                    transfer.phase_by_octant[_opposite_octant(shift)],
+                    np.exp(-1j * phase),
+                    rtol=1e-14,
                 )
     return reference, coupling, particles, options, far_targets
 

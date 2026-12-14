@@ -14,6 +14,7 @@ from pyceles.core.operators.coupling_pairwise_cupy import CuPyPairwiseCouplingOp
 from pyceles.core.operators.mlfmm import (
     MLFMMCouplingOperator,
     MLFMMOptions,
+    _opposite_octant,
     apply_sampled_mlfmm,
     build_sampled_mlfmm_hierarchy,
     estimate_rokhlin_order,
@@ -774,9 +775,9 @@ def test_resident_propagation_matches_explicit_level_accumulation(adjoint, depth
         mapping = transfer.anterpolation.transpose() if adjoint else transfer.interpolation
         for shift, (children, parents) in transfer.batches_by_shift.items():
             phase = (
-                transfer.phase_down_by_shift[shift].conj()
+                transfer.phase_by_octant[_opposite_octant(shift)].conj()
                 if adjoint
-                else transfer.phase_up_by_shift[shift]
+                else transfer.phase_by_octant[shift]
             )
             mapped = apply_directional_transfer(outgoing[transfer.child_level][children], mapping)
             np.add.at(outgoing[transfer.parent_level], parents, mapped * phase[None, None, :, None])
@@ -795,9 +796,9 @@ def test_resident_propagation_matches_explicit_level_accumulation(adjoint, depth
         mapping = transfer.interpolation.transpose() if adjoint else transfer.anterpolation
         for shift, (children, parents) in transfer.batches_by_shift.items():
             phase = (
-                transfer.phase_up_by_shift[shift].conj()
+                transfer.phase_by_octant[shift].conj()
                 if adjoint
-                else transfer.phase_down_by_shift[shift]
+                else transfer.phase_by_octant[_opposite_octant(shift)]
             )
             shifted = incoming[transfer.parent_level][parents] * phase[None, None, :, None]
             np.add.at(
@@ -1173,10 +1174,7 @@ def test_multilevel_upward_transfer_matches_exact_recenter_oracle(transfer_opera
     parent_channels = apply_directional_transfer(child_channels[..., None], transfer.interpolation)[
         ..., 0
     ]
-    sampled_parent_channels = (
-        parent_channels
-        * np.asarray(transfer.phase_up_by_shift[shift], dtype=np.complex128)[None, :]
-    )
+    sampled_parent_channels = parent_channels * transfer.phase_by_octant[shift][None, :]
 
     delta = np.asarray(
         _relative_box_center(operators, parent_level, parent_idx)
@@ -1236,10 +1234,7 @@ def test_multilevel_downward_transfer_matches_exact_recenter_oracle(transfer_ope
         rtol=2e-12,
         atol=2e-14,
     )
-    shifted = (
-        parent_channels
-        * np.asarray(transfer.phase_down_by_shift[shift], dtype=np.complex128)[None, :]
-    )
+    shifted = parent_channels * transfer.phase_by_octant[_opposite_octant(shift)][None, :]
     child_channels = apply_directional_transfer(shifted[..., None], transfer.anterpolation)[..., 0]
     sampled_child_state = directional_to_box_regular(
         child_basis,
@@ -1283,11 +1278,9 @@ def test_transfer_phases_do_not_depend_on_absolute_root_position() -> None:
         )
     for a, b in zip(operators[0].transfers, operators[1].transfers, strict=True):
         assert a.batches_by_shift.keys() == b.batches_by_shift.keys()
-        for shift in a.batches_by_shift:
-            np.testing.assert_array_equal(a.phase_up_by_shift[shift], b.phase_up_by_shift[shift])
-            np.testing.assert_array_equal(
-                a.phase_down_by_shift[shift], b.phase_down_by_shift[shift]
-            )
+        assert a.phase_by_octant.keys() == b.phase_by_octant.keys()
+        for octant, phase in a.phase_by_octant.items():
+            np.testing.assert_array_equal(phase, b.phase_by_octant[octant])
 
 
 def test_exact_near_blocks_share_pair_ownership_and_cache(monkeypatch) -> None:

@@ -532,7 +532,9 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
     for i in range(2):
         parents = np.arange(levels[i].n_boxes, dtype=np.int32)
         batches = {
-            (j, 0, 0): SimpleNamespace(src_indices=8 * parents + j, dst_indices=parents)
+            (j // 4, j // 2 % 2, j % 2): SimpleNamespace(
+                src_indices=8 * parents + j, dst_indices=parents
+            )
             for j in range(8)
         }
         transfers.append(
@@ -541,7 +543,7 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
                 parent_level=i,
                 batches_by_shift=batches,
                 map_down=None,
-                phase_down_by_shift=dict.fromkeys(batches, None),
+                phase_by_octant=dict.fromkeys(batches, None),
             )
         )
     hierarchy: Any = SimpleNamespace(

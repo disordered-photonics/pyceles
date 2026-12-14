@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cache
 from typing import Any, Literal, cast
@@ -31,6 +31,8 @@ from .mlfmm import (
     MLFMMCouplingOperator,
     MLFMMLeafApplyGroup,
     MLFMMSampledHierarchy,
+    _opposite_octant,
+    _transfer_phase_octants,
     select_mlfmm_stage,
 )
 from .mlfmm_directional import (
@@ -113,8 +115,7 @@ class CuPyHostTransferData:
     parent_level: int
     interpolation: DirectionalTransfer
     batches_by_shift: dict[Offset3, tuple[np.ndarray, np.ndarray]]
-    phase_up_by_shift: dict[Offset3, np.ndarray]
-    phase_down_by_shift: dict[Offset3, np.ndarray]
+    phase_by_octant: dict[Offset3, np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -216,8 +217,7 @@ class CuPyMLFMMTransferData:
     map_up: CuPyDirectionalTransfer
     map_down: CuPyDirectionalTransfer
     batches_by_shift: dict[Offset3, CuPyOffsetBatchData]
-    phase_up_by_shift: dict[Offset3, Any]
-    phase_down_by_shift: dict[Offset3, Any]
+    phase_by_octant: dict[Offset3, Any]
 
     @property
     def map_bytes(self) -> int:
@@ -509,8 +509,7 @@ def _build_host_sampled_hierarchy(hierarchy: MLFMMSampledHierarchy) -> CuPyHostS
                 parent_level=transfer.parent_level,
                 interpolation=transfer.interpolation,
                 batches_by_shift=_copy_batches_host(transfer.batches_by_shift),
-                phase_up_by_shift=transfer.phase_up_by_shift,
-                phase_down_by_shift=transfer.phase_down_by_shift,
+                phase_by_octant=transfer.phase_by_octant,
             )
             for transfer in hierarchy.transfers
         ),
@@ -694,25 +693,18 @@ def _upload_leaf_groups(
 
 
 def _validate_sampled_vectors(
-    batches: dict[Offset3, tuple[np.ndarray, np.ndarray]],
+    expected_keys: Collection[Offset3],
     vectors: dict[Offset3, np.ndarray],
     *,
     n_directions: int,
     name: str,
 ) -> None:
     """Require one correctly shaped angular vector per prepared schedule."""
-    if batches.keys() != vectors.keys():
+    if set(expected_keys) != vectors.keys():
         raise ValueError(f"{name} keys must match the prepared schedule keys.")
     for key, vector in vectors.items():
         if np.shape(vector) != (n_directions,):
             raise ValueError(f"{name}[{key}] must have shape ({n_directions},).")
-
-
-def _upload_sampled_vectors(vectors: dict[Offset3, np.ndarray], *, cupy: Any) -> dict[Offset3, Any]:
-    return {
-        key: cupy.asarray(np.ascontiguousarray(value, dtype=np.complex128))
-        for key, value in vectors.items()
-    }
 
 
 def _upload_leaf_boundary(
@@ -740,7 +732,7 @@ def _upload_leaf_boundary(
 def _upload_level(level: CuPyHostLevelData, *, cupy: Any) -> CuPyMLFMMLevelData:
     grid = level.grid
     _validate_sampled_vectors(
-        level.far_offset_batches,
+        level.far_offset_batches.keys(),
         level.offset_diagonals,
         n_directions=grid.n_directions,
         name=f"level[{level.level}].diagonals",
@@ -810,16 +802,12 @@ def _upload_transfer(
     )
     child_grid = levels[transfer.child_level].grid
     parent_grid = levels[transfer.parent_level].grid
-    for name, vectors in (
-        ("phase_up", transfer.phase_up_by_shift),
-        ("phase_down", transfer.phase_down_by_shift),
-    ):
-        _validate_sampled_vectors(
-            transfer.batches_by_shift,
-            vectors,
-            n_directions=parent_grid.n_directions,
-            name=f"transfer[{transfer.child_level}].{name}",
-        )
+    _validate_sampled_vectors(
+        _transfer_phase_octants(transfer.batches_by_shift.keys()),
+        transfer.phase_by_octant,
+        n_directions=parent_grid.n_directions,
+        name=f"transfer[{transfer.child_level}].phase_by_octant",
+    )
     # Compare both angular axes, not just their product: equal flattened
     # direction counts need not describe the same spectral factorization.
     interpolation = transfer.interpolation
@@ -847,8 +835,10 @@ def _upload_transfer(
             n_source_rows=levels[transfer.child_level].n_boxes,
             n_destination_rows=levels[transfer.parent_level].n_boxes,
         ),
-        phase_up_by_shift=_upload_sampled_vectors(transfer.phase_up_by_shift, cupy=cupy),
-        phase_down_by_shift=_upload_sampled_vectors(transfer.phase_down_by_shift, cupy=cupy),
+        phase_by_octant={
+            octant: cupy.asarray(phase, dtype=cupy.complex128, order="C")
+            for octant, phase in transfer.phase_by_octant.items()
+        },
     )
 
 
@@ -2877,7 +2867,7 @@ def _build_child_incoming_chunk_streamed(
             current_incoming,
             parent_rows,
             transfer_down.map_down,
-            transfer_down.phase_down_by_shift[shift],
+            transfer_down.phase_by_octant[_opposite_octant(shift)],
             cupy=cupy,
         )
     return child_incoming
@@ -3067,7 +3057,7 @@ def _build_outgoing_subset_streamed(
                 full_child_outgoing,
                 child_ids_all,
                 transfer.map_up,
-                transfer.phase_up_by_shift[shift],
+                transfer.phase_by_octant[shift],
                 cupy=cupy,
             )
             del filtered, child_ids_all, parent_local_all
@@ -3123,7 +3113,7 @@ def _build_outgoing_subset_streamed(
                 child_outgoing,
                 child_local,
                 transfer.map_up,
-                transfer.phase_up_by_shift[shift],
+                transfer.phase_by_octant[shift],
                 cupy=cupy,
             )
         child_outgoing = None
@@ -3280,7 +3270,7 @@ def _build_incoming_adjoint_subset_streamed(
                 child_adjoint,
                 child_local,
                 transfer,
-                transfer.phase_down_by_shift[shift],
+                transfer.phase_by_octant[_opposite_octant(shift)],
                 cupy=cupy,
             )
         child_adjoint = None
@@ -3387,7 +3377,7 @@ def _scatter_outgoing_adjoint_subset_streamed(
                 values,
                 parent_rows,
                 transfer,
-                transfer.phase_up_by_shift[shift],
+                transfer.phase_by_octant[shift],
                 cupy=cupy,
             )
         _scatter_outgoing_adjoint_subset_streamed(
