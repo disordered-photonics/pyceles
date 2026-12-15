@@ -47,6 +47,14 @@ This page records current limitations.
 ## Spheroids
 
 - Homogeneous axisymmetric spheroids are supported with aligned/rotated spherical-basis T-matrix blocks.
+- F+ radial regularization eliminates the cancelling negative-power integrands
+  for spheroids, but does not certify multipole truncation or quadrature
+  convergence. Large size parameters, extreme contrasts, or strongly absorbing
+  hosts may still require additional qualification of the radial functions and
+  parity-sector solves. Scattering-only preparation does not require the
+  scattered-to-internal map, which can be singular at zero scattering.
+  At exact index matching the scattering response is zero; spheroid interior
+  reconstruction from scattered coefficients alone is undefined.
 - Internal-field evaluation inside spheroids is covered.
 - Exterior near-field evaluation is still unreliable for points that lie inside a spheroid's circumscribing sphere but outside the physical spheroid, because the current default path uses the outgoing spherical SVWF expansion there.
 

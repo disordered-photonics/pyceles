@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- Homogeneous spheroid EBCM uses Laurent-regularized radial factors and
+  extended-precision seed preparation. Scattering-only preparation does not
+  invert the scattered-to-internal response.
 - Finite MLFMM uses one sampled hierarchy and streams bounded CuPy
   frontiers at every sampled depth. Reciprocal offsets share interaction
   indices and reuse translator evaluations during setup. CuPy also shares

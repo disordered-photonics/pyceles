@@ -151,7 +151,7 @@ block.
 Axisymmetric spheroid support includes:
 
 - homogeneous spheroid particle-local scattering blocks in the spherical SVWF
-  basis,
+  basis, with Laurent-regularized F+ EBCM integrands,
 - aligned and rotated spheroid T-matrix support in CELES ordering,
 - internal-field evaluation inside spheroids,
 - regression coverage against isolated-particle SMUTHI / NFMDS references.

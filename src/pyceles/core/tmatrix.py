@@ -49,7 +49,7 @@ from .particles import (
     particle_t_signature,
 )
 from .radial import dx_xz_hankel1, sph_hankel1
-from .spheroid_ebcm import spheroid_tmatrix_and_internal_block
+from .spheroid_ebcm import spheroid_internal_block, spheroid_tmatrix_block
 from .svwf_rotation import rotate_svwf_tmatrix_block
 
 
@@ -672,14 +672,14 @@ def _aligned_spheroid_tmatrix_block(
 ) -> np.ndarray:
     """Return the aligned/body-frame spherical-basis T block for one spheroid."""
 
-    return spheroid_tmatrix_and_internal_block(
+    return spheroid_tmatrix_block(
         lmax=lmax,
         k_medium=k_medium,
         equatorial_radius=particle.equatorial_radius,
         polar_radius=particle.polar_radius,
         n_particle=particle.refractive_index,
         n_medium=n_medium,
-    )[0]
+    )
 
 
 def _aligned_spheroid_internal_block(
@@ -690,14 +690,14 @@ def _aligned_spheroid_internal_block(
 ) -> np.ndarray:
     """Return the aligned/body-frame scattered-to-internal block for one spheroid."""
 
-    return spheroid_tmatrix_and_internal_block(
+    return spheroid_internal_block(
         lmax=lmax,
         k_medium=k_medium,
         equatorial_radius=particle.equatorial_radius,
         polar_radius=particle.polar_radius,
         n_particle=particle.refractive_index,
         n_medium=n_medium,
-    )[1]
+    )
 
 
 def _spheroid_internal_block(

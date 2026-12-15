@@ -21,9 +21,16 @@ multiple-scattering literature and ideas demonstrated in earlier implementations
   Suggestion for a data format*, JQSRT 333 (2025) 109310.
   https://doi.org/10.1016/j.jqsrt.2024.109310
 
+- Somerville, Auguie and Le Ru, *A new numerically stable implementation of the
+  T-matrix method for electromagnetic scattering by spheroidal particles*,
+  JQSRT 123 (2013) 153-168. https://doi.org/10.1016/j.jqsrt.2013.01.023
 - Auguie et al., *SMARTIES: User-friendly codes for fast and accurate
   calculations of light scattering by spheroids*, JQSRT 174 (2016) 39-55.
   https://doi.org/10.1016/j.jqsrt.2016.01.005
+- Xiong and Wu, *TransitionMatrices.jl: An open-source IITM-based framework
+  for electromagnetic scattering simulation of nonspherical atmospheric
+  particles and remote-sensing forward modeling*, Computer Physics
+  Communications (2026), 110439. https://doi.org/10.1016/j.cpc.2026.110439
 - Pena-Rodriguez et al., *Near- and far-field Mie scattering calculations for a
   multilayered sphere*, CPC 180 (2009) 2348-2354.
   https://doi.org/10.1016/j.cpc.2009.07.010
