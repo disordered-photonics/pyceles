@@ -100,14 +100,17 @@ class SpheroidShapeProfile:
 
     def radius_and_derivative(self, mu: Array) -> tuple[Array, Array]:
         """Return r(mu) and dr/dmu without recomputing the radius."""
-        a = float(self.equatorial_radius)
-        c = float(self.polar_radius)
+        # Work with dimensionless axes: changing the length unit should not
+        # overflow/underflow the intermediate a*c, r**3 or (a*c)**2.
+        scale = max(float(self.equatorial_radius), float(self.polar_radius))
+        a = float(self.equatorial_radius) / scale
+        c = float(self.polar_radius) / scale
         mu_arr = np.asarray(mu, dtype=float)
         sin2 = 1.0 - mu_arr * mu_arr
-        denom = np.sqrt((c * c) * sin2 + (a * a) * (mu_arr * mu_arr))
+        denom = np.hypot(c * np.sqrt(sin2), a * mu_arr)
         radius = (a * c) / denom
-        derivative = -((a * a) - (c * c)) * mu_arr * (radius**3) / ((a * c) ** 2)
-        return cast(Array, radius), cast(Array, derivative)
+        derivative = -radius * mu_arr * ((a - c) / denom) * ((a + c) / denom)
+        return cast(Array, scale * radius), cast(Array, scale * derivative)
 
 
 @dataclass(frozen=True)
@@ -160,14 +163,23 @@ def spheroid_geometry_quadrature(
     return SpheroidQuadrature(mu, sin_theta, 2.0 * weights[n_theta:], radius, -sin_theta * dr_dmu)
 
 
-def _riccati_psi_table(max_order: int, z: Array) -> Array:
-    """Return `psi_n(z) = z j_n(z)` for `n = 0..max_order`."""
+def _riccati_psi_and_derivatives(nmax: int, z: Array) -> tuple[Array, Array]:
+    """Prepare psi through N+1 and its consumed derivatives through N.
+
+    Share the ordinary spherical_jn evaluation between psi and psi'. Keep
+    the direct derivative arithmetic rather than replacing it by a new
+    recurrence in the small-argument regime.
+    """
 
     z_arr = np.asarray(z, dtype=np.complex128).reshape(-1)
-    out = np.empty((z_arr.size, max_order + 1), dtype=np.complex128)
-    for n in range(max_order + 1):
-        out[:, n] = z_arr * spherical_jn(n, z_arr)
-    return out
+    psi = np.empty((z_arr.size, nmax + 2), dtype=np.complex128)
+    derivatives = np.empty((z_arr.size, nmax), dtype=np.complex128)
+    for n in range(nmax + 2):
+        jn = spherical_jn(n, z_arr)
+        psi[:, n] = z_arr * jn
+        if 1 <= n <= nmax:
+            derivatives[:, n - 1] = jn + z_arr * spherical_jn(n, z_arr, derivative=True)
+    return psi, derivatives
 
 
 def _riccati_chi_table(max_order: int, z: Array) -> Array:
@@ -180,16 +192,6 @@ def _riccati_chi_table(max_order: int, z: Array) -> Array:
     out = np.empty((z_arr.size, max_order + 1), dtype=np.complex128)
     for n in range(max_order + 1):
         out[:, n] = z_arr * spherical_yn(n, z_arr)
-    return out
-
-
-def _riccati_dpsi_table(max_order: int, z: Array) -> Array:
-    """Return derivatives `psi'_n(z)` with respect to the argument `z`."""
-
-    z_arr = np.asarray(z, dtype=np.complex128).reshape(-1)
-    out = np.empty((z_arr.size, max_order + 1), dtype=np.complex128)
-    for n in range(max_order + 1):
-        out[:, n] = spherical_jn(n, z_arr) + z_arr * spherical_jn(n, z_arr, derivative=True)
     return out
 
 
@@ -240,8 +242,8 @@ def _radial_products(
                 derivative_k[n, k] = ((k + 1) * base[n, k - 1] - k * base[n, k + 1]) / (2 * k + 1)
             else:
                 assert d_exterior is not None and d_interior is not None
-                derivative_n[n, k] = d_exterior[:, n] * interior[:, k]
-                derivative_k[n, k] = exterior[:, n] * d_interior[:, k]
+                derivative_n[n, k] = d_exterior[:, n - 1] * interior[:, k]
+                derivative_k[n, k] = exterior[:, n] * d_interior[:, k - 1]
 
     diagonal11 = np.empty((nmax, x.size), dtype=np.complex128)
     diagonal22 = np.empty_like(diagonal11)
@@ -290,20 +292,20 @@ def modified_bessel_products(
     if np.any(x_arr == 0.0):
         raise ValueError("x must be nonzero for the radial products.")
     highest = nmax + 1
-    psi_x = _riccati_psi_table(highest, x_arr)
-    sx = s * x_arr
-    psi_sx = _riccati_psi_table(highest, sx)
+    psi_x, dpsi_x = _riccati_psi_and_derivatives(nmax, x_arr)
+    psi_sx, dpsi_sx = _riccati_psi_and_derivatives(nmax, s * x_arr)
     regular = _radial_products(
         psi_x,
         psi_sx,
         s,
         x_arr,
         outgoing=False,
-        d_exterior=_riccati_dpsi_table(highest, x_arr),
-        d_interior=_riccati_dpsi_table(highest, sx),
+        d_exterior=dpsi_x,
+        d_interior=dpsi_sx,
     )
     if not include_outgoing:
         return regular, None
+    del dpsi_x, dpsi_sx
     chi_x = _riccati_chi_table(highest, x_arr)
     xi_x = psi_x + 1j * chi_x
     factors = regularized_irregular_products(chi_x, psi_sx, s, x_arr)
@@ -417,6 +419,14 @@ def assemble_axisymmetric_block(
     n_count = int(n_values.size)
     if n_count == 0:
         raise ValueError("angular.n_values must be non-empty.")
+    # Fixed-m angular preparation retains consecutive degrees. Read the
+    # matching radial rows as views instead of gathering five copies per k.
+    n_start = int(n_values[0])
+    n_stop = n_start + n_count
+    if n_start != max(1, int(angular.m)) or np.any(np.diff(n_values) != 1):
+        raise ValueError("angular.n_values must contain consecutive fixed-m degrees.")
+    radial_rows = slice(n_start, n_stop)
+    diagonal_rows = slice(n_start - 1, n_stop - 1)
 
     weights = np.asarray(quadrature.weights, dtype=np.float64)
     # Derivative-coupled terms use d(k r)/dtheta.
@@ -438,11 +448,11 @@ def assemble_axisymmetric_block(
         dxdttauksint = dxdtwt * taunm[k_idx, :]
         dxdtdksint = dxdtwt * dn[k_idx, :]
 
-        derivative_n = radial.derivative_n[n_values, k, :]
-        derivative_k = radial.derivative_k[n_values, k, :]
-        base = radial.base[n_values, k, :]
-        second_k = radial.second_k[n_values, k, :]
-        second_n = radial.second_n[n_values, k, :]
+        derivative_n = radial.derivative_n[radial_rows, k, :]
+        derivative_k = radial.derivative_k[radial_rows, k, :]
+        base = radial.base[radial_rows, k, :]
+        second_k = radial.second_k[radial_rows, k, :]
+        second_n = radial.second_n[radial_rows, k, :]
 
         K1[:, k_idx] = (pinm * derivative_k) @ dxdtdksint
         K2[:, k_idx] = (pinm * derivative_n) @ dxdtdksint
@@ -468,13 +478,13 @@ def assemble_axisymmetric_block(
     pi2ptau2 = pinm * pinm + taunm * taunm
 
     diagonal11 = pref_diag1 * np.sum(
-        pi2ptau2 * radial.diagonal11[n_values - 1, :] * weights, axis=1
+        pi2ptau2 * radial.diagonal11[diagonal_rows, :] * weights, axis=1
     )
     diagonal22 = pref_diag1 * np.sum(
-        pi2ptau2 * radial.diagonal22[n_values - 1, :] * weights, axis=1
+        pi2ptau2 * radial.diagonal22[diagonal_rows, :] * weights, axis=1
     ) + (
         pref_diag2
-        * np.sum(dn * taunm * radial.diagonal22_coupling[n_values - 1, :] * dxdtwt, axis=1)
+        * np.sum(dn * taunm * radial.diagonal22_coupling[diagonal_rows, :] * dxdtwt, axis=1)
     )
     np.fill_diagonal(B11, diagonal11)
     np.fill_diagonal(B22, diagonal22)

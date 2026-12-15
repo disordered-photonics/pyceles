@@ -20,7 +20,10 @@ from pyceles.core.svwf import (
     _svwf_pair_batch_size_for_workspace,
     regular_radial_factors,
 )
-from pyceles.postprocessing.nearfield.classification import InternalPointClassification
+from pyceles.postprocessing.nearfield.classification import (
+    InternalPointClassification,
+    classify_internal_points,
+)
 from pyceles.postprocessing.nearfield.internal import (
     _layered_radial_factors,
     _radial_internal_point_pairs,
@@ -372,3 +375,67 @@ def test_spheroid_archetype_cache_preserves_instance_position() -> None:
     np.testing.assert_array_equal(inside, np.array([True, False]))
     np.testing.assert_allclose(e_field, 0.0, rtol=0.0, atol=0.0)
     np.testing.assert_allclose(h_field, 0.0, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("classified", [False, True])
+def test_spheroid_interior_groups_only_visited_intrinsic_responses(monkeypatch, classified):
+    import pyceles.postprocessing.nearfield.internal as internal
+
+    # Interleave two shapes and repeat an orientation. The final particle is
+    # unvisited and must not trigger preparation of its distinct intrinsic map.
+    specs = [
+        (60.0, (0.2, 0.4, -0.3)),
+        (65.0, (0.2, 0.4, -0.3)),
+        (60.0, (0.0, 0.0, 0.0)),
+        (60.0, (0.2, 0.4, -0.3)),
+        (70.0, (0.1, 0.2, 0.3)),
+    ]
+    particles = [
+        Spheroid((300.0 * j, 0.0, 0.0), a, 90.0, 1.5 + 0.05j, angles)
+        for j, (a, angles) in enumerate(specs)
+    ]
+    points = np.array([[300.0 * j + 4.0, 3.0, 2.0] for j in range(4)] + [[-200.0, 0.0, 0.0]])
+    rng = np.random.default_rng(42)
+    coeffs = rng.normal(size=(len(particles), n_modes(2))) + 1j * rng.normal(
+        size=(len(particles), n_modes(2))
+    )
+    expected_e = np.zeros_like(points, dtype=np.complex128)
+    expected_h = np.zeros_like(expected_e)
+    expected_inside = np.zeros(len(points), dtype=bool)
+    for j in range(4):
+        e, h, inside = compute_internal_field(
+            points, coeffs[j : j + 1], k=2 * np.pi / 550, lmax=2, particles=[particles[j]]
+        )
+        expected_e += e
+        expected_h += h
+        expected_inside |= inside
+
+    body_calls = []
+    rotation_calls = []
+    original_body = internal._aligned_spheroid_internal_block
+    original_rotate = internal.rotate_svwf_tmatrix_block
+
+    def counted_body(lmax, k, particle, n_medium):
+        body_calls.append(particle.equatorial_radius)
+        return original_body(lmax, k, particle, n_medium)
+
+    def counted_rotation(body, lmax, angles):
+        rotation_calls.append(angles)
+        return original_rotate(body, lmax, angles)
+
+    monkeypatch.setattr(internal, "_aligned_spheroid_internal_block", counted_body)
+    monkeypatch.setattr(internal, "rotate_svwf_tmatrix_block", counted_rotation)
+    classification = classify_internal_points(points, particles) if classified else None
+    e, h, inside = compute_internal_field(
+        points,
+        coeffs,
+        k=2 * np.pi / 550,
+        lmax=2,
+        particles=particles,
+        _point_classification=classification,
+    )
+    assert sorted(body_calls) == [60.0, 65.0]
+    assert len(rotation_calls) == 3
+    np.testing.assert_array_equal(inside, expected_inside)
+    np.testing.assert_allclose(e, expected_e, rtol=2e-13, atol=2e-13)
+    np.testing.assert_allclose(h, expected_h, rtol=2e-13, atol=2e-13)

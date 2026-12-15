@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -18,6 +18,7 @@ from pyceles.core.particles import (
     Spheroid,
     TMatrixParticle,
     particle_contains_points,
+    particle_intrinsic_t_signature,
 )
 from pyceles.core.radial import dx_xz_hankel1, passive_wavenumber, sph_hankel1
 from pyceles.core.spherical import spherical_functions_trigon
@@ -30,8 +31,9 @@ from pyceles.core.svwf import (
     regular_radial_factors,
     spherical_frame,
 )
+from pyceles.core.svwf_rotation import rotate_svwf_tmatrix_block
 from pyceles.core.tmatrix import (
-    _spheroid_internal_block,
+    _aligned_spheroid_internal_block,
     layered_internal_ab_ratios,
     sphere_internal_ratios,
 )
@@ -998,6 +1000,62 @@ def _compute_internal_field_layered_spheres_cupy(
     return e, h, inside
 
 
+def _iter_spheroid_internal_coefficients(
+    pts: np.ndarray,
+    part: ParticleCollection,
+    coefficients: np.ndarray,
+    particle_indices: np.ndarray,
+    *,
+    classification: InternalPointClassification | None,
+    lmax: int,
+    k: complex,
+    n_medium: complex,
+    show_progress: bool,
+) -> Iterator[tuple[int, Spheroid, np.ndarray, np.ndarray]]:
+    """Visit only receiving spheroids, sharing one intrinsic C at a time.
+
+    Group by shape/material and then by the existing orientation archetype.
+    Expand one lab-frame map per visited orientation and release it after its
+    last consumer. No dense orientation cache survives the group.
+    """
+    if classification is not None:
+        particle_indices = np.intersect1d(
+            particle_indices, classification.active_particle_indices, assume_unique=True
+        )
+    groups: dict[tuple[object, ...], dict[int, list[tuple[int, np.ndarray]]]] = {}
+    for index in particle_indices:
+        j = int(index)
+        archetype_id = int(part.archetype_indices[j])
+        particle = part.archetypes[archetype_id]
+        assert isinstance(particle, Spheroid)
+        rows = (
+            np.flatnonzero(particle_contains_points(part[j], pts))
+            if classification is None
+            else classification.points_for_particle(j)
+        )
+        if rows.size:
+            intrinsic = particle_intrinsic_t_signature(particle)
+            groups.setdefault(intrinsic, {}).setdefault(archetype_id, []).append((j, rows))
+
+    total = sum(len(visits) for group in groups.values() for visits in group.values())
+    with tqdm(
+        total=total, desc="Internal field (spheroids)", leave=True, disable=not show_progress
+    ) as progress:
+        for orientations in groups.values():
+            representative = part.archetypes[next(iter(orientations))]
+            assert isinstance(representative, Spheroid)
+            body = _aligned_spheroid_internal_block(lmax, k, representative, n_medium)
+            for archetype_id, visits in orientations.items():
+                particle = part.archetypes[archetype_id]
+                assert isinstance(particle, Spheroid)
+                lab = rotate_svwf_tmatrix_block(body, lmax, particle.euler_angles)
+                for j, rows in visits:
+                    yield j, particle, rows, lab @ coefficients[j]
+                    progress.update()
+                del lab
+            del body
+
+
 def _compute_internal_field_particles(
     field_points: np.ndarray,
     particles: Sequence[Particle],
@@ -1140,40 +1198,19 @@ def _compute_internal_field_particles(
 
     if spheroid_idx.size:
         mode_by_l = mode_indices_by_l(lmax)
-        sph_iter: Iterable[int] = (int(index) for index in spheroid_idx)
-        if show_progress:
-            sph_iter = tqdm(
-                (int(index) for index in spheroid_idx),
-                total=int(spheroid_idx.size),
-                desc="Internal field (spheroids)",
-                leave=True,
-            )
-        internal_block_memo: dict[int, np.ndarray] = {}
-
-        for j_sphere in sph_iter:
-            archetype_id = int(part.archetype_indices[j_sphere])
-            archetype = part.archetypes[archetype_id]
-            if not isinstance(archetype, Spheroid):
-                continue
-            if classification is None:
-                idx = np.flatnonzero(particle_contains_points(part[j_sphere], pts))
-            else:
-                idx = classification.points_for_particle(j_sphere)
-            if idx.size == 0:
-                continue
-
+        for j_sphere, archetype, idx, internal_coeffs in _iter_spheroid_internal_coefficients(
+            pts,
+            part,
+            c,
+            spheroid_idx,
+            classification=classification,
+            lmax=lmax,
+            k=k,
+            n_medium=n_medium_c,
+            show_progress=show_progress,
+        ):
             inside[idx] = True
-            internal_map = internal_block_memo.get(archetype_id)
-            if internal_map is None:
-                internal_map = _spheroid_internal_block(
-                    lmax=lmax,
-                    k_medium=k,
-                    particle=archetype,
-                    n_medium=n_medium_c,
-                )
-                internal_block_memo[archetype_id] = internal_map
-
-            c_internal = np.asarray(internal_map @ c[j_sphere], dtype=compute_dtype)
+            c_internal = np.asarray(internal_coeffs, dtype=compute_dtype)
             center = part.positions[j_sphere]
             rvec_full = pts[idx] - center[None, :]
             r = np.linalg.norm(rvec_full, axis=1)

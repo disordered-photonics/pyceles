@@ -63,7 +63,29 @@ def test_small_spheroid_has_finite_quasistatic_limit(aspect):
         return spheroid_tmatrix_block(3, 1, size, size * aspect, 1.5 + 0.02j, n_theta=64) / size**3
 
     reference = normalized(1e-6)
-    np.testing.assert_allclose(normalized(1e-10), reference, rtol=1e-9, atol=1e-12)
+    tiny = normalized(1e-10)
+    np.testing.assert_allclose(tiny, reference, rtol=1e-9, atol=1e-12)
+
+    # An independent quasistatic check: the electrostatic polarizability of
+    # an ellipsoid is V*(s**2-1)/(1+L*(s**2-1)). With the CELES -a_l convention,
+    # T_N = i*k**3*alpha/(6*pi). The factor below includes V/size**3.
+    if aspect > 1:
+        eccentricity = np.sqrt(1 - 1 / aspect**2)
+        dep_z = (
+            (1 - eccentricity**2)
+            / (2 * eccentricity**3)
+            * (np.log((1 + eccentricity) / (1 - eccentricity)) - 2 * eccentricity)
+        )
+    else:
+        eccentricity = np.sqrt(1 / aspect**2 - 1)
+        dep_z = (1 + eccentricity**2) / eccentricity**3 * (eccentricity - np.arctan(eccentricity))
+    dep_xy = (1 - dep_z) / 2
+    contrast = (1.5 + 0.02j) ** 2 - 1
+    for m in (-1, 0, 1):
+        dep = dep_z if m == 0 else dep_xy
+        expected = 2j * aspect / 9 * contrast / (1 + dep * contrast)
+        i = index_vswf(1, m, 2, 3)
+        np.testing.assert_allclose(tiny[i, i], expected, rtol=1e-7, atol=0)
 
 
 def test_radial_products_reject_exact_zero():
@@ -91,6 +113,23 @@ def test_spheroid_meridian_geometry_and_derivative(a, c):
     np.testing.assert_allclose(geom.dr_dtheta, derivative, rtol=1e-7, atol=1e-7)
 
 
+@pytest.mark.parametrize("aspect", [0.5, 2.0])
+@pytest.mark.parametrize("scale", [1e-100, 1e100])
+def test_spheroid_geometry_and_response_are_length_unit_covariant(aspect, scale):
+    # Moderate dimensionless size and aspect ratio, despite extreme length units.
+    geom = spheroid_geometry_quadrature(32, 0.5, 0.5 * aspect)
+    scaled = spheroid_geometry_quadrature(32, 0.5 * scale, 0.5 * aspect * scale)
+    np.testing.assert_array_equal(scaled.mu, geom.mu)
+    np.testing.assert_allclose(scaled.radius / scale, geom.radius, rtol=2e-15, atol=0)
+    np.testing.assert_allclose(scaled.dr_dtheta / scale, geom.dr_dtheta, rtol=2e-15, atol=0)
+
+    expected = spheroid_tmatrix_block(3, 1.0, 0.5, 0.5 * aspect, 1.5 + 0.02j, n_theta=48)
+    actual = spheroid_tmatrix_block(
+        3, 1.0 / scale, 0.5 * scale, 0.5 * aspect * scale, 1.5 + 0.02j, n_theta=48
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-10, atol=2e-13)
+
+
 def _psi(n, z):
     return z * spherical_jn(n, z)
 
@@ -101,6 +140,30 @@ def _xi(n, z):
 
 def _dpsi(n, z):
     return spherical_jn(n, z) + z * spherical_jn(n, z, derivative=True)
+
+
+def test_regular_riccati_preparation_shares_samples_and_omits_unused_derivatives(monkeypatch):
+    import pyceles.core.spheroid_ebcm as ebcm
+
+    calls = []
+
+    def counted(n, z, *, derivative=False):
+        calls.append((n, derivative))
+        return spherical_jn(n, z, derivative=derivative)
+
+    monkeypatch.setattr(ebcm, "spherical_jn", counted)
+    x = np.array([1e-10, 0.8, 2.0 + 0.3j], dtype=np.complex128)
+    nmax = 4
+    psi, derivatives = ebcm._riccati_psi_and_derivatives(nmax, x)
+    assert psi.shape == (x.size, nmax + 2)
+    assert derivatives.shape == (x.size, nmax)
+    assert sorted(calls) == sorted(
+        [(n, False) for n in range(nmax + 2)] + [(n, True) for n in range(1, nmax + 1)]
+    )
+    for n in range(nmax + 2):
+        np.testing.assert_array_equal(psi[:, n], _psi(n, x))
+        if 1 <= n <= nmax:
+            np.testing.assert_array_equal(derivatives[:, n - 1], _dpsi(n, x))
 
 
 def test_modified_bessel_products_match_direct_products_on_even_parity():

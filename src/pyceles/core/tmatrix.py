@@ -700,28 +700,6 @@ def _aligned_spheroid_internal_block(
     )
 
 
-def _spheroid_internal_block(
-    lmax: int,
-    k_medium: complex,
-    particle: Spheroid,
-    n_medium: complex,
-) -> np.ndarray:
-    """Return the lab-frame scattered-to-internal block for one spheroid."""
-
-    aligned = _aligned_spheroid_internal_block(
-        lmax=lmax,
-        k_medium=k_medium,
-        particle=particle,
-        n_medium=n_medium,
-    )
-    angles: tuple[float, float, float] = (
-        float(particle.euler_angles[0]),
-        float(particle.euler_angles[1]),
-        float(particle.euler_angles[2]),
-    )
-    return rotate_svwf_tmatrix_block(aligned, int(lmax), angles)
-
-
 def particle_T_matrix_blocks(
     lmax: int,
     k_medium: complex,
