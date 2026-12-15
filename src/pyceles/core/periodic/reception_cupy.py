@@ -20,22 +20,19 @@ from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import import_cupy
 from pyceles.core.indexing import n_modes
 from pyceles.core.lattice import canonical_cell_points
-from pyceles.core.periodic.ewald import (
-    ewald_self_correction,
-    resolve_ewald_eta,
-    resolve_ewald_shell_counts,
-)
+from pyceles.core.periodic.ewald import ewald_self_correction
 from pyceles.core.periodic.ewald_cupy import (
     CupyEwaldShellWorkspace,
     _shifted_reciprocal_compact_terms_cupy,
     ewald_structural_sums_2d_fixed_cupy,
 )
+from pyceles.core.periodic.ewald_policy import resolve_ewald_plan
 from pyceles.core.periodic.rayleigh import near_point_source_csr, prepare_rayleigh_plan
 from pyceles.core.periodic.rayleigh_cupy import (
     apply_rayleigh_far_to_points_cupy,
     scatter_add_complex,
 )
-from pyceles.core.periodic.scalar import same_plane_z_tolerance, structural_sum_m_normalization
+from pyceles.core.periodic.scalar import same_plane_z_mask, structural_sum_m_normalization
 from pyceles.core.periodic.structural import rectangular_projection_data
 
 from .reception import _check_reception_origins
@@ -406,36 +403,17 @@ def apply_periodic_reception_cupy(
         destination_indices = np.zeros((0,), dtype=np.int64)
         source_indices = np.zeros((0,), dtype=np.int64)
 
-    policy_positions = np.concatenate((pts, pos))
-    vertical_limit = (
-        rayleigh_z_cut if method == "rayleigh" else float(np.ptp(policy_positions[:, 2]))
-    )
-    eta = resolve_ewald_eta(
+    numerical_plan = resolve_ewald_plan(
         periodic=periodic,
         k=complex(k),
         k_parallel=np.asarray(k_parallel, dtype=float).reshape(2),
-        positions=policy_positions,
-        lmax=lmax_struct,
-        max_vertical_offset=vertical_limit,
+        positions=pos,
+        destinations=pts,
+        structural_order=structural_order,
+        max_vertical_offset=rayleigh_z_cut,
     )
-
-    shell_counts = resolve_ewald_shell_counts(
-        periodic=periodic,
-        k=complex(k),
-        k_parallel=np.asarray(k_parallel, dtype=float).reshape(2),
-        positions=policy_positions,
-        lmax=lmax_struct,
-        eta=float(eta),
-        max_vertical_offset=vertical_limit,
-    )
-    real_count = int(shell_counts.real_shells)
-    recip_count = int(shell_counts.reciprocal_shells)
-    coordinate_scale = float(
-        max(
-            np.max(np.abs(pos[:, 2]), initial=0.0),
-            np.max(np.abs(pts[:, 2]), initial=0.0),
-        )
-    )
+    eta = numerical_plan.eta
+    real_count, recip_count = numerical_plan.shells
     workspace = CupyEwaldShellWorkspace(
         cupy=cp,
         lattice=periodic.lattice,
@@ -448,7 +426,9 @@ def apply_periodic_reception_cupy(
         structural_sum_m_normalization(0) * ewald_self_correction(k, eta) if exclude_self else 0
     )
 
-    def evaluate_sums(relative: Any, *, include_shifted_reciprocal: bool = True) -> Any:
+    def evaluate_sums(
+        relative: Any, same_plane: Any, *, include_shifted_reciprocal: bool = True
+    ) -> Any:
         sums = ewald_structural_sums_2d_fixed_cupy(
             relative_source_minus_destination=relative,
             lmax_struct=lmax_struct,
@@ -456,7 +436,7 @@ def apply_periodic_reception_cupy(
             workspace=workspace,
             real_shell_count=real_count,
             reciprocal_shell_count=recip_count,
-            coordinate_scale=coordinate_scale,
+            same_plane_mask=same_plane,
             include_shifted_reciprocal=include_shifted_reciprocal,
         )
         if exclude_self:
@@ -474,10 +454,6 @@ def apply_periodic_reception_cupy(
         # generic point/source kernel.  The shifted reciprocal contribution is
         # a Fourier series in destination xy, while its expensive multipole
         # recurrence depends on the source and the shared plane z only.
-        same_plane_atol = same_plane_z_tolerance(
-            complex(k),
-            coordinate_scale=float(coordinate_scale),
-        )
         plane_groups: list[tuple[float, np.ndarray, np.ndarray]] = []
         fast_destinations = np.zeros((pts.shape[0],), dtype=bool)
         # Plane synthesis retains the cached point-local source projection.
@@ -491,7 +467,7 @@ def apply_periodic_reception_cupy(
                 if near_sources.size == 0:
                     continue
                 shifted_sources = near_sources[
-                    np.abs(pos[near_sources, 2] - float(plane_z)) > float(same_plane_atol)
+                    ~same_plane_z_mask(k, pos[near_sources, 2], float(plane_z))
                 ]
                 if shifted_sources.size == 0:
                     continue
@@ -540,7 +516,10 @@ def apply_periodic_reception_cupy(
                 dst = destinations_cp[pair_start:pair_stop]
                 src = sources_cp[pair_start:pair_stop]
                 rel_cp = pos_cp[src] - pts_cp[dst]
-                sums = evaluate_sums(rel_cp, include_shifted_reciprocal=include_shifted_reciprocal)
+                same_plane = same_plane_z_mask(k, pos_cp[src, 2], pts_cp[dst, 2], xp=cp)
+                sums = evaluate_sums(
+                    rel_cp, same_plane, include_shifted_reciprocal=include_shifted_reciprocal
+                )
                 compact = sums[:, degree_indices_cp, order_indices_cp].astype(
                     accum_dtype_cp, copy=False
                 )
@@ -603,15 +582,11 @@ def apply_periodic_reception_cupy(
     # separate from the Rayleigh sparse-pair path: pure Ewald has no z-cut and
     # therefore every source contributes to every destination.
     if method == "ewald" and source_projection_cp is not None:
-        same_plane_atol = same_plane_z_tolerance(
-            complex(k),
-            coordinate_scale=float(coordinate_scale),
-        )
         ewald_plane_groups: list[tuple[float, np.ndarray, np.ndarray]] = []
         ewald_fast_destinations = np.zeros((pts.shape[0],), dtype=bool)
         for plane_z, destination_group in _repeated_horizontal_planes(pts):
             shifted_sources = np.flatnonzero(
-                np.abs(pos[:, 2] - float(plane_z)) > float(same_plane_atol)
+                ~same_plane_z_mask(k, pos[:, 2], float(plane_z))
             ).astype(np.int64, copy=False)
             if shifted_sources.size == 0:
                 continue
@@ -642,8 +617,13 @@ def apply_periodic_reception_cupy(
                         n_sources_batch = int(src_batch.shape[0])
                         rel = src_batch[None, :, :] - pts_batch[:, None, :]
                         rel_cp = cp.asarray(rel.reshape(-1, 3), dtype=cp.float64)
+                        same_plane = same_plane_z_mask(
+                            k, src_batch[None, :, 2], pts_batch[:, None, 2]
+                        )
                         sums = evaluate_sums(
-                            rel_cp, include_shifted_reciprocal=include_shifted_reciprocal
+                            rel_cp,
+                            same_plane,
+                            include_shifted_reciprocal=include_shifted_reciprocal,
                         )
                         compact = (
                             sums[:, degree_indices_cp, order_indices_cp]
@@ -713,7 +693,8 @@ def apply_periodic_reception_cupy(
                 n_points = int(pts_batch.shape[0])
                 n_sources = int(src_batch.shape[0])
                 rel_cp = cp.asarray(rel.reshape(-1, 3), dtype=cp.float64)
-                sums = evaluate_sums(rel_cp)
+                same_plane = same_plane_z_mask(k, src_batch[None, :, 2], pts_batch[:, None, 2])
+                sums = evaluate_sums(rel_cp, same_plane)
                 compact = (
                     sums[:, degree_indices_cp, order_indices_cp]
                     .astype(accum_dtype_cp, copy=False)

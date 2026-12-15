@@ -22,8 +22,8 @@ from pyceles.core.periodic.ewald import (
     ewald_structural_sums_2d_batch,
     periodic_ewald_blocks_for_source,
     periodic_ewald_sums_for_source,
-    resolve_ewald_eta,
 )
+from pyceles.core.periodic.ewald_policy import EwaldPlan, resolve_ewald_plan
 from pyceles.core.periodic.rayleigh import (
     RayleighNearCacheEstimate,
     RayleighPlan,
@@ -73,7 +73,7 @@ class PeriodicCouplingOperator:
     _ewald_structural_cache: Array | None = field(default=None, init=False, repr=False)
     _dense_w_cache: Array | None = field(default=None, init=False, repr=False)
     _ewald_shell_workspace: EwaldShellWorkspace | None = field(default=None, init=False, repr=False)
-    _resolved_ewald_eta: float | None = field(default=None, init=False, repr=False)
+    _resolved_ewald_plan: EwaldPlan | None = field(default=None, init=False, repr=False)
     _block_projection_cache: StructuralProjection | None = field(
         default=None, init=False, repr=False
     )
@@ -124,24 +124,21 @@ class PeriodicCouplingOperator:
     def n_modes(self) -> int:
         return n_modes(int(self.lmax))
 
-    def _ewald_eta(self) -> float:
-        """Return the effective Ewald split for this operator."""
-        eta = self.periodic.options.eta
-        if eta is not None:
-            return float(eta)
-        if self._resolved_ewald_eta is None:
+    def _ewald_plan(self) -> EwaldPlan:
+        """Resolve eta and both shell windows once for this operator."""
+        if self._resolved_ewald_plan is None:
             rayleigh_z_cut = (
                 self._rayleigh_plan().z_cut if self.periodic.options.method == "rayleigh" else None
             )
-            self._resolved_ewald_eta = resolve_ewald_eta(
+            self._resolved_ewald_plan = resolve_ewald_plan(
                 periodic=self.periodic,
                 k=self.k,
                 k_parallel=self.k_parallel,
                 positions=self.positions,
-                lmax=int(self.lmax),
+                structural_order=2 * int(self.lmax),
                 max_vertical_offset=rayleigh_z_cut,
             )
-        return float(self._resolved_ewald_eta)
+        return self._resolved_ewald_plan
 
     def _block_projection(self) -> StructuralProjection:
         if self._block_projection_cache is None:
@@ -158,7 +155,7 @@ class PeriodicCouplingOperator:
                 lattice=self.periodic.lattice,
                 k=self.k,
                 k_parallel=np.asarray(self.k_parallel, dtype=float).reshape(2),
-                eta=self._ewald_eta(),
+                eta=self._ewald_plan().eta,
             )
             self._ewald_shell_workspace = workspace
         return workspace
@@ -224,16 +221,16 @@ class PeriodicCouplingOperator:
             source=origin,
             lattice=self.periodic.lattice,
             k_parallel=self.k_parallel,
-            eta=self._ewald_eta(),
-            real_shells=options.real_shells,
-            reciprocal_shells=options.reciprocal_shells,
+            eta=self._ewald_plan().eta,
+            real_shells=self._ewald_plan().real_shells,
+            reciprocal_shells=self._ewald_plan().reciprocal_shells,
             shell_tolerance=float(options.shell_tolerance),
             max_shells=int(options.max_shells),
             dtype=np.complex128,
             workspace=self._workspace(),
         )[0]
         structural[0, order] += structural_sum_m_normalization(0) * ewald_self_correction(
-            self.k, self._ewald_eta()
+            self.k, self._ewald_plan().eta
         )
         block = block_from_structural_sums(
             lmax=int(self.lmax), structural_sums=structural, ab5=self.ab5, dtype=self.dtype
@@ -276,9 +273,9 @@ class PeriodicCouplingOperator:
                 destination_indices=dest,
                 lattice=self.periodic.lattice,
                 k_parallel=self.k_parallel,
-                eta=self._ewald_eta(),
-                real_shells=options.real_shells,
-                reciprocal_shells=options.reciprocal_shells,
+                eta=self._ewald_plan().eta,
+                real_shells=self._ewald_plan().real_shells,
+                reciprocal_shells=self._ewald_plan().reciprocal_shells,
                 shell_tolerance=options.shell_tolerance,
                 max_shells=options.max_shells,
                 workspace=self._workspace(),
@@ -449,9 +446,9 @@ class PeriodicCouplingOperator:
             x=values,
             lattice=self.periodic.lattice,
             k_parallel=self.k_parallel,
-            eta=self._ewald_eta(),
-            real_shells=options.real_shells,
-            reciprocal_shells=options.reciprocal_shells,
+            eta=self._ewald_plan().eta,
+            real_shells=self._ewald_plan().real_shells,
+            reciprocal_shells=self._ewald_plan().reciprocal_shells,
             ab5=self.ab5,
             shell_tolerance=float(options.shell_tolerance),
             max_shells=int(options.max_shells),
@@ -481,9 +478,9 @@ class PeriodicCouplingOperator:
                     positions=self.positions,
                     lattice=self.periodic.lattice,
                     k_parallel=self.k_parallel,
-                    eta=self._ewald_eta(),
-                    real_shells=options.real_shells,
-                    reciprocal_shells=options.reciprocal_shells,
+                    eta=self._ewald_plan().eta,
+                    real_shells=self._ewald_plan().real_shells,
+                    reciprocal_shells=self._ewald_plan().reciprocal_shells,
                     shell_tolerance=options.shell_tolerance,
                     max_shells=options.max_shells,
                     workspace=self._workspace(),
@@ -549,9 +546,9 @@ class PeriodicCouplingOperator:
             positions=self.positions,
             lattice=self.periodic.lattice,
             k_parallel=self.k_parallel,
-            eta=self._ewald_eta(),
-            real_shells=options.real_shells,
-            reciprocal_shells=options.reciprocal_shells,
+            eta=self._ewald_plan().eta,
+            real_shells=self._ewald_plan().real_shells,
+            reciprocal_shells=self._ewald_plan().reciprocal_shells,
             ab5=self.ab5,
             dtype=self.dtype,
             shell_tolerance=float(options.shell_tolerance),

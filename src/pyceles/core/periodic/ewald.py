@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from functools import lru_cache
+from typing import cast
 
 import numpy as np
 import numpy.typing as npt
@@ -22,6 +22,7 @@ from .scalar import (
     log_factorial,
     log_spherical_factorial_root,
     reciprocal_gamma_with_zero_mask,
+    same_plane_z_mask,
     same_plane_z_tolerance,
     scaled_real_integral_sequence,
     scaled_real_integral_sequences,
@@ -96,6 +97,9 @@ class EwaldShellWorkspace:
     _real_shell_cache: dict[int, _RealShellData] = field(default_factory=dict)
     _upper_gamma_cache: dict[int, tuple[int, Array]] = field(default_factory=dict)
     _propagating_min_shell_cache: dict[float, int] = field(default_factory=dict)
+    _same_plane_cache: dict[tuple[int, int], tuple[tuple[int, int, Array], ...]] = field(
+        default_factory=dict
+    )
 
     def reciprocal_shell(self, shell: int) -> _ReciprocalShellData:
         cached = self._reciprocal_shell_cache.get(int(shell))
@@ -158,6 +162,53 @@ class EwaldShellWorkspace:
         self._upper_gamma_cache[shell_i] = (max_i, out)
         return out
 
+    def same_plane_coefficients(self, shell: int, order: int) -> tuple[tuple[int, int, Array], ...]:
+        """Pair-independent reciprocal vectors, with the original contraction order."""
+        key = (shell, order)
+        cached = self._same_plane_cache.get(key)
+        if cached is not None:
+            return cached
+        data = self.reciprocal_shell(shell)
+        gamma, rho, phi = data.gamma, data.rho, data.phi
+        k, lattice = self.k, self.lattice
+        gamma_fun = self.upper_gamma(shell, order // 2)
+        exp_m_phi = {m: np.exp(1j * m * phi) for m in range(-order, order + 1)}
+        entries: list[tuple[int, int, Array]] = []
+        for degree in range(order + 1):
+            for m in range(-degree, degree + 1):
+                if (degree - abs(m)) % 2:
+                    continue
+                wave_number = complex(k)
+                base_log = (
+                    log_spherical_factorial_root(degree, m)
+                    - math.log(lattice.area)
+                    - (degree + 1) * math.log(abs(wave_number))
+                    - degree * math.log(2.0)
+                )
+                base_phase = complex(_unit_phase(wave_number) ** (-(degree + 1)))
+                n_vals = np.arange((degree - abs(m)) // 2 + 1, dtype=np.int64)
+                inner = np.zeros_like(gamma, dtype=np.complex128)
+                for n in n_vals:
+                    log_weight = base_log - (
+                        log_factorial(n)
+                        + log_factorial((degree + m) // 2 - n)
+                        + log_factorial((degree - m) // 2 - n)
+                    )
+                    q = 2 * int(n) - 1
+                    p = degree - 2 * int(n)
+                    log_abs = log_weight + _log_abs(gamma_fun[:, int(n)])
+                    log_abs += q * _log_abs(gamma) + _log_abs_power(rho, p)
+                    inner += (
+                        base_phase
+                        * np.exp(log_abs)
+                        * _unit_phase(gamma_fun[:, int(n)])
+                        * _unit_phase(gamma) ** q
+                    )
+                entries.append((degree, m, exp_m_phi[m] * inner))
+        result = tuple(entries)
+        self._same_plane_cache[key] = result
+        return result
+
     def minimum_reciprocal_shell_for_propagating_orders(self, *, rayleigh_margin: float) -> int:
         margin = float(rayleigh_margin)
         cached = self._propagating_min_shell_cache.get(margin)
@@ -210,54 +261,6 @@ def default_ewald_eta(lattice: RectangularLattice2D) -> float:
     return float(np.sqrt(np.pi / lattice.area))
 
 
-_ETA_PROBE_GROWTH = math.sqrt(2.0)
-_ETA_PROBE_MAX_K_FACTOR = 0.35
-_ETA_PROBE_STABILITY_RTOL = 1.0e-3
-
-
-@dataclass(frozen=True)
-class EwaldShellCounts:
-    """Resolved fixed shell counts for non-adaptive periodic evaluators.
-
-    The NumPy reference path may still use adaptive shell accumulation when the
-    user leaves ``real_shells``/``reciprocal_shells`` unset.  Accelerated paths
-    such as the CuPy in-slab near-field evaluator need fixed shell ranges to
-    avoid host/device synchronization after every shell.  This payload records
-    the one-shot fixed counts chosen from the same periodic options.
-    """
-
-    real_shells: int
-    reciprocal_shells: int
-    selected_by: str
-
-
-def _candidate_ewald_etas(
-    *, canonical_eta: float, k: complex, max_steps: int = 16
-) -> tuple[float, ...]:
-    """Return the bounded eta ladder used by the automatic safety preflight.
-
-    The ladder is deterministic and ordered from the canonical split towards
-    a wavelength-scaled ceiling.  The selector is a stability check, not an
-    optimizer: it returns the first candidate whose tolerance-controlled
-    structural sum agrees with the next candidate.
-    """
-    canonical = float(canonical_eta)
-    if not np.isfinite(canonical) or canonical <= 0.0:
-        raise ValueError(f"`canonical_eta` must be finite and positive. Got {canonical_eta!r}.")
-    eta_ceiling = max(canonical, _ETA_PROBE_MAX_K_FACTOR * abs(complex(k)))
-    candidates = [canonical]
-    eta = canonical
-    for _ in range(max(1, int(max_steps))):
-        eta_next = eta * _ETA_PROBE_GROWTH
-        if eta_next >= eta_ceiling:
-            if eta_ceiling > candidates[-1] * (1.0 + 1.0e-12):
-                candidates.append(eta_ceiling)
-            break
-        candidates.append(float(eta_next))
-        eta = float(eta_next)
-    return tuple(candidates)
-
-
 def _canonicalize_lateral_displacements(
     displacements_xy: Array,
     lattice: RectangularLattice2D,
@@ -281,557 +284,6 @@ def _canonicalize_lateral_displacements(
     return (
         np.asarray(values - lattice_shift, dtype=float),
         np.asarray(lattice_shift, dtype=float),
-    )
-
-
-def _append_eta_probe_offset(offsets: list[Array], offset: Array, *, atol: float) -> None:
-    arr = np.asarray(offset, dtype=float).reshape(3)
-    if not np.any(arr):
-        return
-    if not any(np.allclose(arr, old, rtol=0.0, atol=float(atol)) for old in offsets):
-        offsets.append(arr)
-
-
-def _representative_ewald_eta_offsets(
-    *,
-    positions: Array,
-    lattice: RectangularLattice2D,
-    k: complex,
-    max_offsets: int = 6,
-    max_vertical_offset: float | None = None,
-) -> Array:
-    """Return a compact, cheap set of offsets that stress eta stability.
-
-    The preparation check avoids all-pairs searches and KD-tree
-    dependencies. It combines z-extreme packing probes with two near-self
-    synthetic offsets; this is enough to catch the large-area small-eta failures
-    seen so far without turning eta selection into an optimization pass.
-    """
-    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    cell = max(float(lattice.ax), float(lattice.ay))
-    # Height selection and deduplication use the same physical length scale.
-    probe_atol = 1.0e-12 * cell
-    z_limit = None if max_vertical_offset is None else float(max_vertical_offset)
-    if z_limit is not None and (not np.isfinite(z_limit) or z_limit < 0.0):
-        raise ValueError(
-            "`max_vertical_offset` must be finite and nonnegative when provided. "
-            f"Got {max_vertical_offset!r}."
-        )
-
-    def bounded_offset(raw: Array) -> Array:
-        bounded = np.asarray(raw, dtype=float).reshape(3).copy()
-        if z_limit is not None:
-            bounded[2] = float(np.clip(bounded[2], -z_limit, z_limit))
-        bounded[:2], _ = _canonicalize_lateral_displacements(bounded[:2], lattice)
-        return bounded
-
-    offsets: list[Array] = []
-    ns = int(pos.shape[0])
-    if ns >= 2:
-        order = np.argsort(pos[:, 2])
-        z_sorted = pos[order, 2]
-        dz = np.diff(z_sorted)
-        nonzero = np.flatnonzero(dz > probe_atol)
-        if nonzero.size:
-            iz = int(nonzero[np.argmin(dz[nonzero])])
-            _append_eta_probe_offset(
-                offsets,
-                bounded_offset(pos[order[iz + 1]] - pos[order[iz]]),
-                atol=probe_atol,
-            )
-
-        z_low = int(np.argmin(pos[:, 2]))
-        z_high = int(np.argmax(pos[:, 2]))
-        if z_low != z_high:
-            _append_eta_probe_offset(
-                offsets, bounded_offset(pos[z_high] - pos[z_low]), atol=probe_atol
-            )
-
-    # Single-particle and near-coincident periodic configurations do not expose
-    # these offsets through actual pairs, but they are exactly where a too-small
-    # eta can make same-plane and small-shift terms numerically fragile.
-    wavelength = 2.0 * math.pi / max(float(abs(k)), 1.0e-300)
-    near = max(0.02 * wavelength, 1.0e-6 * cell)
-    _append_eta_probe_offset(offsets, np.array([near, 0.0, 0.0], dtype=float), atol=probe_atol)
-    _append_eta_probe_offset(
-        offsets,
-        bounded_offset(np.array([0.0, 0.0, near], dtype=float)),
-        atol=probe_atol,
-    )
-    return np.asarray(offsets[: int(max_offsets)], dtype=float).reshape(-1, 3)
-
-
-def _eta_probe_vector(
-    *,
-    eta: float,
-    offsets: Array,
-    lmax_struct: int,
-    k: complex,
-    lattice: RectangularLattice2D,
-    k_parallel: Array,
-    real_shells: int | None,
-    reciprocal_shells: int | None,
-    shell_tolerance: float,
-    max_shells: int,
-) -> Array | None:
-    workspace = EwaldShellWorkspace(
-        lattice=lattice,
-        k=k,
-        k_parallel=np.asarray(k_parallel, dtype=float).reshape(2),
-        eta=float(eta),
-    )
-    with np.errstate(all="ignore"):
-        try:
-            sums = ewald_structural_sums_2d_batch(
-                lmax_struct=int(lmax_struct),
-                k=k,
-                destinations=np.asarray(offsets, dtype=float).reshape(-1, 3),
-                source=np.zeros(3, dtype=float),
-                lattice=lattice,
-                k_parallel=k_parallel,
-                eta=float(eta),
-                real_shells=None if real_shells is None else int(real_shells),
-                reciprocal_shells=None if reciprocal_shells is None else int(reciprocal_shells),
-                shell_tolerance=float(shell_tolerance),
-                max_shells=int(max_shells),
-                dtype=np.complex128,
-                workspace=workspace,
-            )
-            for row in np.flatnonzero(np.all(np.asarray(offsets) == 0, axis=1)):
-                _add_self_correction_to_batched_sums(
-                    sums, local_destination_index=int(row), k=k, eta=float(eta)
-                )
-        except (ArithmeticError, ValueError, PeriodicEwaldConvergenceError):
-            return None
-    n_offsets = int(np.asarray(offsets).reshape(-1, 3).shape[0])
-    flat = np.asarray(sums, dtype=np.complex128).reshape(n_offsets, -1)
-    if not np.all(np.isfinite(flat)):
-        return None
-    return flat
-
-
-def _eta_probe_relative_difference(a: Array, b: Array) -> float:
-    lhs = np.asarray(a, dtype=np.complex128).reshape(a.shape[0], -1)
-    rhs = np.asarray(b, dtype=np.complex128).reshape(b.shape[0], -1)
-    # Scale each row before taking its norm.  Ewald policy probes can contain
-    # very large, but still finite, intermediate values; linalg.norm squares
-    # them and otherwise turns a finite comparison into inf/inf.
-    lhs_scale = np.maximum(
-        np.max(np.abs(lhs.real), axis=1),
-        np.max(np.abs(lhs.imag), axis=1),
-    )
-    rhs_scale = np.maximum(
-        np.max(np.abs(rhs.real), axis=1),
-        np.max(np.abs(rhs.imag), axis=1),
-    )
-    row_scale = np.maximum.reduce((lhs_scale, rhs_scale, np.ones_like(lhs_scale)))
-    lhs_scaled = lhs / row_scale[:, None]
-    rhs_scaled = rhs / row_scale[:, None]
-    diff = np.linalg.norm(lhs_scaled - rhs_scaled, axis=1)
-    lhs_norm = np.linalg.norm(lhs_scaled, axis=1)
-    rhs_norm = np.linalg.norm(rhs_scaled, axis=1)
-    scale = np.maximum.reduce((lhs_norm, rhs_norm, 1.0 / row_scale))
-    return float(np.max(diff / scale))
-
-
-_EWALD_POLICY_CACHE_SIZE = 64
-
-
-def _probe_offsets_key(offsets: Array) -> tuple[tuple[float, float, float], ...]:
-    """Return a small immutable key for the representative Ewald probes."""
-    arr = np.asarray(offsets, dtype=float).reshape(-1, 3)
-    return tuple((float(row[0]), float(row[1]), float(row[2])) for row in arr)
-
-
-@lru_cache(maxsize=_EWALD_POLICY_CACHE_SIZE)
-def _select_ewald_eta_from_offsets_cached(
-    *,
-    lattice: RectangularLattice2D,
-    k: complex,
-    k_parallel: tuple[float, float],
-    offsets_key: tuple[tuple[float, float, float], ...],
-    lmax: int,
-    shell_tolerance: float,
-    max_shells: int,
-    real_shells: int | None,
-    reciprocal_shells: int | None,
-    stability_rtol: float,
-) -> float:
-    """Run the expensive eta probe for one compact deterministic probe set."""
-    canonical = default_ewald_eta(lattice)
-    candidates = _candidate_ewald_etas(canonical_eta=canonical, k=k)
-    if len(candidates) == 1 or not offsets_key:
-        return float(canonical)
-    offsets = np.asarray(offsets_key, dtype=float).reshape(-1, 3)
-    kp = np.asarray(k_parallel, dtype=float)
-    # Keep the preflight bounded and low-order. With omitted shell counts, use
-    # the same adaptive, tolerance-controlled accumulation as the NumPy
-    # reference path; ``max_shells`` is only a convergence cap. Explicit shell
-    # counts remain honored because they request that particular fixed
-    # truncation.
-    lmax_probe = max(1, min(int(lmax), 2))
-    probe_real = None if real_shells is None else int(real_shells)
-    probe_recip = None if reciprocal_shells is None else int(reciprocal_shells)
-    previous_eta: float | None = None
-    previous_vec: Array | None = None
-    for eta in candidates:
-        vec = _eta_probe_vector(
-            eta=float(eta),
-            offsets=offsets,
-            lmax_struct=lmax_probe,
-            k=k,
-            lattice=lattice,
-            k_parallel=kp,
-            real_shells=probe_real,
-            reciprocal_shells=probe_recip,
-            shell_tolerance=float(shell_tolerance),
-            max_shells=int(max_shells),
-        )
-        if vec is None:
-            # A failed candidate is an unresolved point on the ladder; do not
-            # compare a later value against a non-adjacent eta and call that
-            # pair stable.
-            previous_eta = None
-            previous_vec = None
-            continue
-        if previous_vec is not None and previous_eta is not None:
-            rel = _eta_probe_relative_difference(previous_vec, vec)
-            if rel <= float(stability_rtol):
-                return float(previous_eta)
-        previous_eta = float(eta)
-        previous_vec = vec
-    raise FloatingPointError(
-        "Automatic Ewald split selection could not find two consecutive stable "
-        f"eta values within max_shells={int(max_shells)} and "
-        f"shell_tolerance={float(shell_tolerance):.3e}. An explicit eta should "
-        "only be used after numerical validation; for tall periodic cells, prefer "
-        "the hybrid Rayleigh operator."
-    )
-
-
-def select_ewald_eta(
-    *,
-    lattice: RectangularLattice2D,
-    k: complex,
-    k_parallel: Array,
-    positions: Array,
-    lmax: int,
-    shell_tolerance: float = 1.0e-10,
-    max_shells: int = 32,
-    real_shells: int | None = None,
-    reciprocal_shells: int | None = None,
-    stability_rtol: float = _ETA_PROBE_STABILITY_RTOL,
-    max_vertical_offset: float | None = None,
-) -> float:
-    """Choose an automatic Ewald split for this lattice and particle packing.
-
-    The expensive structural preflight is memoized by its compact set of
-    representative offsets and scalar numerical policy. Repeated operator and
-    postprocessing preparation for the same physical configuration therefore
-    shares the already-validated split without retaining a large workspace.
-    """
-    canonical = default_ewald_eta(lattice)
-    candidates = _candidate_ewald_etas(canonical_eta=canonical, k=k)
-    if len(candidates) == 1:
-        return float(canonical)
-    offsets = _representative_ewald_eta_offsets(
-        positions=positions,
-        lattice=lattice,
-        k=k,
-        max_vertical_offset=max_vertical_offset,
-    )
-    if offsets.size == 0:
-        return float(canonical)
-    kp = np.asarray(k_parallel, dtype=float).reshape(2)
-    return float(
-        _select_ewald_eta_from_offsets_cached(
-            lattice=lattice,
-            k=k,
-            k_parallel=(float(kp[0]), float(kp[1])),
-            offsets_key=_probe_offsets_key(offsets),
-            lmax=int(lmax),
-            shell_tolerance=float(shell_tolerance),
-            max_shells=int(max_shells),
-            real_shells=None if real_shells is None else int(real_shells),
-            reciprocal_shells=None if reciprocal_shells is None else int(reciprocal_shells),
-            stability_rtol=float(stability_rtol),
-        )
-    )
-
-
-def resolve_ewald_eta(
-    *,
-    periodic,
-    k: complex,
-    k_parallel: Array,
-    positions: Array,
-    lmax: int,
-    max_vertical_offset: float | None = None,
-) -> float:
-    """Return the effective Ewald split for one periodic configuration.
-
-    This is the single internal policy helper used by the periodic operator and
-    by postprocessing evaluators.  Explicit ``periodic.options.eta`` values are
-    honored exactly; ``None`` delegates to :func:`select_ewald_eta` so every
-    periodic code path uses the same automatic preflight.
-    """
-    eta = periodic.options.eta
-    if eta is not None:
-        return float(eta)
-    probe_vertical_limit = max_vertical_offset
-    if probe_vertical_limit is None and periodic.options.method == "rayleigh":
-        probe_vertical_limit = (
-            float(periodic.options.rayleigh_z_cut)
-            if periodic.options.rayleigh_z_cut is not None
-            else 2.0 * math.pi / complex(k).real
-        )
-    return float(
-        select_ewald_eta(
-            lattice=periodic.lattice,
-            k=k,
-            k_parallel=np.asarray(k_parallel, dtype=float).reshape(2),
-            positions=np.asarray(positions, dtype=float).reshape(-1, 3),
-            lmax=int(lmax),
-            shell_tolerance=float(periodic.options.shell_tolerance),
-            max_shells=int(periodic.options.max_shells),
-            real_shells=periodic.options.real_shells,
-            reciprocal_shells=periodic.options.reciprocal_shells,
-            max_vertical_offset=probe_vertical_limit,
-        )
-    )
-
-
-def _reference_shell_probe_vector(
-    *,
-    eta: float,
-    offsets: Array,
-    lmax_struct: int,
-    k: complex,
-    lattice: RectangularLattice2D,
-    k_parallel: Array,
-    shell_tolerance: float,
-    max_shells: int,
-) -> Array | None:
-    """Return a fixed max-shell reference vector for shell-count selection."""
-    return _eta_probe_vector(
-        eta=float(eta),
-        offsets=np.asarray(offsets, dtype=float).reshape(-1, 3),
-        lmax_struct=int(lmax_struct),
-        k=k,
-        lattice=lattice,
-        k_parallel=k_parallel,
-        real_shells=int(max_shells),
-        reciprocal_shells=int(max_shells),
-        shell_tolerance=float(shell_tolerance),
-        max_shells=int(max_shells),
-    )
-
-
-def _select_one_shell_count(
-    *,
-    eta: float,
-    offsets: Array,
-    lmax_struct: int,
-    k: complex,
-    lattice: RectangularLattice2D,
-    k_parallel: Array,
-    shell_tolerance: float,
-    max_shells: int,
-    reference: Array,
-    which: str,
-    fixed_other: int,
-) -> int:
-    """Choose one fixed shell count by comparison to a max-shell probe."""
-    which_s = str(which)
-    if which_s not in {"real", "reciprocal"}:
-        raise ValueError(f"unknown shell selector {which!r}")
-    tol = float(shell_tolerance)
-    for count in range(0, int(max_shells) + 1):
-        real_count = count if which_s == "real" else int(fixed_other)
-        recip_count = count if which_s == "reciprocal" else int(fixed_other)
-        vec = _eta_probe_vector(
-            eta=float(eta),
-            offsets=np.asarray(offsets, dtype=float).reshape(-1, 3),
-            lmax_struct=int(lmax_struct),
-            k=k,
-            lattice=lattice,
-            k_parallel=k_parallel,
-            real_shells=int(real_count),
-            reciprocal_shells=int(recip_count),
-            shell_tolerance=tol,
-            max_shells=int(max_shells),
-        )
-        if vec is None:
-            continue
-        if _eta_probe_relative_difference(vec, reference) <= tol:
-            return int(count)
-    return int(max_shells)
-
-
-@lru_cache(maxsize=_EWALD_POLICY_CACHE_SIZE)
-def _resolve_ewald_shell_counts_from_offsets_cached(
-    *,
-    lattice: RectangularLattice2D,
-    k: complex,
-    k_parallel: tuple[float, float],
-    offsets_key: tuple[tuple[float, float, float], ...],
-    lmax: int,
-    eta: float,
-    shell_tolerance: float,
-    max_shells: int,
-    real_shells: int | None,
-    reciprocal_shells: int | None,
-) -> EwaldShellCounts:
-    """Resolve fixed shell counts for one compact deterministic probe set."""
-    if real_shells is not None and reciprocal_shells is not None:
-        return EwaldShellCounts(
-            real_shells=max(0, int(real_shells)),
-            reciprocal_shells=max(0, int(reciprocal_shells)),
-            selected_by="explicit",
-        )
-    max_count = int(max_shells)
-    if not offsets_key:
-        return EwaldShellCounts(
-            real_shells=max(0, int(real_shells)) if real_shells is not None else max_count,
-            reciprocal_shells=(
-                max(0, int(reciprocal_shells)) if reciprocal_shells is not None else max_count
-            ),
-            selected_by="max_shells_fallback",
-        )
-    # Near-self singular fields can dominate an offset's norm and conceal
-    # missing image tails. Include the regular self block, and qualify every
-    # requested structural degree rather than reusing eta's low-order probe.
-    offsets = np.vstack((np.asarray(offsets_key, dtype=float).reshape(-1, 3), np.zeros((1, 3))))
-    kp = np.asarray(k_parallel, dtype=float)
-    lmax_probe = max(1, int(lmax))
-    reference = _reference_shell_probe_vector(
-        eta=float(eta),
-        offsets=offsets,
-        lmax_struct=lmax_probe,
-        k=k,
-        lattice=lattice,
-        k_parallel=kp,
-        shell_tolerance=float(shell_tolerance),
-        max_shells=max_count,
-    )
-    if reference is None:
-        raise PeriodicEwaldConvergenceError(
-            "Periodic Ewald max-shell reference was non-finite for fixed shell "
-            f"resolution (eta={float(eta):.6g}, max_shells={max_count}, "
-            f"shell_tolerance={float(shell_tolerance):.3e}). "
-            "Increase `max_shells` or validate an explicit eta/shell split "
-            "before using an accelerated evaluator."
-        )
-    real_count = (
-        max(0, int(real_shells))
-        if real_shells is not None
-        else _select_one_shell_count(
-            eta=float(eta),
-            offsets=offsets,
-            lmax_struct=lmax_probe,
-            k=k,
-            lattice=lattice,
-            k_parallel=kp,
-            shell_tolerance=float(shell_tolerance),
-            max_shells=max_count,
-            reference=reference,
-            which="real",
-            fixed_other=(
-                max_count if reciprocal_shells is None else max(0, int(reciprocal_shells))
-            ),
-        )
-    )
-    reciprocal_count = (
-        max(0, int(reciprocal_shells))
-        if reciprocal_shells is not None
-        else _select_one_shell_count(
-            eta=float(eta),
-            offsets=offsets,
-            lmax_struct=lmax_probe,
-            k=k,
-            lattice=lattice,
-            k_parallel=kp,
-            shell_tolerance=float(shell_tolerance),
-            max_shells=max_count,
-            reference=reference,
-            which="reciprocal",
-            fixed_other=max_count if real_shells is None else max(0, int(real_shells)),
-        )
-    )
-    return EwaldShellCounts(
-        real_shells=int(real_count),
-        reciprocal_shells=int(reciprocal_count),
-        selected_by="probe",
-    )
-
-
-def resolve_ewald_shell_counts(
-    *,
-    periodic,
-    k: complex,
-    k_parallel: Array,
-    positions: Array,
-    lmax: int,
-    eta: float | None = None,
-    max_vertical_offset: float | None = None,
-) -> EwaldShellCounts:
-    """Resolve fixed shell counts for accelerated non-adaptive evaluators.
-
-    The expensive max-shell comparison is memoized from the same compact
-    representative offsets used by eta selection. This lets a prepared
-    periodic operator and subsequent postprocessing share the numerical-policy
-    decision without sharing any large Ewald or device workspace.
-    """
-    options = periodic.options
-    explicit_real = options.real_shells is not None
-    explicit_recip = options.reciprocal_shells is not None
-    if explicit_real and explicit_recip:
-        return EwaldShellCounts(
-            real_shells=max(0, int(options.real_shells)),
-            reciprocal_shells=max(0, int(options.reciprocal_shells)),
-            selected_by="explicit",
-        )
-
-    probe_vertical_limit = max_vertical_offset
-    if probe_vertical_limit is None and options.method == "rayleigh":
-        probe_vertical_limit = (
-            float(options.rayleigh_z_cut)
-            if options.rayleigh_z_cut is not None
-            else 2.0 * math.pi / complex(k).real
-        )
-    kp = np.asarray(k_parallel, dtype=float).reshape(2)
-    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    eta_f = float(
-        eta
-        if eta is not None
-        else resolve_ewald_eta(
-            periodic=periodic,
-            k=k,
-            k_parallel=kp,
-            positions=pos,
-            lmax=int(lmax),
-            max_vertical_offset=probe_vertical_limit,
-        )
-    )
-    offsets = _representative_ewald_eta_offsets(
-        positions=pos,
-        lattice=periodic.lattice,
-        k=k,
-        max_vertical_offset=probe_vertical_limit,
-    )
-    return _resolve_ewald_shell_counts_from_offsets_cached(
-        lattice=periodic.lattice,
-        k=k,
-        k_parallel=(float(kp[0]), float(kp[1])),
-        offsets_key=_probe_offsets_key(offsets),
-        lmax=int(lmax),
-        eta=float(eta_f),
-        shell_tolerance=float(options.shell_tolerance),
-        max_shells=int(options.max_shells),
-        real_shells=None if options.real_shells is None else int(options.real_shells),
-        reciprocal_shells=None
-        if options.reciprocal_shells is None
-        else int(options.reciprocal_shells),
     )
 
 
@@ -1371,89 +823,50 @@ def ewald_structural_sums_2d(
     return np.asarray(sums, dtype=out_dtype)
 
 
-def ewald_structural_sums_2d_batch(
-    *,
-    lmax_struct: int,
-    structural_order: int | None = None,
-    k: complex,
-    destinations: Array,
-    source: Array,
-    lattice: RectangularLattice2D,
-    k_parallel: Array,
-    eta: float,
-    real_shells: int | None,
-    reciprocal_shells: int | None,
-    shell_tolerance: float = 1.0e-10,
-    max_shells: int = 32,
-    dtype: npt.DTypeLike = np.complex128,
-    workspace: EwaldShellWorkspace | None = None,
-) -> Array:
-    """Evaluate batched pyceles-normalized scalar structural sums.
+@dataclass(frozen=True)
+class _PairShells:
+    """Prepared pair batch, with shell increments in canonical cell coordinates."""
 
-    This helper owns the vectorized CPU reference implementation used by
-    periodic in-slab near-field evaluation. Keeping it in ``core.periodic``
-    makes the same structural-sum contract available to future accelerated
-    backends without tying it to one postprocessing module.
+    shape: tuple[int, int, int]
+    reciprocal: Callable[[int], Array]
+    real: Callable[[int], Array]
+    bloch_phase: Array | None
 
-    ``lmax_struct`` is the historical *capacity* parameter: without an
-    override the table extends through scalar degree ``2*lmax_struct``.
-    ``structural_order`` may select any smaller exact maximum degree.  This is
-    useful for point-local ``l=1`` projection, whose Wigner-3j triangle rule
-    only requires ``p <= lmax_source + 1`` and can therefore end at an odd
-    degree.  The override changes neither normalization nor retained entries.
+    def combine(self, real: Array, reciprocal: Array) -> Array:
+        total = reciprocal + real
+        if self.bloch_phase is not None:
+            total *= self.bloch_phase[:, None, None]
+        if not np.all(np.isfinite(total)):
+            raise FloatingPointError(
+                "Periodic Ewald structural sum produced non-finite coefficients"
+            )
+        return cast(Array, total)
+
+
+def _prepare_pair_shells(
+    *, relative: Array, same_plane: Array, order: int, workspace: EwaldShellWorkspace
+) -> _PairShells:
+    """Share actual shell evaluation between fixed/adaptive sums and preflight.
+
+    ``relative`` is source minus destination. The reciprocal routing mask must
+    be computed from the original endpoints, before translating/canonicalizing
+    the pairs. The real-space formula retains the actual separation.
     """
-    out_dtype = np.dtype(dtype)
-    dest = np.asarray(destinations, dtype=float).reshape(-1, 3)
-    source_arr = np.asarray(source, dtype=float).reshape(3)
-    n_points = int(dest.shape[0])
-    maximum_order = 2 * int(lmax_struct)
-    if maximum_order < 0:
-        raise ValueError(f"`lmax_struct` must be >= 0. Got {lmax_struct!r}.")
-    order = maximum_order if structural_order is None else int(structural_order)
-    if order < 0 or order > maximum_order:
-        raise ValueError(
-            "`structural_order` must lie between 0 and 2*lmax_struct. "
-            f"Got structural_order={structural_order!r}, lmax_struct={lmax_struct!r}."
-        )
+    ws = workspace
+    k, lattice, eta = ws.k, ws.lattice, ws.eta
+    c = np.array(relative, dtype=float, copy=True).reshape(-1, 3)
+    same_plane_points = np.asarray(same_plane, dtype=bool).reshape(-1)
+    if len(c) != len(same_plane_points):
+        raise ValueError("Same-plane mask must match the Ewald pair batch")
+    shape = (len(c), order + 1, 2 * order + 1)
     offset = order
-    sums = np.zeros((n_points, order + 1, 2 * order + 1), dtype=np.complex128)
-    if n_points == 0:
-        return np.asarray(sums, dtype=out_dtype)
-    ws = _ensure_workspace(
-        workspace=workspace,
-        k=k,
-        k_parallel=k_parallel,
-        lattice=lattice,
-        eta=float(eta),
-    )
-    c = source_arr[None, :] - dest
     c[:, :2], lattice_shift_xy = _canonicalize_lateral_displacements(c[:, :2], lattice)
-    kp = np.asarray(k_parallel, dtype=float).reshape(2)
-    bloch_phase = None
-    if np.any(kp != 0.0):
-        bloch_phase = np.exp(-1j * (lattice_shift_xy @ kp))
-    cxy = np.asarray(c[:, :2], dtype=float)
-    cz = np.asarray(c[:, 2], dtype=float)
-    coordinate_scale = float(
-        max(abs(float(source_arr[2])), np.max(np.abs(dest[:, 2]), initial=0.0))
-    )
-    same_plane_atol = same_plane_z_tolerance(complex(k), coordinate_scale=coordinate_scale)
-    same_plane_points = np.abs(cz) <= same_plane_atol
-    exact_same_plane_points = cz == 0.0
-    # Only reciprocal recurrence routing uses the roundoff-scale plane window.
-    # Real-space evaluation retains the actual separation and bulk singularity.
-    cz = np.where(same_plane_points, 0.0, cz)
-
-    reciprocal_sums = np.zeros_like(sums)
-    max_same_n = max(0, order // 2)
-    min_recip_shell = ws.minimum_reciprocal_shell_for_propagating_orders(rayleigh_margin=1.0e-12)
-    reciprocal_control = make_lattice_shell_control(
-        shells=reciprocal_shells,
-        max_shells=int(max_shells),
-        shell_tolerance=float(shell_tolerance),
-        name="reciprocal_shells",
-        min_converged_shell=min_recip_shell,
-    )
+    kp = np.asarray(ws.k_parallel, dtype=float).reshape(2)
+    bloch_phase = np.exp(-1j * (lattice_shift_xy @ kp)) if np.any(kp != 0.0) else None
+    cxy = c[:, :2]
+    exact_same_plane_points = c[:, 2] == 0.0
+    cz = np.where(same_plane_points, 0.0, c[:, 2])
+    max_same_n = order // 2
 
     def reciprocal_increment(shell: int) -> Array:
         shell_data = ws.reciprocal_shell(shell)
@@ -1462,50 +875,19 @@ def ewald_structural_sums_2d_batch(
         phi = shell_data.phi
         gamma = shell_data.gamma
         phase_all = np.exp(-1j * (cxy @ kgt.T))
-        exp_m_phi = {m: np.exp(1j * m * phi) for m in range(-order, order + 1)}
-        inc = np.zeros_like(sums)
+        inc = np.zeros(shape, dtype=np.complex128)
 
         same_mask = same_plane_points
         if np.any(same_mask):
             phase = phase_all[same_mask]
-            gamma_fun = ws.upper_gamma(shell, max_same_n)
-            for degree in range(order + 1):
-                for m in range(-degree, degree + 1):
-                    if (degree - abs(m)) % 2:
-                        continue
-                    wave_number = complex(k)
-                    base_log = (
-                        log_spherical_factorial_root(degree, m)
-                        - math.log(lattice.area)
-                        - (degree + 1) * math.log(abs(wave_number))
-                        - degree * math.log(2.0)
-                    )
-                    base_phase = complex(_unit_phase(wave_number) ** (-(degree + 1)))
-                    n_vals = np.arange((degree - abs(m)) // 2 + 1, dtype=np.int64)
-                    inner = np.zeros_like(gamma, dtype=np.complex128)
-                    for n in n_vals:
-                        log_weight = base_log - (
-                            log_factorial(n)
-                            + log_factorial((degree + m) // 2 - n)
-                            + log_factorial((degree - m) // 2 - n)
-                        )
-                        q = 2 * int(n) - 1
-                        p = degree - 2 * int(n)
-                        log_abs = log_weight + _log_abs(gamma_fun[:, int(n)])
-                        log_abs += q * _log_abs(gamma) + _log_abs_power(rho, p)
-                        inner += (
-                            base_phase
-                            * np.exp(log_abs)
-                            * _unit_phase(gamma_fun[:, int(n)])
-                            * _unit_phase(gamma) ** q
-                        )
-                    vec = exp_m_phi[m] * inner
-                    inc[same_mask, degree, m + offset] += (
-                        structural_sum_m_normalization(m) * (1j) ** m * (phase @ vec)
-                    )
+            for degree, m, vec in ws.same_plane_coefficients(shell, order):
+                inc[same_mask, degree, m + offset] += (
+                    structural_sum_m_normalization(m) * (1j) ** m * (phase @ vec)
+                )
 
         shifted_mask = ~same_mask
         if np.any(shifted_mask):
+            exp_m_phi = {m: np.exp(1j * m * phi) for m in range(-order, order + 1)}
             phase = phase_all[shifted_mask]
             cz_shifted = np.asarray(cz[shifted_mask], dtype=float)
             delta_full = shifted_delta_sequence_batched(
@@ -1521,6 +903,17 @@ def ewald_structural_sums_2d_batch(
             )
             wave_number = complex(k)
             gamma_over_k = gamma / wave_number
+            z = -wave_number * cz_shifted[:, None]
+            rho_over_k = rho[None, :] / wave_number
+            z_unit = _unit_phase(z)
+            rho_unit = _unit_phase(rho_over_k)
+            # These arguments do not depend on degree or azimuthal order.
+            # Prepare their powers once per shell, rather than in every term.
+            z_logs = [_log_abs_power(z, q) for q in range(order + 1)]
+            rho_logs = [_log_abs_power(rho_over_k, p) for p in range(order + 1)]
+            z_phases = [z_unit**q for q in range(order + 1)]
+            rho_phases = [rho_unit**p for p in range(order + 1)]
+            gamma_powers = [gamma_over_k[None, :] ** (2 * n - 1) for n in range(order + 1)]
             for degree in range(order + 1):
                 for m in range(-degree, degree + 1):
                     base_log = (
@@ -1555,23 +948,13 @@ def ewald_structural_sums_2d_batch(
                             )
                             q = 2 * int(n) - int(s)
                             p = degree - int(s)
-                            z = -wave_number * cz_shifted[:, None]
-                            rho_over_k = rho[None, :] / wave_number
                             terms += (
                                 base_phase
-                                * np.exp(
-                                    log_weight
-                                    + _log_abs_power(z, q)
-                                    + _log_abs_power(rho_over_k, p)
-                                )
-                                * _unit_phase(z) ** q
-                                * _unit_phase(rho_over_k) ** p
+                                * np.exp(log_weight + z_logs[q] + rho_logs[p])
+                                * z_phases[q]
+                                * rho_phases[p]
                             )
-                        acc += (
-                            gamma_over_k[None, :] ** (2 * int(n) - 1)
-                            * delta_full[:, :, int(n)]
-                            * terms
-                        )
+                        acc += gamma_powers[int(n)] * delta_full[:, :, int(n)] * terms
                     vec = exp_m_phi[m][None, :] * acc
                     vals = (
                         structural_sum_m_normalization(m)
@@ -1590,35 +973,11 @@ def ewald_structural_sums_2d_batch(
             )
         return inc
 
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
-        reciprocal_sums = np.asarray(
-            accumulate_lattice_shell_series(
-                control=reciprocal_control,
-                name="reciprocal_shells",
-                zero=np.zeros_like(sums),
-                evaluate_shell=reciprocal_increment,
-            ),
-            dtype=np.complex128,
-        )
-    if not np.all(np.isfinite(reciprocal_sums)):
-        raise FloatingPointError(
-            "Periodic Ewald reciprocal accumulation produced non-finite structural "
-            f"coefficients at order={order}."
-        )
-
-    real_sums = np.zeros_like(sums)
-    real_control = make_lattice_shell_control(
-        shells=real_shells,
-        max_shells=int(max_shells),
-        shell_tolerance=float(shell_tolerance),
-        name="real_shells",
-    )
-
     def real_increment(shell: int) -> Array:
         shell_data = ws.real_shell(shell)
         shifted = -(shell_data.shifts[None, :, :] + c[:, None, :])
         radii = np.linalg.norm(shifted, axis=2)
-        inc = np.zeros_like(sums)
+        inc = np.zeros(shape, dtype=np.complex128)
         mask = radii > 0.0
         if np.any(mask):
             point_idx, shell_idx = np.nonzero(mask)
@@ -1659,31 +1018,114 @@ def ewald_structural_sums_2d_batch(
             )
         return inc
 
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
-        real_sums = np.asarray(
+    return _PairShells(shape, reciprocal_increment, real_increment, bloch_phase)
+
+
+def ewald_structural_sums_2d_batch(
+    *,
+    lmax_struct: int,
+    structural_order: int | None = None,
+    k: complex,
+    destinations: Array,
+    source: Array,
+    lattice: RectangularLattice2D,
+    k_parallel: Array,
+    eta: float,
+    real_shells: int | None,
+    reciprocal_shells: int | None,
+    shell_tolerance: float = 1.0e-10,
+    max_shells: int = 32,
+    dtype: npt.DTypeLike = np.complex128,
+    workspace: EwaldShellWorkspace | None = None,
+    _observe_shell: Callable[[str, int, Array], None] | None = None,
+) -> Array:
+    """Evaluate batched pyceles-normalized scalar structural sums.
+
+    This helper owns the vectorized CPU reference implementation used by
+    periodic in-slab near-field evaluation. Keeping it in ``core.periodic``
+    makes the same structural-sum contract available to future accelerated
+    backends without tying it to one postprocessing module.
+
+    ``lmax_struct`` is the historical *capacity* parameter: without an
+    override the table extends through scalar degree ``2*lmax_struct``.
+    ``structural_order`` may select any smaller exact maximum degree.  This is
+    useful for point-local ``l=1`` projection, whose Wigner-3j triangle rule
+    only requires ``p <= lmax_source + 1`` and can therefore end at an odd
+    degree.  The override changes neither normalization nor retained entries.
+
+    The private setup observer sees each shell increment before accumulation
+    and Bloch phase restoration. It must not modify the array.
+    """
+    out_dtype = np.dtype(dtype)
+    dest = np.asarray(destinations, dtype=float).reshape(-1, 3)
+    source_arr = np.asarray(source, dtype=float).reshape(3)
+    n_points = int(dest.shape[0])
+    maximum_order = 2 * int(lmax_struct)
+    if maximum_order < 0:
+        raise ValueError(f"`lmax_struct` must be >= 0. Got {lmax_struct!r}.")
+    order = maximum_order if structural_order is None else int(structural_order)
+    if order < 0 or order > maximum_order:
+        raise ValueError(
+            "`structural_order` must lie between 0 and 2*lmax_struct. "
+            f"Got structural_order={structural_order!r}, lmax_struct={lmax_struct!r}."
+        )
+    if n_points == 0:
+        return np.zeros((0, order + 1, 2 * order + 1), dtype=out_dtype)
+    ws = _ensure_workspace(
+        workspace=workspace,
+        k=k,
+        k_parallel=k_parallel,
+        lattice=lattice,
+        eta=float(eta),
+    )
+    prepared = _prepare_pair_shells(
+        relative=source_arr[None, :] - dest,
+        same_plane=same_plane_z_mask(complex(k), source_arr[2], dest[:, 2]),
+        order=order,
+        workspace=ws,
+    )
+
+    def accumulate(
+        kind: str, evaluate: Callable[[int], Array], count: int | None, minimum: int = 0
+    ) -> Array:
+        control = make_lattice_shell_control(
+            shells=count,
+            max_shells=int(max_shells),
+            shell_tolerance=float(shell_tolerance),
+            name=f"{kind}_shells",
+            min_converged_shell=minimum,
+        )
+
+        def observe(shell: int) -> Array:
+            inc = evaluate(shell)
+            if _observe_shell is not None:
+                _observe_shell(kind, shell, inc)
+            return inc
+
+        total = np.asarray(
             accumulate_lattice_shell_series(
-                control=real_control,
-                name="real_shells",
-                zero=np.zeros_like(sums),
-                evaluate_shell=real_increment,
+                control=control,
+                name=f"{kind}_shells",
+                zero=np.zeros(prepared.shape, dtype=np.complex128),
+                evaluate_shell=observe if _observe_shell is not None else evaluate,
             ),
             dtype=np.complex128,
         )
+        if not np.all(np.isfinite(total)):
+            raise FloatingPointError(
+                f"Periodic Ewald {kind} accumulation produced non-finite structural coefficients at order={order}."
+            )
+        return total
 
-    if not np.all(np.isfinite(real_sums)):
-        raise FloatingPointError(
-            "Periodic Ewald real-space accumulation produced non-finite structural "
-            f"coefficients at order={order}."
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+        reciprocal = accumulate(
+            "reciprocal",
+            prepared.reciprocal,
+            reciprocal_shells,
+            ws.minimum_reciprocal_shell_for_propagating_orders(rayleigh_margin=1e-12),
         )
-
-    sums = reciprocal_sums + real_sums
-    if bloch_phase is not None:
-        sums *= bloch_phase[:, None, None]
-    if not np.all(np.isfinite(sums)):
-        raise FloatingPointError(
-            f"Periodic Ewald structural sum produced non-finite coefficients at order={order}."
-        )
-    return np.asarray(sums, dtype=out_dtype)
+        real = accumulate("real", prepared.real, real_shells)
+    return np.asarray(prepared.combine(real, reciprocal), dtype=out_dtype)
 
 
 def periodic_ewald_block(
@@ -1924,7 +1366,6 @@ def apply_periodic_ewald_sum(
 
 
 __all__ = [
-    "EwaldShellCounts",
     "EwaldShellWorkspace",
     "PeriodicEwaldConvergenceError",
     "apply_periodic_ewald_sum",
@@ -1934,6 +1375,4 @@ __all__ = [
     "ewald_structural_sums_2d",
     "ewald_structural_sums_2d_batch",
     "periodic_ewald_block",
-    "resolve_ewald_eta",
-    "resolve_ewald_shell_counts",
 ]

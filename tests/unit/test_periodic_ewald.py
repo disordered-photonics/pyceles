@@ -22,9 +22,8 @@ from pyceles.core.periodic.ewald import (
     ewald_structural_constant_2d,
     ewald_structural_sums_2d,
     ewald_structural_sums_2d_batch,
-    resolve_ewald_eta,
-    select_ewald_eta,
 )
+from pyceles.core.periodic.ewald_policy import resolve_ewald_plan
 from pyceles.core.periodic.scalar import (
     real_integral_sequence,
     same_plane_z_tolerance,
@@ -51,35 +50,42 @@ def _lattice() -> pcl.RectangularLattice2D:
     return pcl.RectangularLattice2D(ax=430.0, ay=470.0)
 
 
+@pytest.mark.reference
+def test_conditioned_split_matches_independent_near_pair_reference() -> None:
+    # Differentiated scalar Green function, evaluated with mpmath at 55 digits
+    # and windows (4, 13). The smaller split suffers real/reciprocal cancellation.
+    source = np.array([959.4265747140721, 78.18158065806279, 2990.03163455746])
+    destination = np.array([[839.6095316169353, -161.78132123932164, 2792.0534656338614]])
+    sums = ewald_structural_sums_2d_batch(
+        lmax_struct=3,
+        k=2 * np.pi / 550,
+        destinations=destination,
+        source=source,
+        lattice=pcl.RectangularLattice2D(3000, 3000),
+        k_parallel=np.zeros(2),
+        eta=0.002363271801207355,
+        real_shells=3,
+        reciprocal_shells=13,
+    )[0]
+    actual = np.array([sums[0, 6], sums[3, 7], sums[6, 10], sums[6, 0]])
+    expected = np.array(
+        [
+            -0.12048413549997963 + 0.09880023113917118j,
+            -0.12944163671979153 - 0.08309561416300376j,
+            -1.8740176137739717 + 0.5049364276869072j,
+            -0.0734600808469178 - 0.6672605491677056j,
+        ]
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-11, atol=1e-12)
+
+
 def test_fixed_shell_ewald_is_quasiperiodic_across_lateral_seam() -> None:
     """Fixed Ewald shells must be independent of the chosen cell representative."""
     lattice = pcl.RectangularLattice2D(ax=3909.790257352941, ay=3909.790257352941)
     k = 2.0 * np.pi / (550.0 / 1.36)
     k_parallel = np.asarray([4.0e-4, -2.0e-4], dtype=float)
     positions = np.asarray([[0.0, 0.0, 0.0], [-3600.0, -67.0, -168.0]], dtype=float)
-    periodic = pcl.PeriodicSpec(
-        lattice=lattice,
-        options=pcl.PeriodicOptions(
-            method="ewald",
-            shell_tolerance=1.0e-7,
-            max_shells=64,
-        ),
-    )
-    eta = resolve_ewald_eta(
-        periodic=periodic,
-        k=k,
-        k_parallel=k_parallel,
-        positions=positions,
-        lmax=1,
-    )
-    counts = ewald_module.resolve_ewald_shell_counts(
-        periodic=periodic,
-        k=k,
-        k_parallel=k_parallel,
-        positions=positions,
-        lmax=1,
-        eta=eta,
-    )
+    eta = 1.8133492941951595e-3
     raw = positions[1] - positions[0]
     periods = np.asarray([lattice.ax, lattice.ay], dtype=float)
     shift = np.rint(raw[:2] / periods)
@@ -97,8 +103,8 @@ def test_fixed_shell_ewald_is_quasiperiodic_across_lateral_seam() -> None:
             lattice=lattice,
             k_parallel=k_parallel,
             eta=eta,
-            real_shells=counts.real_shells,
-            reciprocal_shells=counts.reciprocal_shells,
+            real_shells=4,
+            reciprocal_shells=12,
             shell_tolerance=1.0e-7,
             max_shells=64,
             workspace=workspace,
@@ -240,15 +246,6 @@ def test_self_correction_uses_half_integer_origin_term() -> None:
     expected = upper_incomplete_gamma_int_or_halfint(-0.5, x) / (4.0 * np.pi)
 
     assert _self_correction(k, eta) == pytest.approx(expected, rel=1e-15, abs=1e-15)
-
-
-def test_eta_probe_relative_difference_scales_large_finite_rows() -> None:
-    """Finite large probe values must not become an inf/inf comparison."""
-    lhs = np.full((1, 32), complex(1.0e308, 1.0e308), dtype=np.complex128)
-    rhs = np.full((1, 32), complex(5.0e307, 5.0e307), dtype=np.complex128)
-    with np.errstate(over="raise", invalid="raise"):
-        relative_difference = ewald_module._eta_probe_relative_difference(lhs, rhs)
-    assert relative_difference == pytest.approx(0.5, rel=1.0e-14)
 
 
 @pytest.mark.reference
@@ -763,35 +760,23 @@ def test_fixed_shell_counts_ignore_adaptive_limits() -> None:
     assert a == pytest.approx(b, rel=1e-14, abs=1e-14)
 
 
-def test_automatic_eta_raises_unstable_large_cell_split() -> None:
+def test_automatic_ewald_plan_selects_larger_split_for_large_cell() -> None:
     k = 2.0 * np.pi / 550.0
     lattice = pcl.RectangularLattice2D(ax=3600.0, ay=3600.0)
-    positions = np.asarray(
-        [
-            [0.0, 0.0, 0.0],
-            [100.0, 0.0, 10.0],
-        ],
-        dtype=float,
-    )
-
-    eta = select_ewald_eta(
-        lattice=lattice,
+    positions = np.asarray([[0.0, 0.0, 0.0], [100.0, 0.0, 10.0]])
+    plan = resolve_ewald_plan(
+        periodic=pcl.PeriodicSpec(lattice, pcl.PeriodicOptions(max_shells=48)),
         k=k,
-        k_parallel=np.zeros(2, dtype=float),
+        k_parallel=np.zeros(2),
         positions=positions,
-        lmax=3,
-        real_shells=12,
-        reciprocal_shells=12,
+        structural_order=6,
     )
+    assert plan.eta > 2.0 * default_ewald_eta(lattice)
+    assert max(plan.shells) <= 48
 
-    assert eta > 2.0 * default_ewald_eta(lattice)
-    assert eta <= 0.35 * k * (1.0 + 1.0e-12)
 
-
-def test_oblique_eta_selection_uses_adaptive_shell_tolerance() -> None:
-    """Oblique Bloch phases must not be rejected by a hidden low-shell probe."""
-
-    lattice = pcl.RectangularLattice2D(ax=3544.8765, ay=3544.8765)
+def test_oblique_ewald_plan_uses_actual_exact_band() -> None:
+    lattice = pcl.RectangularLattice2D(ax=1500.0, ay=1500.0)
     k = 2.0 * np.pi / 366.6666666666667
     source = pcl.PlaneWave(
         wavelength=550.0,
@@ -801,93 +786,54 @@ def test_oblique_eta_selection_uses_adaptive_shell_tolerance() -> None:
         azimuthal_angle=0.0,
     )
     periodic = pcl.PeriodicSpec(
-        lattice=lattice,
-        options=pcl.PeriodicOptions(
+        lattice,
+        pcl.PeriodicOptions(
             method="rayleigh",
             shell_tolerance=1.0e-8,
-            max_shells=64,
+            max_shells=32,
         ),
     )
-    # These offsets reproduce the near-plane and clipped far-z probes of the
-    # 10-um production crop without loading its large geometry file.
     positions = np.asarray(
         [
             [0.0, 0.0, 0.0],
-            [-201.856832, 521.510926, 0.0019],
-            [1644.7113, -981.1352, 35_000.0],
-        ],
-        dtype=float,
+            [-200.0, 300.0, 0.0019],
+            [600.0, -400.0, 35_000.0],
+        ]
     )
-
-    eta = resolve_ewald_eta(
+    plan = resolve_ewald_plan(
         periodic=periodic,
         k=k,
         k_parallel=plane_wave_k_parallel(source),
         positions=positions,
-        lmax=4,
+        structural_order=4,
         max_vertical_offset=366.6666667,
     )
-
-    assert eta == pytest.approx(4.0 * default_ewald_eta(lattice), rel=0.0, abs=1.0e-15)
-
-
-def test_rayleigh_eta_preflight_is_limited_to_the_exact_near_band() -> None:
-    k = 2.0 * np.pi / 366.6666666666667
-    lattice = pcl.RectangularLattice2D(ax=3544.8765, ay=3544.8765)
-    options = pcl.PeriodicOptions(
-        method="rayleigh",
-        rayleigh_z_cut=400.0,
-        shell_tolerance=1.0e-8,
-        max_shells=64,
-    )
-    periodic = pcl.PeriodicSpec(lattice=lattice, options=options)
-    near_positions = np.asarray([[0.0, 0.0, 0.0], [-300.0, 250.0, 400.0]], dtype=float)
-    tall_positions = np.asarray([[0.0, 0.0, 0.0], [-300.0, 250.0, 35_000.0]], dtype=float)
-
-    near_eta = resolve_ewald_eta(
-        periodic=periodic,
-        k=k,
-        k_parallel=np.zeros(2),
-        positions=near_positions,
-        lmax=2,
-    )
-    tall_eta = resolve_ewald_eta(
-        periodic=periodic,
-        k=k,
-        k_parallel=np.zeros(2),
-        positions=tall_positions,
-        lmax=2,
-    )
-
-    assert tall_eta == pytest.approx(near_eta, rel=0.0, abs=0.0)
-    assert tall_eta > 2.0 * default_ewald_eta(lattice)
+    assert plan.eta > default_ewald_eta(lattice)
+    assert max(plan.shells) <= 32
 
 
-def test_automatic_ewald_eta_accepts_stable_tall_cell_after_large_height_fix() -> None:
+def test_automatic_ewald_plan_accepts_tall_cell() -> None:
     k = 2.0 * np.pi / 366.6666666666667
     lattice = pcl.RectangularLattice2D(ax=3544.8765, ay=3544.8765)
     periodic = pcl.PeriodicSpec(
-        lattice=lattice,
-        options=pcl.PeriodicOptions(method="ewald", shell_tolerance=1.0e-8, max_shells=64),
+        lattice,
+        pcl.PeriodicOptions(
+            method="ewald",
+            shell_tolerance=1.0e-8,
+            max_shells=64,
+        ),
     )
-    positions = np.asarray(
-        [[0.0, 0.0, 0.0], [100.0, -80.0, 35_000.0]],
-        dtype=float,
-    )
-
-    eta = resolve_ewald_eta(
+    positions = np.asarray([[0.0, 0.0, 0.0], [100.0, -80.0, 35_000.0]])
+    plan = resolve_ewald_plan(
         periodic=periodic,
         k=k,
         k_parallel=np.zeros(2),
         positions=positions,
-        lmax=2,
+        structural_order=4,
     )
-
-    # The tall offset is valid; the former rejection was caused by an
-    # overflow in the lower-half-plane Faddeeva product rather than by an
-    # unresolved eta split.
-    assert eta > 2.0 * default_ewald_eta(lattice)
-    assert np.isfinite(eta)
+    assert np.isfinite(plan.eta)
+    assert plan.eta > 2.0 * default_ewald_eta(lattice)
+    assert max(plan.shells) <= 64
 
 
 @pytest.mark.reference
@@ -980,119 +926,52 @@ def test_adaptive_shells_raise_on_non_convergence() -> None:
         )
 
 
-def test_resolve_ewald_shell_counts_honors_explicit_options():
-    from pyceles.core.lattice import RectangularLattice2D
-    from pyceles.core.periodic import PeriodicOptions, PeriodicSpec
-    from pyceles.core.periodic.ewald import resolve_ewald_shell_counts
-
-    lattice = RectangularLattice2D(ax=3600.0, ay=3600.0)
-    spec = PeriodicSpec(
-        lattice=lattice,
-        options=PeriodicOptions(real_shells=3, reciprocal_shells=5, max_shells=16),
-    )
-    counts = resolve_ewald_shell_counts(
-        periodic=spec,
-        k=2 * np.pi / 550.0,
-        k_parallel=np.zeros(2),
-        positions=np.asarray([[0.0, 0.0, 0.0], [100.0, 0.0, 200.0]]),
-        lmax=3,
-    )
-    assert counts.real_shells == 3
-    assert counts.reciprocal_shells == 5
-    assert counts.selected_by == "explicit"
-
-
-def test_resolve_ewald_shell_counts_returns_bounded_probe_counts():
-    from pyceles.core.lattice import RectangularLattice2D
-    from pyceles.core.periodic import PeriodicOptions, PeriodicSpec
-    from pyceles.core.periodic.ewald import resolve_ewald_shell_counts
-
-    lattice = RectangularLattice2D(ax=3600.0, ay=3600.0)
-    spec = PeriodicSpec(
-        lattice=lattice, options=PeriodicOptions(max_shells=8, shell_tolerance=1e-8)
-    )
-    positions = np.asarray([[0.0, 0.0, 0.0], [120.0, 0.0, 200.0], [300.0, 50.0, 900.0]])
-    k = 2 * np.pi / 550.0
-    eta = 1.4e-3
-    counts = resolve_ewald_shell_counts(
-        periodic=spec,
-        k=k,
-        k_parallel=np.zeros(2),
-        positions=positions,
-        lmax=3,
-        eta=eta,
-    )
-    assert 0 <= counts.real_shells <= 8
-    assert 0 <= counts.reciprocal_shells <= 8
-    assert counts.selected_by in {
-        "probe",
-        "max_shells_fallback",
-    }
-
-
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
 def test_automatic_ewald_preparation_is_unit_covariant(host: complex) -> None:
-    """Probe geometry, eta, and shell counts describe the same physical cell."""
     points = np.asarray([[0.0, 0.0, 0.0], [0.25, -0.125, 0.03125], [0.5, 0.375, 0.25]])
     q = np.asarray([0.23, -0.17])
     k = 2.0 * np.pi * host
 
-    def prepare(scale: float) -> tuple[np.ndarray, float, ewald_module.EwaldShellCounts]:
+    def prepare(scale: float):
         periodic = pcl.PeriodicSpec(
             pcl.RectangularLattice2D(1.6 * scale, 1.4 * scale),
-            options=pcl.PeriodicOptions(method="ewald", shell_tolerance=1.0e-9, max_shells=12),
+            options=pcl.PeriodicOptions(method="ewald", shell_tolerance=1.0e-9, max_shells=32),
         )
-        offsets = ewald_module._representative_ewald_eta_offsets(
-            positions=points * scale,
-            lattice=periodic.lattice,
-            k=k / scale,
-            max_vertical_offset=0.2 * scale,
-        )
-        eta = resolve_ewald_eta(
+        return resolve_ewald_plan(
             periodic=periodic,
             k=k / scale,
             k_parallel=q / scale,
             positions=points * scale,
-            lmax=2,
+            structural_order=2,
             max_vertical_offset=0.2 * scale,
         )
-        counts = ewald_module.resolve_ewald_shell_counts(
-            periodic=periodic,
-            k=k / scale,
-            k_parallel=q / scale,
-            positions=points * scale,
-            lmax=2,
-            eta=eta,
-            max_vertical_offset=0.2 * scale,
-        )
-        return offsets, eta, counts
 
-    reference_offsets, reference_eta, reference_counts = prepare(1.0)
+    reference = prepare(1.0)
     for scale in (1.0e-9, 1.0e3):
-        offsets, eta, counts = prepare(scale)
-        np.testing.assert_allclose(offsets / scale, reference_offsets, rtol=2.0e-14, atol=2.0e-14)
-        assert eta * scale == pytest.approx(reference_eta, rel=2.0e-14, abs=0.0)
-        assert counts == reference_counts
+        plan = prepare(scale)
+        assert plan.eta * scale == pytest.approx(reference.eta, rel=2.0e-14, abs=0.0)
+        assert plan.shells == reference.shells
 
 
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
 def test_fixed_shell_selection_resolves_high_order_self_images(host):
     lattice = pcl.RectangularLattice2D(1.6, 1.4)
+    # Use a conditioned explicit split; this test targets full-order shell
+    # resolution, not the numerical viability of the canonical eta.
+    eta = 2.3
     periodic = pcl.PeriodicSpec(
-        lattice, options=pcl.PeriodicOptions(shell_tolerance=1e-10, max_shells=16)
+        lattice, options=pcl.PeriodicOptions(eta=eta, shell_tolerance=1e-10, max_shells=32)
     )
     q, points, k = np.array([0.23, -0.17]), np.zeros((1, 3)), 2 * np.pi * host
-    eta = ewald_module.default_ewald_eta(lattice)
-    counts = ewald_module.resolve_ewald_shell_counts(
+    plan = resolve_ewald_plan(
         periodic=periodic,
         k=k,
         k_parallel=q,
         positions=points,
-        lmax=5,
-        eta=eta,
+        structural_order=10,
         max_vertical_offset=0,
     )
-    assert counts.real_shells < 16 and counts.reciprocal_shells < 16
+    assert plan.eta == eta
     common = dict(
         lmax_struct=5,
         k=k,
@@ -1103,69 +982,14 @@ def test_fixed_shell_selection_resolves_high_order_self_images(host):
         eta=eta,
     )
     actual = ewald_structural_sums_2d_batch(
-        **common, real_shells=counts.real_shells, reciprocal_shells=counts.reciprocal_shells
+        **common, real_shells=plan.real_shells, reciprocal_shells=plan.reciprocal_shells
     )
-    reference = ewald_structural_sums_2d_batch(**common, real_shells=16, reciprocal_shells=16)
+    reference = ewald_structural_sums_2d_batch(**common, real_shells=32, reciprocal_shells=32)
     for sums in (actual, reference):
         ewald_module._add_self_correction_to_batched_sums(
             sums, local_destination_index=0, k=k, eta=eta
         )
     assert np.linalg.norm(actual - reference) < 2e-10 * np.linalg.norm(reference)
-
-
-def test_shell_count_fallback_uses_configured_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A degenerate probe must not reintroduce a hidden fixed shell count."""
-
-    from pyceles.core.periodic import PeriodicOptions, PeriodicSpec
-    from pyceles.core.periodic.ewald import resolve_ewald_shell_counts
-
-    lattice = pcl.RectangularLattice2D(ax=3600.0, ay=3600.0)
-    spec = PeriodicSpec(
-        lattice=lattice,
-        options=PeriodicOptions(max_shells=16, shell_tolerance=1.0e-8),
-    )
-    monkeypatch.setattr(
-        ewald_module, "_representative_ewald_eta_offsets", lambda **_: np.empty((0, 3))
-    )
-
-    counts = resolve_ewald_shell_counts(
-        periodic=spec,
-        k=2.0 * np.pi / 550.0,
-        k_parallel=np.zeros(2),
-        positions=np.asarray([[0.0, 0.0, 0.0]]),
-        lmax=2,
-        eta=1.0e-3,
-    )
-
-    assert counts.real_shells == 16
-    assert counts.reciprocal_shells == 16
-    assert counts.selected_by == "max_shells_fallback"
-
-
-def test_shell_count_reference_failure_is_not_silently_accepted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fixed GPU counts must not hide a non-finite max-shell reference."""
-
-    from pyceles.core.periodic import PeriodicOptions, PeriodicSpec
-    from pyceles.core.periodic.ewald import resolve_ewald_shell_counts
-
-    lattice = pcl.RectangularLattice2D(ax=3600.0, ay=3600.0)
-    spec = PeriodicSpec(
-        lattice=lattice,
-        options=PeriodicOptions(max_shells=16, shell_tolerance=1.0e-8),
-    )
-    monkeypatch.setattr(ewald_module, "_reference_shell_probe_vector", lambda **_: None)
-
-    with pytest.raises(ewald_module.PeriodicEwaldConvergenceError, match="max-shell reference"):
-        resolve_ewald_shell_counts(
-            periodic=spec,
-            k=2.0 * np.pi / 550.0,
-            k_parallel=np.zeros(2),
-            positions=np.asarray([[0.0, 0.0, 0.0]]),
-            lmax=2,
-            eta=1.0e-3,
-        )
 
 
 def test_near_coplanar_structural_sum_has_smooth_same_plane_limit() -> None:
@@ -1204,74 +1028,6 @@ def test_near_coplanar_structural_sum_has_smooth_same_plane_limit() -> None:
                 rtol=2e-11,
                 atol=2e-11,
             )
-
-
-def test_ewald_policy_preflights_are_memoized(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Repeated operator/postprocess policy queries should reuse scalar probe results."""
-    ewald_module._select_ewald_eta_from_offsets_cached.cache_clear()
-    ewald_module._resolve_ewald_shell_counts_from_offsets_cached.cache_clear()
-    lattice = pcl.RectangularLattice2D(ax=3600.0, ay=3600.0)
-    periodic = pcl.PeriodicSpec(
-        lattice=lattice,
-        options=pcl.PeriodicOptions(method="rayleigh", shell_tolerance=1.0e-8, max_shells=16),
-    )
-    positions = np.asarray([[0.0, 0.0, 0.0], [130.0, -75.0, 240.0], [90.0, 30.0, 700.0]])
-    k = 2.0 * np.pi / 550.0
-    kp = np.asarray([0.0002, -0.0001])
-
-    eta_calls = 0
-    original_eta_probe = ewald_module._eta_probe_vector
-
-    def counted_eta_probe(**kwargs):
-        nonlocal eta_calls
-        eta_calls += 1
-        return original_eta_probe(**kwargs)
-
-    monkeypatch.setattr(ewald_module, "_eta_probe_vector", counted_eta_probe)
-    eta_first = resolve_ewald_eta(
-        periodic=periodic,
-        k=k,
-        k_parallel=kp,
-        positions=positions,
-        lmax=3,
-        max_vertical_offset=400.0,
-    )
-    first_eta_calls = eta_calls
-    assert first_eta_calls > 0
-    eta_second = resolve_ewald_eta(
-        periodic=periodic,
-        k=k,
-        k_parallel=kp,
-        positions=positions.copy(),
-        lmax=3,
-        max_vertical_offset=400.0,
-    )
-    assert eta_second == eta_first
-    assert eta_calls == first_eta_calls
-
-    # Shell selection uses the same compact offset key and is cached independently.
-    counts_first = ewald_module.resolve_ewald_shell_counts(
-        periodic=periodic,
-        k=k,
-        k_parallel=kp,
-        positions=positions,
-        lmax=3,
-        eta=eta_first,
-        max_vertical_offset=400.0,
-    )
-    calls_after_counts = eta_calls
-    assert calls_after_counts > first_eta_calls
-    counts_second = ewald_module.resolve_ewald_shell_counts(
-        periodic=periodic,
-        k=k,
-        k_parallel=kp,
-        positions=positions.copy(),
-        lmax=3,
-        eta=eta_first,
-        max_vertical_offset=400.0,
-    )
-    assert counts_second == counts_first
-    assert eta_calls == calls_after_counts
 
 
 def test_shifted_reciprocal_plane_factorization_matches_scalar_reference() -> None:

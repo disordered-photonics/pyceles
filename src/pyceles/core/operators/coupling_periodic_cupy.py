@@ -19,15 +19,12 @@ from pyceles._cupy_memory import (
 from pyceles._optional import asnumpy, coerce_array, import_cupy, is_cupy_array
 from pyceles.core.indexing import n_modes
 from pyceles.core.periodic import PeriodicSpec
-from pyceles.core.periodic.ewald import (
-    ewald_self_correction,
-    resolve_ewald_eta,
-    resolve_ewald_shell_counts,
-)
+from pyceles.core.periodic.ewald import ewald_self_correction
 from pyceles.core.periodic.ewald_cupy import (
     CupyEwaldShellWorkspace,
     ewald_structural_sums_2d_fixed_cupy,
 )
+from pyceles.core.periodic.ewald_policy import EwaldPlan, resolve_ewald_plan
 from pyceles.core.periodic.rayleigh import (
     RAYLEIGH_TRANSIENT_WORKSPACE_BYTES,
     RayleighNearCacheEstimate,
@@ -45,7 +42,7 @@ from pyceles.core.periodic.rayleigh_cupy import (
     apply_sparse_near_coupling_cupy,
     scan_far_cupy,
 )
-from pyceles.core.periodic.scalar import structural_sum_m_normalization
+from pyceles.core.periodic.scalar import same_plane_z_mask, structural_sum_m_normalization
 from pyceles.core.periodic.structural import (
     StructuralProjection,
     _single_structural_block,
@@ -146,9 +143,7 @@ class CuPyPeriodicCouplingOperator:
     _ewald_structural_cache_gpu: Any | None = field(default=None, init=False, repr=False)
     _positions_gpu: Any | None = field(default=None, init=False, repr=False)
     _workspace: CupyEwaldShellWorkspace | None = field(default=None, init=False, repr=False)
-    _resolved_ewald_eta: float | None = field(default=None, init=False, repr=False)
-    _resolved_shell_counts: tuple[int, int] | None = field(default=None, init=False, repr=False)
-    _z_coordinate_scale: float | None = field(default=None, init=False, repr=False)
+    _resolved_ewald_plan: EwaldPlan | None = field(default=None, init=False, repr=False)
     _projection_gpu: StructuralProjection | None = field(default=None, init=False, repr=False)
     _block_projection_gpu: StructuralProjection | None = field(default=None, init=False, repr=False)
     _self_correction_gpu: Any | None = field(default=None, init=False, repr=False)
@@ -233,40 +228,21 @@ class CuPyPeriodicCouplingOperator:
             )
         return self._positions_gpu
 
-    def _ewald_eta(self) -> float:
-        eta = self.periodic.options.eta
-        if eta is not None:
-            return float(eta)
-        if self._resolved_ewald_eta is None:
+    def _ewald_plan(self) -> EwaldPlan:
+        """Resolve eta and both shell windows once for this operator."""
+        if self._resolved_ewald_plan is None:
             rayleigh_z_cut = (
                 self._rayleigh_plan().z_cut if self.periodic.options.method == "rayleigh" else None
             )
-            self._resolved_ewald_eta = resolve_ewald_eta(
+            self._resolved_ewald_plan = resolve_ewald_plan(
                 periodic=self.periodic,
                 k=self.k,
-                k_parallel=np.asarray(self.k_parallel, dtype=float).reshape(2),
-                positions=np.asarray(self.positions, dtype=float).reshape(-1, 3),
-                lmax=int(self.lmax),
+                k_parallel=self.k_parallel,
+                positions=self.positions,
+                structural_order=2 * int(self.lmax),
                 max_vertical_offset=rayleigh_z_cut,
             )
-        return float(self._resolved_ewald_eta)
-
-    def _shell_counts(self) -> tuple[int, int]:
-        if self._resolved_shell_counts is None:
-            rayleigh_z_cut = (
-                self._rayleigh_plan().z_cut if self.periodic.options.method == "rayleigh" else None
-            )
-            counts = resolve_ewald_shell_counts(
-                periodic=self.periodic,
-                k=self.k,
-                k_parallel=np.asarray(self.k_parallel, dtype=float).reshape(2),
-                positions=np.asarray(self.positions, dtype=float).reshape(-1, 3),
-                lmax=int(self.lmax),
-                eta=self._ewald_eta(),
-                max_vertical_offset=rayleigh_z_cut,
-            )
-            self._resolved_shell_counts = (int(counts.real_shells), int(counts.reciprocal_shells))
-        return self._resolved_shell_counts
+        return self._resolved_ewald_plan
 
     def _workspace_device(self) -> CupyEwaldShellWorkspace:
         if self._workspace is None:
@@ -275,7 +251,7 @@ class CuPyPeriodicCouplingOperator:
                 lattice=self.periodic.lattice,
                 k=self.k,
                 k_parallel=np.asarray(self.k_parallel, dtype=np.float64).reshape(2),
-                eta=self._ewald_eta(),
+                eta=self._ewald_plan().eta,
             )
         return self._workspace
 
@@ -296,16 +272,10 @@ class CuPyPeriodicCouplingOperator:
                 self._projection_gpu = prepared
         return prepared
 
-    def _z_coordinate_scale_value(self) -> float:
-        if self._z_coordinate_scale is None:
-            positions = np.asarray(self.positions, dtype=float).reshape(-1, 3)
-            self._z_coordinate_scale = float(np.max(np.abs(positions[:, 2]), initial=0.0))
-        return float(self._z_coordinate_scale)
-
     def _self_correction_device(self) -> Any:
         cp = self._cupy()
         if self._self_correction_gpu is None:
-            correction = ewald_self_correction(self.k, self._ewald_eta())
+            correction = ewald_self_correction(self.k, self._ewald_plan().eta)
             value = structural_sum_m_normalization(0) * correction
             self._self_correction_gpu = cp.asarray(value, dtype=cp.complex128)
         return self._self_correction_gpu
@@ -348,15 +318,15 @@ class CuPyPeriodicCouplingOperator:
         for start in range(0, self.n_particles, batch_size):
             yield range(start, min(self.n_particles, start + batch_size))
 
-    def _structural_sums_for_pairs(self, relative: Any) -> Any:
-        real_count, reciprocal_count = self._shell_counts()
+    def _structural_sums_for_pairs(self, relative: Any, same_plane: Any) -> Any:
+        real_count, reciprocal_count = self._ewald_plan().shells
         return ewald_structural_sums_2d_fixed_cupy(
             relative_source_minus_destination=relative.reshape(-1, 3),
             lmax_struct=self.lmax,
             workspace=self._workspace_device(),
             real_shell_count=real_count,
             reciprocal_shell_count=reciprocal_count,
-            coordinate_scale=self._z_coordinate_scale_value(),
+            same_plane_mask=same_plane,
         )
 
     def _structural_sums_for_sources(self, sources: range) -> Any:
@@ -364,7 +334,8 @@ class CuPyPeriodicCouplingOperator:
         pos = self._positions_device()
         src = pos[sources.start : sources.stop]
         rel = src[:, None, :] - pos[None, :, :]
-        sums = self._structural_sums_for_pairs(rel)
+        same_plane = same_plane_z_mask(self.k, src[:, None, 2], pos[None, :, 2], xp=cp)
+        sums = self._structural_sums_for_pairs(rel, same_plane)
         sums = cp.asarray(sums, dtype=cp.complex128).reshape(
             len(sources),
             self.n_particles,
@@ -590,14 +561,13 @@ class CuPyPeriodicCouplingOperator:
         cp = self._cupy()
         order = 2 * int(self.lmax)
         relative = cp.zeros((1, 3), dtype=cp.float64)
-        real_count, reciprocal_count = self._shell_counts()
+        real_count, reciprocal_count = self._ewald_plan().shells
         structural = ewald_structural_sums_2d_fixed_cupy(
             relative_source_minus_destination=relative,
             lmax_struct=int(self.lmax),
             workspace=self._workspace_device(),
             real_shell_count=int(real_count),
             reciprocal_shell_count=int(reciprocal_count),
-            coordinate_scale=self._z_coordinate_scale_value(),
         )
         structural = cp.asarray(structural, dtype=cp.complex128).reshape(
             1, order + 1, 2 * order + 1
@@ -737,7 +707,8 @@ class CuPyPeriodicCouplingOperator:
             src = src_gpu[start:stop]
             dst = dst_gpu[start:stop]
             rel = pos[src] - pos[dst]
-            local = self._structural_sums_for_pairs(rel)
+            same_plane = same_plane_z_mask(self.k, pos[src, 2], pos[dst, 2], xp=cp)
+            local = self._structural_sums_for_pairs(rel, same_plane)
             local = cp.asarray(local, dtype=cp.complex128).reshape(
                 stop - start, order + 1, 2 * order + 1
             )

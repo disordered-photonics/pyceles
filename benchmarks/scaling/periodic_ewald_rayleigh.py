@@ -452,16 +452,12 @@ def _operator_diagnostics(sim: pcl.Simulation, method: PeriodicMethod) -> dict[s
     if coupling is None:
         return {}
     payload: dict[str, Any] = {}
-    eta_method = getattr(coupling, "_ewald_eta", None)
-    if callable(eta_method):
-        payload["ewald_eta"] = float(eta_method())
-    shell_method = getattr(coupling, "_shell_counts", None)
-    if callable(shell_method):
-        try:
-            real_shells, reciprocal_shells = shell_method()
-            payload["resolved_ewald_shells"] = [int(real_shells), int(reciprocal_shells)]
-        except Exception:
-            pass
+    # Report the discretization actually prepared by the timed solve. Do
+    # not resolve a new plan just to produce post-run diagnostics.
+    ewald_plan = getattr(coupling, "_resolved_ewald_plan", None)
+    if ewald_plan is not None:
+        payload["ewald_eta"] = float(ewald_plan.eta)
+        payload["resolved_ewald_shells"] = [int(n) for n in ewald_plan.shells]
     if method == "rayleigh":
         plan_method = getattr(coupling, "_rayleigh_plan", None)
         if callable(plan_method):

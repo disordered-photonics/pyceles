@@ -75,8 +75,20 @@ common `LinearSolveResult` contract.
 `accum_dtype` sets the wider precision budget for reductions on paths that
 support it. Native CuPy Krylov routines honor this policy; SciPy Krylov
 routines retain SciPy's own internal arithmetic. Periodic Ewald scalar lattice
-sums retain complex128 arithmetic for cancellation safety even when compact
-operator data use complex64.
+sums retain complex128 arithmetic to mitigate cancellation even when compact
+operator data use complex64. This is not a guarantee of lattice-sum accuracy.
+
+Automatic Ewald preparation resolves eta and both finite shell windows jointly
+at the requested scalar degree, using representative physical pairs, the
+regular self term, independent shell-tail checks and adjacent-split agreement.
+Verification extends the shell series beyond the retained execution windows;
+those extra shells need not be paid for during every action. The resulting
+windows are shared by NumPy and CuPy. The conditioning screen
+uses `shell_tolerance` with a degree-local absolute floor of one hundredth of
+that tolerance; it is empirical, not a rigorous error bound. Missing parameters
+must qualify within `max_shells`, otherwise preparation raises a
+`PeriodicEwaldConvergenceError`. Explicit parameters remain fixed; specifying
+eta and both shell counts bypasses automatic screening.
 
 ## Finite MLFMM configuration
 

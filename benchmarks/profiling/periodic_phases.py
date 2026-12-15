@@ -575,6 +575,10 @@ def _prepared_operator_diagnostics(state: dict[str, Any]) -> dict[str, Any] | No
     if coupling is None:
         return None
     diagnostics: dict[str, Any] = {}
+    plan = getattr(coupling, "_resolved_ewald_plan", None)
+    if plan is not None:
+        diagnostics["ewald_eta"] = float(plan.eta)
+        diagnostics["ewald_shells"] = [int(value) for value in plan.shells]
     for name in ("hierarchy_diagnostics", "memory_diagnostics"):
         method = getattr(coupling, name, None)
         if callable(method):

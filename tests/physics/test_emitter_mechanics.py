@@ -130,7 +130,15 @@ def test_native_material_loads_preserve_coherence_selection_and_periodic_represe
         else pcl.PeriodicSpec(
             pcl.RectangularLattice2D(1.3, 1.2),
             k_parallel=(float(q[0]), float(q[1])),
-            options=pcl.PeriodicOptions(method=method, shell_tolerance=1e-10),
+            # Keep these coherence checks focused on source and load handling;
+            # automatic Ewald selection is exercised separately.
+            options=pcl.PeriodicOptions(
+                method=method,
+                shell_tolerance=1e-10,
+                eta=np.sqrt(np.pi / (1.3 * 1.2)),
+                real_shells=9,
+                reciprocal_shells=16,
+            ),
         )
     )
     if periodic is None:

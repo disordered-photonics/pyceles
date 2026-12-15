@@ -35,6 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact-near pairs before expanding device-bound pair metadata and skips the
   particle reciprocal scan when the entire height span is within the exact band.
 
+- Automatic periodic Ewald preparation jointly resolves a conditioned split
+  and fixed real/reciprocal shell windows at the actual scalar degree, including
+  rectangular reception. Full-order physical probes, independent shell-tail
+  checks and adjacent-split agreement replace low-order split screening and
+  separate shell resolution, with completed tables reused across padding bands
+  and duplicate self-only probes omitted.
+  Unresolved automatic plans raise rather than accepting a cap; fully explicit
+  discretizations remain expert overrides.
+
 ### Fixed
 - Native finite translations share a normalized Legendre recurrence.
   Finite translations and real-space periodic sums preserve small transverse
@@ -47,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rayleigh exact-near boundaries use the same floating-point subtraction
   predicate as the reciprocal scan. Failed compact Ewald cache fills release
   their temporary preparation state on both backends.
+- Periodic Ewald same-plane routing uses the two participating coordinates,
+  consistently across CPU, GPU and point reception batches.
 
 ## [0.7.0] - 2026-12-10
 

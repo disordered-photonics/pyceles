@@ -119,7 +119,9 @@ def test_rectangular_gpu_reception_keeps_self_images_and_owned_outputs(orders, d
     out, inc = orders
     boundary = PeriodicSpec(
         RectangularLattice2D(600, 650),
-        PeriodicOptions(method="ewald", real_shells=4, reciprocal_shells=5),
+        PeriodicOptions(
+            method="ewald", eta=np.sqrt(np.pi / (600 * 650)), real_shells=4, reciprocal_shells=5
+        ),
         k_parallel=(0.0013, -0.0007),
     )
     rng = np.random.default_rng(33)

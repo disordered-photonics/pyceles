@@ -123,6 +123,15 @@ Other periodic limitations include:
   localized emitter requires an inverse Bloch transform over multiple transverse
   wavevectors; prescribed Bloch-periodic dipole arrays are supported.
 
+Automatic Ewald discretization uses full-degree representative-pair screening,
+independent observed shell tails and adjacent-split agreement. It is not a
+proof of accuracy for every pair or azimuthal channel: cancellation within
+shells, special-function errors and near-grazing reciprocal sensitivity may
+remain. Automatic screening rejects exact reciprocal zeros it encounters;
+changing eta cannot remove a physical Wood anomaly. Fully explicit eta and
+shell windows bypass screening and remain the caller's responsibility. Check
+representative independent references for sensitive scientific workflows.
+
 The hybrid Rayleigh method is not a general cure for dense planar cells. Its
 exact-near cache scales with the number of directed non-self pairs inside the
 vertical band, which remains quadratic when most particles share nearly the

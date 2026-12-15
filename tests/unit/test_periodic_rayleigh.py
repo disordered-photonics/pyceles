@@ -631,7 +631,7 @@ def test_hybrid_interior_local_l1_matches_exact_ewald() -> None:
     np.testing.assert_allclose(actual, expected, rtol=2e-11, atol=2e-11)
 
 
-def test_rayleigh_nearfield_eta_preflight_uses_resolved_exact_band(monkeypatch) -> None:
+def test_rayleigh_nearfield_plan_preflight_uses_resolved_exact_band(monkeypatch) -> None:
     k = 2.0 * np.pi / 550.0
     positions = np.asarray([[0.0, 0.0, 0.0], [80.0, -30.0, 900.0]], dtype=float)
     points = np.asarray([[20.0, 10.0, 50.0]], dtype=float)
@@ -646,14 +646,14 @@ def test_rayleigh_nearfield_eta_preflight_uses_resolved_exact_band(monkeypatch) 
             rayleigh_reciprocal_shells=12,
         ),
     )
-    seen: list[float | None] = []
-    original = periodic_reception_module.resolve_ewald_eta
+    seen = []
+    original = periodic_reception_module.resolve_ewald_plan
 
-    def capture_eta(**kwargs: Any) -> float:
-        seen.append(kwargs.get("max_vertical_offset"))
-        return float(original(**kwargs))
+    def capture_plan(**kwargs: Any):
+        seen.append(kwargs)
+        return original(**kwargs)
 
-    monkeypatch.setattr(periodic_reception_module, "resolve_ewald_eta", capture_eta)
+    monkeypatch.setattr(periodic_reception_module, "resolve_ewald_plan", capture_plan)
     apply_periodic_reception(
         points=points,
         positions=positions,
@@ -665,7 +665,11 @@ def test_rayleigh_nearfield_eta_preflight_uses_resolved_exact_band(monkeypatch) 
         circumscribing_radii=np.full(positions.shape[0], 320.0),
     )
 
-    assert seen == [pytest.approx(640.0)]
+    assert len(seen) == 1
+    assert seen[0]["max_vertical_offset"] == pytest.approx(640.0)
+    assert seen[0]["structural_order"] == 2
+    assert seen[0]["positions"].shape == (2, 3)
+    assert seen[0]["destinations"].shape == (1, 3)
 
 
 def test_rayleigh_far_apply_preserves_complex64() -> None:

@@ -194,7 +194,14 @@ def test_absorbing_periodic_enclosures_keep_source_images_and_bloch_phase():
         periodic=pcl.PeriodicSpec(
             lattice,
             k_parallel=tuple(q),
-            options=pcl.PeriodicOptions(method="ewald", shell_tolerance=1e-10, max_shells=16),
+            # A fixed, converged plan isolates the source-image physics here.
+            options=pcl.PeriodicOptions(
+                method="ewald",
+                shell_tolerance=1e-10,
+                eta=np.sqrt(2 * np.pi / (lattice.ax * lattice.ay)),
+                real_shells=8,
+                reciprocal_shells=16,
+            ),
         ),
     )
     reference_run = pcl.Simulation(config, particles=bodies).run(source, include_farfield=False)

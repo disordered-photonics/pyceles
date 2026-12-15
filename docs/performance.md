@@ -264,7 +264,7 @@ table's finite singular prefix is padding, not a physical field at the origin.
 the complete solve, and optional exterior/interior `xy` and `xz` near-field
 maps. It uses the 500-sphere prototype geometry in a 3000-unit square cell,
 `lmax=3`, wavelength 550, normal-incidence TE illumination, GMRES with
-`rtol=1e-4`, and adaptive Ewald shells by default. The most relevant options
+`rtol=1e-4`, and automatic conditioned Ewald windows by default. The most relevant options
 are:
 
 - `--coupling-backend {pairwise,mlfmm}` and `--periodic-method {ewald,rayleigh}`;
@@ -301,7 +301,7 @@ the linear solve.
 | CuPy, `complex64/complex128` | Rayleigh, cache off | 3.81 s | 3.18 s | 7.06 s | 160 |
 
 The asterisked NumPy rows report preparation and one solver iteration.
-Ewald's scalar lattice sums use `complex128` for cancellation safety at both
+Ewald's scalar lattice sums use `complex128` to mitigate cancellation at both
 compact compute precisions.
 
 The same periodic profile can be refreshed directly:
@@ -377,8 +377,14 @@ orders for output and near-field evaluation. For exterior near fields, choose
 
 - Periodic many-body solves remain particle-local and operator/Krylov oriented;
   the particle-T actions do not require a dense cluster T matrix.
-- Adaptive Ewald shell selection includes a propagating-order reciprocal guard.
-  `max_shells` is a safety cap, not an accuracy target.
+- Automatic Ewald selection jointly screens eta and fixed real/reciprocal
+  windows with full-order representative physical pairs. It includes a
+  propagating-order reciprocal guard and independent tail checks. The more
+  conservative setup can be substantially slower on a cold configuration;
+  resolved plans are cached by compact probe geometry and numerical policy.
+  Larger resolved windows also cost more to evaluate, especially in uncached
+  actions and reception. `max_shells` is a safety cap, not an accuracy target;
+  unresolved automatic plans fail rather than accepting the cap.
 - The CuPy Ewald path batches structural sums and same-plane classification
   under a temporary-memory budget; it does not retain a hidden quadratic index
   cache in the matrix-free path.

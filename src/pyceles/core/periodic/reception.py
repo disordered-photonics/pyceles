@@ -15,8 +15,8 @@ from .ewald import (
     EwaldShellWorkspace,
     _add_self_correction_to_batched_sums,
     ewald_structural_sums_2d_batch,
-    resolve_ewald_eta,
 )
+from .ewald_policy import resolve_ewald_plan
 from .structural import (
     direct_structural_sums_2d,
     rectangular_projection_data,
@@ -140,20 +140,26 @@ def apply_periodic_reception(
         near_offsets, near_destinations, _ = near_point_source_csr(
             points, positions, far_plan.z_cut
         )
+    # When all selected points lie in the far region, there is no Ewald
+    # source-point domain to qualify. Restore the point Bloch phase as usual.
+    if near_destinations is not None and near_destinations.size == 0:
+        result *= np.exp(1j * (point_shifts[:, :2] @ k_parallel))[:, None]
+        return result
     workspace = None
+    real_count, reciprocal_count = options.real_shells, options.reciprocal_shells
     if options.method != "directsum":
-        eta = resolve_ewald_eta(
+        numerical_plan = resolve_ewald_plan(
             periodic=periodic,
             k=k,
             k_parallel=k_parallel,
-            positions=np.concatenate((points, positions)),
-            lmax=capacity,
-            max_vertical_offset=far_plan.z_cut
-            if far_plan is not None
-            else float(np.ptp(np.r_[points[:, 2], positions[:, 2]])),
+            positions=positions,
+            destinations=points,
+            structural_order=order,
+            max_vertical_offset=far_plan.z_cut if far_plan is not None else None,
         )
+        real_count, reciprocal_count = numerical_plan.shells
         workspace = EwaldShellWorkspace(
-            lattice=periodic.lattice, k=k, k_parallel=k_parallel, eta=eta
+            lattice=periodic.lattice, k=k, k_parallel=k_parallel, eta=numerical_plan.eta
         )
     from tqdm.auto import tqdm
 
@@ -205,8 +211,8 @@ def apply_periodic_reception(
                     k_parallel=k_parallel,
                     eta=workspace.eta,
                     workspace=workspace,
-                    real_shells=options.real_shells,
-                    reciprocal_shells=options.reciprocal_shells,
+                    real_shells=real_count,
+                    reciprocal_shells=reciprocal_count,
                     shell_tolerance=options.shell_tolerance,
                     max_shells=options.max_shells,
                 )

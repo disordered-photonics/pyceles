@@ -36,19 +36,22 @@ class PeriodicOptions:
     """Numerical policy for periodic coupling and output evaluation.
 
     ``eta`` is an inverse-length Ewald splitting parameter. Leaving it as
-    ``None`` selects pyceles's deterministic safety policy: the canonical 2D
-    rectangular-lattice value ``sqrt(pi / area)`` is tested first, then the
-    value is increased along a fixed wavelength-scaled ladder only when a
-    compact structural-sum preflight finds the finite-shell representation
-    unstable. Set a numeric ``eta`` to force an expert/manual split after
-    validating that split for the intended geometry and shell cap.
-    ``real_shells`` and ``reciprocal_shells`` are optional explicit
-    Chebyshev-index shell truncation counts. Leaving either as ``None``
-    enables adaptive shell accumulation with ``shell_tolerance`` and ``max_shells``
-    (used as a safety cap, not as an accuracy target). Accelerated evaluators
-    that cannot adapt without host/device synchronization resolve these
-    options once to the smallest fixed counts that agree with a max-shell
-    reference at the requested tolerance.
+    ``None`` screens a deterministic ladder around the canonical rectangular
+    value ``sqrt(pi / area)``. The full requested scalar degree is evaluated
+    on representative physical source/target pairs and the regular self row.
+    Adjacent passing splits must agree; the smaller finite-window workload
+    is preferred. ``real_shells`` and ``reciprocal_shells`` are optional
+    explicit Chebyshev-index shell truncation counts. Missing counts use
+    adaptive pilots followed by two independently quiet padding bands.
+    Verification bands do not have to be retained in the execution windows.
+    NumPy and CuPy use the resulting fixed windows. ``shell_tolerance`` sets
+    a degree-local mixed scale (absolute floor ``0.01 * shell_tolerance``);
+    shell masses screen cancellation, not a rigorous forward error bound.
+    Unresolved automatic preparation raises at the ``max_shells`` cap rather
+    than silently using an unqualified plan. Explicit values are held fixed;
+    supplying eta and both counts bypasses the screen entirely, including the
+    automatic cap, for expert-controlled discretizations. Such choices are
+    the caller's accuracy responsibility.
 
     ``method="rayleigh"`` enables the hybrid repeated-apply operator: the
     translationally invariant periodic self block and all non-self pairs with

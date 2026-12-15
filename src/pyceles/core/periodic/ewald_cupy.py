@@ -1415,6 +1415,7 @@ def ewald_structural_sums_2d_fixed_cupy(
     real_shell_count: int,
     reciprocal_shell_count: int,
     coordinate_scale: float = 0.0,
+    same_plane_mask: Any | None = None,
     include_shifted_reciprocal: bool = True,
 ) -> Any:
     """Evaluate scalar periodic Ewald tables for source/destination pairs.
@@ -1439,6 +1440,10 @@ def ewald_structural_sums_2d_fixed_cupy(
 
     Notes
     -----
+    Callers with absolute endpoint coordinates can supply a pair-local
+    ``same_plane_mask``. With displacements alone, ``coordinate_scale``
+    specifies the available roundoff scale.
+
     The returned table does not include the same-particle central-point Ewald
     correction.  Operator callers patch that correction only for true
     source==destination self blocks; point-field evaluators must not add it.
@@ -1466,12 +1471,16 @@ def ewald_structural_sums_2d_fixed_cupy(
         return sums
 
     cxy = c[:, :2]
-    same_plane_atol = same_plane_z_tolerance(k, coordinate_scale=float(coordinate_scale))
     cz_raw = c[:, 2]
-    same_plane = cp.abs(cz_raw) <= float(same_plane_atol)
-    # Keep same-plane classification local to the structural evaluator.  The
-    # mask is needed below regardless, and retaining caller-side pair-index
-    # caches can otherwise turn matrix-free source batching into O(N^2) state.
+    if same_plane_mask is None:
+        same_plane_atol = same_plane_z_tolerance(k, coordinate_scale=float(coordinate_scale))
+        same_plane = cp.abs(cz_raw) <= same_plane_atol
+    else:
+        same_plane = cp.asarray(same_plane_mask, dtype=cp.bool_).reshape(-1)
+        if same_plane.size != n_pairs:
+            raise ValueError("Same-plane mask must match the Ewald pair batch")
+    # Keep the mask batch-local: retaining pair-index caches can otherwise
+    # turn matrix-free source batching into O(N^2) state.
     same_idx = cp.nonzero(same_plane)[0].astype(cp.int32, copy=False)
 
     n_same = int(same_idx.size)

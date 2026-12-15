@@ -22,7 +22,10 @@ def _periodic_run(method="ewald", backend="numpy", source=None, particles=None, 
             options=pcl.PeriodicOptions(
                 method=method,
                 shell_tolerance=1e-9,
-                max_shells=10,
+                # Automatic plan selection has separate numerical tests.
+                eta=np.sqrt(np.pi / (1.3 * 1.2)),
+                real_shells=8,
+                reciprocal_shells=16,
             ),
             k_parallel=k_parallel,
         ),
@@ -83,7 +86,7 @@ def test_periodic_loads_match_backend_reference_and_cell_momentum_balance(
         request.getfixturevalue("cupy_runtime")
     reference = periodic_mechanics_reference
     expected = pcl.compute_force_torque(reference)
-    run = _periodic_run(method, backend)
+    run = reference if (method, backend) == ("ewald", "numpy") else _periodic_run(method, backend)
     actual = pcl.compute_force_torque(run, batch_size=2)
     assert_allclose(actual.force, expected.force, rtol=2e-7, atol=2e-11)
     assert_allclose(actual.torque, expected.torque, rtol=2e-7, atol=2e-11)

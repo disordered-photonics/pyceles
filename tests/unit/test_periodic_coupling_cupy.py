@@ -1321,8 +1321,20 @@ def test_periodic_cupy_rayleigh_auto_eta_stays_finite_for_large_cell(
     monkeypatch.setattr(gpu, "_structural_projection_device", reject_dense_tensor)
     gpu.populate(show_progress=False)
 
-    assert gpu._resolved_ewald_eta is not None
-    assert gpu._resolved_ewald_eta > 2.0 * np.sqrt(np.pi / periodic.lattice.area)
+    plan = gpu._resolved_ewald_plan
+    assert plan is not None
+    assert plan.eta > 2.0 * np.sqrt(np.pi / periodic.lattice.area)
+    cpu = PeriodicCouplingOperator(
+        lmax=gpu.lmax,
+        k=k,
+        positions=positions,
+        ab5=gpu.ab5,
+        periodic=periodic,
+        k_parallel=gpu.k_parallel,
+        dtype=gpu.dtype,
+        circumscribing_radii=gpu.circumscribing_radii,
+    )
+    assert cpu._ewald_plan() == plan
     assert gpu._self_block_gpu is not None
     assert bool(cp.all(cp.isfinite(gpu._self_block_gpu)))
     assert gpu._near_structural_sums_gpu is not None

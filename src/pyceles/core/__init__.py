@@ -67,6 +67,7 @@ from .particles import (
     spheroids_from_arrays,
 )
 from .periodic import PeriodicOptions, PeriodicSpec, plane_wave_k_parallel
+from .periodic.ewald_policy import clear_caches as _clear_ewald_plan_caches
 from .periodic.structural import clear_caches as _clear_periodic_structural_caches
 from .plane_wave_spectrum import PlaneWaveSpectrum
 from .spherical import clear_caches as _clear_spherical_caches
@@ -102,6 +103,7 @@ def clear_caches() -> None:
     _clear_mlfmm_caches()
     _clear_mode_metadata_caches()
     _clear_translation_caches()
+    _clear_ewald_plan_caches()
     _clear_periodic_structural_caches()
     _clear_spherical_caches()
     _clear_svwf_caches()

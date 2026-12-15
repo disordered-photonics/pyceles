@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from functools import cache
+from typing import Any
 
 import numpy as np
 from scipy import special
@@ -11,6 +12,7 @@ from scipy import special
 from .special import _scaled_erfcx_product
 
 Array = np.ndarray
+_PLANE_ROUNDOFF = 1024.0 * np.finfo(float).eps
 
 
 def same_plane_z_tolerance(k: complex, *, coordinate_scale: float = 0.0) -> float:
@@ -26,7 +28,19 @@ def same_plane_z_tolerance(k: complex, *, coordinate_scale: float = 0.0) -> floa
     wavelength_scale = 1.0 / k_abs if np.isfinite(k_abs) and k_abs > 0.0 else 1.0
     # Both lengths must scale with the coordinates when their units change.
     scale = max(wavelength_scale, abs(float(coordinate_scale)))
-    return float(1024.0 * np.finfo(float).eps * scale)
+    return float(_PLANE_ROUNDOFF * scale)
+
+
+def same_plane_z_mask(k: complex, source_z: Any, destination_z: Any, *, xp: Any = np) -> Any:
+    """Classify physical pairs using only their two represented heights.
+
+    Broadcasting is intentional for source/destination batches. An unrelated
+    distant particle must not change the reciprocal route for this pair.
+    Keep the existing wavelength floor and endpoint-roundoff allowance.
+    """
+    scale = xp.maximum(xp.abs(source_z), xp.abs(destination_z))
+    threshold = xp.maximum(same_plane_z_tolerance(k), _PLANE_ROUNDOFF * scale)
+    return xp.abs(source_z - destination_z) <= threshold
 
 
 def validate_shell_count(value: int, *, name: str) -> int:
