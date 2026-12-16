@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from functools import cache
+from itertools import islice
 from typing import Any
 
 import numpy as np
@@ -133,25 +135,16 @@ def reciprocal_gamma(k: complex, rho: Array) -> Array:
     return reciprocal_gamma_with_zero_mask(k, rho)[0]
 
 
-def scaled_real_integral_sequence(degree: int, eta: float, k: complex, radii: Array) -> Array:
-    """Return the Ewald radial recurrence with its cancelling powers folded in.
-
-    If ``I_j`` denotes the recurrence used by :func:`real_integral_sequence`,
-    this helper returns ``(k*r/2) ** (degree + 1) * I_{degree + 1}`` directly.
-    """
-    l = int(degree)
+def _iter_scaled_real_integral_degrees(
+    max_degree: int, eta: float, k: float, radii: Array
+) -> Iterator[Array]:
+    """Stream the real-host scaled recurrence with one seed per radius."""
     r = np.asarray(radii, dtype=float).reshape(-1)
     if np.any(r <= 0.0):
         raise ValueError("Real-space Ewald radii must be positive.")
-
-    wave_number = complex(k)
     eta_f = float(eta)
-    if wave_number.imag != 0.0:
-        return scaled_real_integral_sequences(l, eta_f, wave_number, r)[:, l]
-
-    k_f = wave_number.real
-    x = k_f * r
-    alpha = k_f * k_f / (4.0 * eta_f * eta_f)
+    x = k * r
+    alpha = k * k / (4.0 * eta_f * eta_f)
     root_alpha = np.sqrt(alpha)
     wofz = special.wofz(root_alpha + 1j * x / (2.0 * root_alpha))
     exp_term = np.exp(alpha - x * x / (4.0 * alpha))
@@ -159,20 +152,39 @@ def scaled_real_integral_sequence(degree: int, eta: float, k: complex, radii: Ar
     # w_j = (x / 2)^j I_j. The first two values simplify exactly.
     w_prev2 = math.sqrt(math.pi) * exp_term * wofz.imag
     w_prev1 = math.sqrt(math.pi) * exp_term * wofz.real
-    if l == 0:
-        return np.asarray(w_prev1, dtype=np.float64)
+    del wofz
+    yield np.asarray(w_prev1, dtype=np.float64)
+    if max_degree <= 0:
+        return
 
     source = exp_term / root_alpha
+    del exp_term
     source_ratio = x / (2.0 * alpha)
-    for idx in range(2, l + 2):
+    for idx in range(2, max_degree + 2):
         current = ((2.0 * idx - 3.0) / x) * w_prev1 - w_prev2 + source
         w_prev2, w_prev1 = w_prev1, current
-        source = source * source_ratio
-    return np.asarray(w_prev1, dtype=np.float64)
+        yield np.asarray(w_prev1, dtype=np.float64)
+        if idx < max_degree + 1:
+            source = source * source_ratio
+
+
+def scaled_real_integral_sequence(degree: int, eta: float, k: complex, radii: Array) -> Array:
+    """Return the Ewald radial recurrence with its cancelling powers folded in.
+
+    If ``I_j`` denotes the recurrence used by :func:`real_integral_sequence`,
+    this helper returns ``(k*r/2) ** (degree + 1) * I_{degree + 1}`` directly.
+    """
+    l = int(degree)
+    wave_number = complex(k)
+    if wave_number.imag != 0.0:
+        return scaled_real_integral_sequences(l, eta, wave_number, radii)[:, l]
+    return next(
+        islice(_iter_scaled_real_integral_degrees(l, eta, wave_number.real, radii), max(0, l), None)
+    )
 
 
 def scaled_real_integral_sequences(max_degree: int, eta: float, k: complex, radii: Array) -> Array:
-    """Evaluate all scaled radial degrees with shared complex128 seeds.
+    """Evaluate all scaled radial degrees with shared seeds.
 
     The complex-host continuation uses even-order Kambe integrals. Both seeds
     are scaled erfc products, followed by one recurrence over the degree;
@@ -187,10 +199,12 @@ def scaled_real_integral_sequences(max_degree: int, eta: float, k: complex, radi
         raise ValueError("Real-space Ewald radii must be positive.")
     wave_number = complex(k)
     if wave_number.imag == 0.0:
-        return np.stack(
-            [scaled_real_integral_sequence(l, eta, wave_number, r) for l in range(degree_max + 1)],
-            axis=-1,
-        )
+        values = np.empty((r.size, degree_max + 1), dtype=np.float64)
+        for degree, radial in enumerate(
+            _iter_scaled_real_integral_degrees(degree_max, eta, wave_number.real, r)
+        ):
+            values[:, degree] = radial
+        return values
 
     eta_scaled = math.sqrt(2.0) * float(eta) / wave_number
     z = wave_number * r

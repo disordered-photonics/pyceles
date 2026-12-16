@@ -1571,6 +1571,10 @@ def ewald_structural_sums_2d_fixed_cupy(
             for degree, m, vec, prefactor in entries:
                 vals = prefactor * (phase_same @ vec)
                 sums[same_idx, degree, m + offset] = sums[same_idx, degree, m + offset] + vals
+            # Do not keep the previous shell phase alive while allocating the next.
+            del phase_same, vals
+        del same_xy
+    del same_idx
 
     if n_same < n_pairs and include_shifted_reciprocal:
         _add_shifted_reciprocal_structural_sums_cupy(

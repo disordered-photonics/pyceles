@@ -18,6 +18,7 @@ from pyceles.core.spherical import (
 )
 
 from .scalar import (
+    _iter_scaled_real_integral_degrees,
     chebyshev_shell_indices,
     log_factorial,
     log_spherical_factorial_root,
@@ -64,6 +65,12 @@ def _log_abs_power(value: complex | Array, exponent: int) -> Array:
     if power == 0:
         return np.zeros_like(np.asarray(value), dtype=float)
     return power * _log_abs(np.asarray(value))
+
+
+def _log_dimensionless_area(lattice: RectangularLattice2D, k: complex) -> float:
+    """Log of A |k|^2, without subtracting large unit-dependent logs."""
+    k_abs = abs(k)
+    return math.log(lattice.ax * k_abs) + math.log(lattice.ay * k_abs)
 
 
 @dataclass(frozen=True)
@@ -169,8 +176,10 @@ class EwaldShellWorkspace:
         if cached is not None:
             return cached
         data = self.reciprocal_shell(shell)
-        gamma, rho, phi = data.gamma, data.rho, data.phi
-        k, lattice = self.k, self.lattice
+        wave_number = complex(self.k)
+        k_abs = abs(wave_number)
+        gamma, rho, phi = data.gamma / k_abs, data.rho / k_abs, data.phi
+        area_log = _log_dimensionless_area(self.lattice, wave_number)
         gamma_fun = self.upper_gamma(shell, order // 2)
         exp_m_phi = {m: np.exp(1j * m * phi) for m in range(-order, order + 1)}
         entries: list[tuple[int, int, Array]] = []
@@ -178,12 +187,8 @@ class EwaldShellWorkspace:
             for m in range(-degree, degree + 1):
                 if (degree - abs(m)) % 2:
                     continue
-                wave_number = complex(k)
                 base_log = (
-                    log_spherical_factorial_root(degree, m)
-                    - math.log(lattice.area)
-                    - (degree + 1) * math.log(abs(wave_number))
-                    - degree * math.log(2.0)
+                    log_spherical_factorial_root(degree, m) - area_log - degree * math.log(2.0)
                 )
                 base_phase = complex(_unit_phase(wave_number) ** (-(degree + 1)))
                 n_vals = np.arange((degree - abs(m)) // 2 + 1, dtype=np.int64)
@@ -224,11 +229,14 @@ class EwaldShellWorkspace:
             raise ValueError("Reciprocal basis vectors must be nonzero.")
         g_bound = float(np.linalg.norm(kp)) + k_lim
         pq_max = int(np.ceil(g_bound / min_b)) + 1
+        # The extra roundoff allowance must scale like a wavenumber.
+        # An absolute tolerance changes the shell floor under a unit change.
+        k_bound = k_lim * (1.0 + 8.0 * np.finfo(float).eps)
         min_shell = 0
         for p in range(-pq_max, pq_max + 1):
             for q in range(-pq_max, pq_max + 1):
                 g = float(p) * b1 + float(q) * b2
-                if float(np.linalg.norm(kp + g)) <= (k_lim + 1.0e-15):
+                if float(np.linalg.norm(kp + g)) <= k_bound:
                     min_shell = max(min_shell, abs(int(p)), abs(int(q)))
         self._propagating_min_shell_cache[margin] = int(min_shell)
         return int(min_shell)
@@ -308,8 +316,7 @@ def _same_plane_reciprocal_sum(
     wave_number = complex(k)
     base_log = (
         log_spherical_factorial_root(l, m)
-        - math.log(lattice.area)
-        - (l + 1) * math.log(abs(wave_number))
+        - _log_dimensionless_area(lattice, wave_number)
         - l * math.log(2.0)
     )
     base_phase = complex(_unit_phase(wave_number) ** (-(l + 1)))
@@ -334,9 +341,9 @@ def _same_plane_reciprocal_sum(
     def shell_increment(shell: int) -> complex:
         shell_data = ws.reciprocal_shell(shell)
         kgt = shell_data.kgt
-        rho = shell_data.rho
+        rho = shell_data.rho / abs(wave_number)
         phi = shell_data.phi
-        gamma = shell_data.gamma
+        gamma = shell_data.gamma / abs(wave_number)
         n_values = np.arange((l - abs(m)) // 2 + 1, dtype=np.int64)
         gamma_fun = ws.upper_gamma(shell, int(n_values[-1]))
         inner = np.zeros_like(gamma, dtype=np.complex128)
@@ -493,8 +500,7 @@ def _shifted_reciprocal_sum(
     base_log = (
         log_spherical_factorial_root(l, m)
         - l * math.log(2.0)
-        - math.log(lattice.area)
-        - 2.0 * math.log(abs(wave_number))
+        - _log_dimensionless_area(lattice, wave_number)
     )
     base_phase = complex(_unit_phase(wave_number) ** -2)
     min_recip_shell = ws.minimum_reciprocal_shell_for_propagating_orders(rayleigh_margin=1.0e-12)
@@ -865,7 +871,13 @@ def _prepare_pair_shells(
     bloch_phase = np.exp(-1j * (lattice_shift_xy @ kp)) if np.any(kp != 0.0) else None
     cxy = c[:, :2]
     exact_same_plane_points = c[:, 2] == 0.0
-    cz = np.where(same_plane_points, 0.0, c[:, 2])
+    shifted_mask = ~same_plane_points
+    has_same = bool(np.any(same_plane_points))
+    has_shifted = bool(np.any(shifted_mask))
+    # Partition coordinates once, not the much larger phase array per shell.
+    same_xy = cxy[same_plane_points] if has_shifted else cxy
+    shifted_xy = cxy[shifted_mask] if has_same else cxy
+    cz_shifted = c[shifted_mask, 2]
     max_same_n = order // 2
 
     def reciprocal_increment(shell: int) -> Array:
@@ -874,22 +886,20 @@ def _prepare_pair_shells(
         rho = shell_data.rho
         phi = shell_data.phi
         gamma = shell_data.gamma
-        phase_all = np.exp(-1j * (cxy @ kgt.T))
         inc = np.zeros(shape, dtype=np.complex128)
 
-        same_mask = same_plane_points
-        if np.any(same_mask):
-            phase = phase_all[same_mask]
+        if has_same:
+            phase = np.exp(-1j * (same_xy @ kgt.T))
             for degree, m, vec in ws.same_plane_coefficients(shell, order):
-                inc[same_mask, degree, m + offset] += (
+                inc[same_plane_points, degree, m + offset] += (
                     structural_sum_m_normalization(m) * (1j) ** m * (phase @ vec)
                 )
 
-        shifted_mask = ~same_mask
-        if np.any(shifted_mask):
+            del phase
+
+        if has_shifted:
             exp_m_phi = {m: np.exp(1j * m * phi) for m in range(-order, order + 1)}
-            phase = phase_all[shifted_mask]
-            cz_shifted = np.asarray(cz[shifted_mask], dtype=float)
+            phase = np.exp(-1j * (shifted_xy @ kgt.T))
             delta_full = shifted_delta_sequence_batched(
                 order,
                 gamma,
@@ -902,6 +912,8 @@ def _prepare_pair_shells(
                 series_exclusion=shell_data.rayleigh_zero,
             )
             wave_number = complex(k)
+            area_log = _log_dimensionless_area(lattice, wave_number)
+            base_phase = complex(_unit_phase(wave_number) ** -2)
             gamma_over_k = gamma / wave_number
             z = -wave_number * cz_shifted[:, None]
             rho_over_k = rho[None, :] / wave_number
@@ -917,12 +929,8 @@ def _prepare_pair_shells(
             for degree in range(order + 1):
                 for m in range(-degree, degree + 1):
                     base_log = (
-                        log_spherical_factorial_root(degree, m)
-                        - degree * math.log(2.0)
-                        - math.log(lattice.area)
-                        - 2.0 * math.log(abs(wave_number))
+                        log_spherical_factorial_root(degree, m) - degree * math.log(2.0) - area_log
                     )
-                    base_phase = complex(_unit_phase(wave_number) ** -2)
                     n_vals = np.arange(0, degree - abs(m) + 1, dtype=np.int64)
                     if n_vals.size == 0:
                         continue
@@ -989,18 +997,14 @@ def _prepare_pair_shells(
             plm = np.asarray(legendre_normalized_trigon(ct, st, max(1, order)), dtype=np.float64)
             phase_shell = np.asarray(shell_data.phase_xy[shell_idx], dtype=np.complex128)
             exp_m_phi = {m: np.exp(1j * m * phi) for m in range(-order, order + 1)}
-            kz_r = complex(k) * radii_valid
-            complex_radial = (
-                scaled_real_integral_sequences(order, eta, k, radii_valid)
-                if complex(k).imag != 0.0
-                else None
+            wave_number = complex(k)
+            kz_r = wave_number * radii_valid
+            radial_degrees = (
+                iter(scaled_real_integral_sequences(order, eta, k, radii_valid).T)
+                if wave_number.imag != 0.0
+                else _iter_scaled_real_integral_degrees(order, eta, wave_number.real, radii_valid)
             )
-            for degree in range(order + 1):
-                scaled_integral = (
-                    complex_radial[:, degree]
-                    if complex_radial is not None
-                    else scaled_real_integral_sequence(degree, eta, k, radii_valid)
-                )
+            for degree, scaled_integral in enumerate(radial_degrees):
                 radial = -1j / math.sqrt(math.pi) * phase_shell * scaled_integral / kz_r
                 for m in range(-degree, degree + 1):
                     contrib = radial * plm[degree, abs(m), :] * exp_m_phi[m]

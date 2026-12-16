@@ -63,6 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their temporary preparation state on both backends.
 - Periodic Ewald same-plane routing uses the two participating coordinates,
   consistently across CPU, GPU and point reception batches.
+- Periodic Ewald reciprocal shell floors and coefficients preserve unit
+  covariance at large and small length scales.
 
 ## [0.7.0] - 2026-12-10
 

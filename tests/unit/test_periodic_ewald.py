@@ -237,6 +237,40 @@ def test_non_coplanar_ewald_routing_and_fixed_sums_are_unit_covariant(host: comp
         np.testing.assert_allclose(fixed_sums(scale), reference, rtol=2.0e-10, atol=2.0e-12)
 
 
+@pytest.mark.parametrize("scale", [1.0e-9, 1.0, 1.0e9])
+@pytest.mark.parametrize("host_loss", [0.0, 0.08])
+@pytest.mark.parametrize("offset, expected", [(-5.0e-10, 1), (5.0e-10, 0)])
+def test_propagating_shell_floor_is_unit_covariant(
+    scale: float, host_loss: float, offset: float, expected: int
+) -> None:
+    # The first x order lies just inside or outside the real-host light cone.
+    # The y period puts all nonzero y orders safely outside it.
+    lattice = pcl.RectangularLattice2D(ax=2.0 * np.pi * scale / (1.0 + offset), ay=np.pi * scale)
+    workspace = EwaldShellWorkspace(
+        lattice, (1.0 + 1j * host_loss) / scale, np.zeros(2), 0.3 / scale
+    )
+    assert (
+        workspace.minimum_reciprocal_shell_for_propagating_orders(rayleigh_margin=1.0e-12)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
+def test_coplanar_reciprocal_coefficients_are_unit_covariant(host: complex) -> None:
+    def coefficients(scale: float) -> np.ndarray:
+        workspace = EwaldShellWorkspace(
+            pcl.RectangularLattice2D(900.0 * scale, 850.0 * scale),
+            2.0 * np.pi * host / (550.0 * scale),
+            np.array([4.0e-4, -2.0e-4]) / scale,
+            4.0e-3 / scale,
+        )
+        return np.stack([vec for _, _, vec in workspace.same_plane_coefficients(3, 6)])
+
+    expected = coefficients(1.0)
+    for scale in (1.0e-9, 1.0e3):
+        np.testing.assert_allclose(coefficients(scale), expected, rtol=2e-12, atol=2e-14)
+
+
 def test_self_correction_uses_half_integer_origin_term() -> None:
     """The 3D origin correction uses Gamma(-1/2, x), not plain Gamma(0, x)."""
     k = 2.0 * np.pi / 550.0
@@ -631,6 +665,32 @@ def test_scaled_real_integral_sequence_matches_low_order_reference() -> None:
         )
         actual = scaled_real_integral_sequence(degree, eta, k, radii)
         np.testing.assert_allclose(actual, reference, rtol=2e-13, atol=0.0)
+
+
+def test_real_host_shell_evaluates_faddeeva_seed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scipy import special
+
+    k = 2 * np.pi / 550
+    workspace = EwaldShellWorkspace(_lattice(), k, np.zeros(2), 0.02)
+    prepared = ewald_module._prepare_pair_shells(
+        relative=np.array([[0.0, 0.0, 0.0], [20.0, -30.0, 40.0]]),
+        same_plane=np.array([True, False]),
+        order=6,
+        workspace=workspace,
+    )
+    original = special.wofz
+    calls = 0
+
+    def counted_wofz(values):
+        nonlocal calls
+        calls += 1
+        return original(values)
+
+    monkeypatch.setattr(special, "wofz", counted_wofz)
+    for shell in range(3):
+        values = prepared.real(shell)
+        assert np.all(np.isfinite(values))
+        assert calls == shell + 1
 
 
 def test_same_plane_real_sum_supports_order_342_closure() -> None:

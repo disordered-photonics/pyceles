@@ -8,7 +8,9 @@ import pytest
 from scipy import integrate, special
 
 from pyceles.core.periodic.scalar import (
+    real_integral_sequence,
     reciprocal_gamma_with_zero_mask,
+    scaled_real_integral_sequence,
     scaled_real_integral_sequences,
 )
 from pyceles.core.periodic.special import (
@@ -47,6 +49,37 @@ def test_scaled_radial_sequence_matches_scalar_kambe(k: complex) -> None:
         ]
     )
     np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("max_degree", [0, 1, 6, 12])
+def test_real_radial_sequence_shares_faddeeva_seed(monkeypatch, max_degree):
+    k = 2 * np.pi / 550
+    eta = 2.5e-3
+    radii = np.array([300.0, 1200.0, 5317.0])
+    expected = np.stack(
+        [
+            real_integral_sequence(degree, eta, k, radii) * (0.5 * k * radii) ** (degree + 1)
+            for degree in range(max_degree + 1)
+        ],
+        axis=-1,
+    )
+    original = special.wofz
+    calls = 0
+
+    def counted_wofz(values):
+        nonlocal calls
+        calls += 1
+        return original(values)
+
+    monkeypatch.setattr(special, "wofz", counted_wofz)
+    actual = scaled_real_integral_sequences(max_degree, eta, k, radii)
+    assert calls == 1
+    assert actual.dtype == np.float64
+    np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=0.0)
+    for degree in range(max_degree + 1):
+        np.testing.assert_array_equal(
+            actual[:, degree], scaled_real_integral_sequence(degree, eta, k, radii)
+        )
 
 
 def test_upper_incomplete_gamma_matches_known_positive_real_values() -> None:
