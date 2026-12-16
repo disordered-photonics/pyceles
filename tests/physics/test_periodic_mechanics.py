@@ -80,10 +80,8 @@ def periodic_mechanics_reference():
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("method", ["ewald", "rayleigh"])
 def test_periodic_loads_match_backend_reference_and_cell_momentum_balance(
-    periodic_mechanics_reference, backend, method, request
+    periodic_mechanics_reference, backend, method
 ):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
     reference = periodic_mechanics_reference
     expected = pcl.compute_force_torque(reference)
     run = reference if (method, backend) == ("ewald", "numpy") else _periodic_run(method, backend)
@@ -207,11 +205,7 @@ def test_periodic_emitter_enclosure_and_passive_target_match_surface_stress():
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("method", ["ewald", "rayleigh"])
-def test_matched_periodic_enclosure_loads_include_other_cells_and_match_surface(
-    method, backend, request
-):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_matched_periodic_enclosure_loads_include_other_cells_and_match_surface(method, backend):
     particles = [
         pcl.LayeredSphere((0.2, 0.3, 0), (0.03, 0.06), (1.33, 1.33)),
         pcl.Sphere((0.6, 0.7, 1.6), 0.065, 1.7 + 0.03j),

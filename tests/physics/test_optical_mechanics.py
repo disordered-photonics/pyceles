@@ -295,11 +295,7 @@ def test_displaced_emitter_combined_load_uses_matching_channel_and_exterior_fiel
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_matched_enclosures_receive_only_external_excitation_with_multiple_emitters(
-    backend, request
-):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_matched_enclosures_receive_only_external_excitation_with_multiple_emitters(backend):
     particles = [
         pcl.Sphere((0, 0, 0), 0.1, 1.33),
         pcl.LayeredSphere((0.45, 0, 0.03), (0.04, 0.08), (1.33, 1.33)),
@@ -432,9 +428,7 @@ def test_reusable_force_preparation_handles_new_channels_and_origin_changes():
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_backend_force_receives_extra_shell_without_changing_dense_response(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_backend_force_receives_extra_shell_without_changing_dense_response(backend):
     config = _config()
     native = pcl.Sphere((-0.2, 0, 0), 0.07, 1.8 + 0.1j)
     block = particle_T_matrix_block(

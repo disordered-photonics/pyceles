@@ -78,9 +78,7 @@ def test_compute_far_field_patterns_for_gaussian_beam_includes_total():
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.5j])
-def test_local_expansion_degree_is_independent_of_particle_degree(backend, host, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_local_expansion_degree_is_independent_of_particle_degree(backend, host):
     positions = np.array([[0.0, 0.0, 0.0]], dtype=float)
     coeffs = np.zeros((1, 6), dtype=np.complex128)
     source = _ToyLocalExpansionSource(medium_n=host)

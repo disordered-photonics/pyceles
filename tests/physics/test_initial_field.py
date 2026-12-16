@@ -198,11 +198,9 @@ def test_general_initial_field_uses_periodic_azimuth_weights():
 )
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 def test_sampled_homogeneous_ray_matches_analytic_plane_wave(
-    host, compute_dtype, accum_dtype, backend, request
+    host, compute_dtype, accum_dtype, backend
 ):
     """A quadrature delta ray must give the same E/H and SVWFs as a plane wave."""
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
     alpha = np.array([0.2, 1.1, 2.8, 4.6])
     beta = np.array([0.3, 0.9, 1.7])
     source = PlaneWave(

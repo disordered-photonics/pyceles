@@ -77,10 +77,8 @@ pytestmark = pytest.mark.reference
     [("numpy", False), ("numpy", True), pytest.param("cupy", False, marks=pytest.mark.gpu)],
 )
 def test_selected_pairwise_and_particle_responses_against_treams(
-    host, w_ref, t_ref, compute_dtype, backend, cached, request
+    host, w_ref, t_ref, compute_dtype, backend, cached
 ):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
     positions = np.array([[-312, -108, -132], [246, -186, -48], [-114, 288, 126], [198, 162, 264]])
     operator = prepare_matvec(
         lmax=3,
@@ -135,7 +133,7 @@ def test_selected_pairwise_and_particle_responses_against_treams(
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_pairwise_exterior_fields_against_treams(dtype, backend, request):
+def test_pairwise_exterior_fields_against_treams(dtype, backend):
     """Four absorbing-host spheres, with E and Z0*H from TREAMS 1f5d0d6.
 
     Vacuum wavelength 600, absolute sphere index 2+0.1j, host 1.33+0.5j,
@@ -143,8 +141,6 @@ def test_pairwise_exterior_fields_against_treams(dtype, backend, request):
     Two exterior samples retain independent absolute E/H normalization and
     interference between the four particles, with no reference files at runtime.
     """
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
     host = 1.33 + 0.5j
     positions = np.array([[-312, -108, -132], [246, -186, -48], [-114, 288, 126], [198, 162, 264]])
     source = PlaneWave(

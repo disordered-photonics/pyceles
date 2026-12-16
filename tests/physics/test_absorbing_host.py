@@ -32,9 +32,7 @@ def _two_sphere_simulation(method="direct"):
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_absorbing_mlfmm_public_workflow_matches_pairwise(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_absorbing_mlfmm_public_workflow_matches_pairwise(backend):
     positions = np.indices((3, 3, 3)).reshape(3, -1).T * 300.0 - 300.0
     particles = pcl.spheres_from_arrays(
         positions=positions, radii=np.full(len(positions), 35.0), refractive_indices=1.8 + 0.03j

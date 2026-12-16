@@ -236,9 +236,7 @@ def test_opposite_coincident_emitters_have_zero_combined_load():
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_matched_enclosure_single_compute_precision_keeps_double_accumulation(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_matched_enclosure_single_compute_precision_keeps_double_accumulation(backend):
     particles = [
         pcl.Sphere((0, 0, 0), 0.1, 1.33),
         pcl.Sphere((0.45, 0.15, 0.07), 0.07, 1.7 + 0.04j),

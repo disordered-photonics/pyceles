@@ -14,9 +14,7 @@ pytestmark = pytest.mark.reference
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("method", ["ewald", "rayleigh"])
-def test_periodic_host_and_embedded_forcing_match_external_expansions(request, backend, method):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_periodic_host_and_embedded_forcing_match_external_expansions(backend, method):
     # TREAMS 0.4.8.dev1 ExpandLattice and I-TW, converted from parity to the
     # package SVWF basis. Embedded emission was supplied by independent centred
     # sphere boundary matching; these are not reference internal-emitter fields.

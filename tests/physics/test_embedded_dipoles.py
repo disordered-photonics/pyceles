@@ -196,9 +196,7 @@ def test_absorbing_exterior_does_not_forbid_lossless_local_source_work():
         pytest.param(1.33 + 0.08j, "cupy", marks=pytest.mark.gpu),
     ],
 )
-def test_embedded_mlfmm_matches_pairwise_for_coefficients_fields_and_work(host, backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_embedded_mlfmm_matches_pairwise_for_coefficients_fields_and_work(host, backend):
     corners = np.array([[x, y, z] for x in (-700, 700) for y in (-700, 700) for z in (-700, 700)])
     positions = np.vstack([corners + i * np.array([150, 100, 80]) for i in range(4)])
     particles = tuple(Sphere(tuple(p), 40, 1.7) for p in positions)
@@ -248,13 +246,9 @@ def test_embedded_mlfmm_matches_pairwise_for_coefficients_fields_and_work(host, 
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_coherent_embedded_work_matches_enclosing_flux_and_allows_negative_emitter_work(
-    backend, request
-):
+def test_coherent_embedded_work_matches_enclosing_flux_and_allows_negative_emitter_work(backend):
     from numpy.polynomial.legendre import leggauss
 
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
     simulation = _simulation((Sphere((0, 0, 0), 80, 1.5),), host=1)
     simulation = Simulation(
         replace(simulation.config, lmax=8, operator_backend=backend), particles=simulation.particles

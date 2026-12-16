@@ -10,15 +10,7 @@ from pyceles.core.particles import Particle
 from pyceles.core.tmatrix import particle_T_matrix_block
 
 
-def _simulation(backend):
-    corners = np.array([[x, y, z] for x in (-8.0, 8.0) for y in (-8.0, 8.0) for z in (-8.0, 8.0)])
-    positions = np.vstack(
-        [
-            corners + offset
-            for offset in ([0, 0, 0], [0.4, 0.3, 0.2], [1.0, 0.6, 0.5], [1.2, 1.0, 0.8])
-        ]
-        + [corners[0] + [[2.2, 0.4, 0.2], [4.6, 0.9, 0.6], [1.2, 2.4, 0.6]]]
-    )
+def _simulation(backend, positions):
     first = pcl.Sphere(tuple(positions[0]), 0.07, 1.8 + 0.03j)
     particles: list[Particle] = [
         pcl.TMatrixParticle(
@@ -53,11 +45,9 @@ def _simulation(backend):
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 def test_multilevel_solution_loads_match_exact_reception_without_extending_dense_t(
-    backend, request
+    backend, sampled_mlfmm_positions
 ):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
-    sim = _simulation(backend)
+    sim = _simulation(backend, sampled_mlfmm_positions(3))
     source = pcl.PlaneWave(2 * np.pi, medium_n=1.33, polarization=(0.6, 0.8j), polar_angle=0.3)
     run = sim.run(source, include_farfield=False, retention=pcl.ResultRetention.minimal())
     assert run.solver_result.relative_residual < 1e-9
@@ -71,10 +61,10 @@ def test_multilevel_solution_loads_match_exact_reception_without_extending_dense
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_absorbing_embedded_source_drives_loads_on_other_bodies_through_mlfmm(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
-    sim = _simulation(backend)
+def test_absorbing_embedded_source_drives_loads_on_other_bodies_through_mlfmm(
+    backend, sampled_mlfmm_positions
+):
+    sim = _simulation(backend, sampled_mlfmm_positions(3))
     # The emitting body needs a native interface response; other objects may
     # retain arbitrary T matrices. Absorbing local self-power is not requested.
     particles = list(sim.particles)
@@ -109,10 +99,10 @@ def test_absorbing_embedded_source_drives_loads_on_other_bodies_through_mlfmm(ba
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_mlfmm_matched_emitter_enclosure_matches_exact_point_reception(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
-    base = _simulation(backend)
+def test_mlfmm_matched_emitter_enclosure_matches_exact_point_reception(
+    backend, sampled_mlfmm_positions
+):
+    base = _simulation(backend, sampled_mlfmm_positions(3))
     particles = list(base.particles)
     particles[0] = pcl.Sphere(particles[0].position, 0.07, 1.33)
     source = pcl.DipoleSource(
@@ -141,10 +131,10 @@ def test_mlfmm_matched_emitter_enclosure_matches_exact_point_reception(backend, 
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_native_material_load_uses_independent_mlfmm_reaction_order(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
-    base = _simulation(backend)
+def test_native_material_load_uses_independent_mlfmm_reaction_order(
+    backend, sampled_mlfmm_positions
+):
+    base = _simulation(backend, sampled_mlfmm_positions(3))
     particles = list(base.particles)
     particles[0] = pcl.LayeredSphere(particles[0].position, (0.04, 0.07), (1.6, 1.8 + 0.03j))
     point = np.asarray(particles[0].position) + np.array([0.01, 0.005, 0.004])

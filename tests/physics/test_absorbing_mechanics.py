@@ -77,9 +77,7 @@ def _boundary_flux(run, owner):
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_polydisperse_native_boundary_loads_match_exterior_field_stress(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_polydisperse_native_boundary_loads_match_exterior_field_stress(backend):
     host = 1.33 + 0.08j
     config = pcl.SimulationConfig(
         wavelength=1,

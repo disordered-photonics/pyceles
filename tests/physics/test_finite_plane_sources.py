@@ -48,10 +48,8 @@ def _fields(source, points, *, dtype=np.complex128, backend="numpy"):
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 def test_plane_boundary_matches_cartesian_maxwell_waves_and_regular_projection(
-    host, angles, dtype, backend, request
+    host, angles, dtype, backend
 ):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
     source = _gaussian_plane(host, polar_angle=angles[0], azimuthal_angle=angles[1])
     points = np.array([[30, -20, -60], [130, 50, 80], [-40, -90, 10]], dtype=float)
     electric, magnetic = _fields(source, points, dtype=dtype, backend=backend)

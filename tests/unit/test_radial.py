@@ -157,9 +157,7 @@ def test_rectangular_translation_preserves_explicit_coefficient_precision(dtype)
 
 @pytest.mark.parametrize("k", [1.3, 1.3 + 0.5j])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_scattered_field_uses_only_active_physical_lut_queries(k, backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_scattered_field_uses_only_active_physical_lut_queries(k, backend):
     options = dict(k=k, lmax=1, backend=backend, show_progress=False, compute_dtype=np.complex64)
     positions = np.zeros((1, 3))
     coeffs = np.ones((1, 6), dtype=np.complex64)
@@ -225,11 +223,7 @@ def test_scattered_field_rejects_native_radius_overflow_within_the_host_grid():
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_zero_expansions_do_not_size_tables_or_create_singularities(
-    dtype, backend, request, monkeypatch
-):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_zero_expansions_do_not_size_tables_or_create_singularities(dtype, backend, monkeypatch):
     positions = np.array([[0, 0, 0], [-1, 0, 0], [1000, 1000, 1000]])
     coeffs = np.zeros((3, 6), dtype=dtype)
     coeffs[1] = 1

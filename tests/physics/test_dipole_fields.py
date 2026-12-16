@@ -34,9 +34,7 @@ def _green_fields(points, source):
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.01j, 1.33 + 0.5j])
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_dipole_fields_and_regular_translation_match_green_tensor(host, dtype, backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_dipole_fields_and_regular_translation_match_green_tensor(host, dtype, backend):
     source = DipoleCollection(
         600,
         medium_n=host,
@@ -125,9 +123,7 @@ def test_zero_emitters_do_not_set_singularities_or_translation_extent():
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_native_dipole_field_batches_preserve_compute_and_accumulation(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_native_dipole_field_batches_preserve_compute_and_accumulation(backend):
     source = DipoleCollection(
         550,
         medium_n=1.33 + 0.1j,

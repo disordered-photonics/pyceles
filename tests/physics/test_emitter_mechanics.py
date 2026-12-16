@@ -56,11 +56,7 @@ def test_coherent_dipoles_exchange_force_and_balance_directional_radiation():
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("compute_dtype", ["complex64", "complex128"])
-def test_lossless_core_absorbing_shell_material_torque_equals_absorbed_spin(
-    backend, compute_dtype, request
-):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_lossless_core_absorbing_shell_material_torque_equals_absorbed_spin(backend, compute_dtype):
     particle = pcl.LayeredSphere((0, 0, 0), (0.06, 0.11), (1.6, 1.8 + 0.2j))
     config = pcl.SimulationConfig(
         wavelength=1,
@@ -119,10 +115,8 @@ def test_lossless_core_absorbing_shell_material_torque_equals_absorbed_spin(
 @pytest.mark.parametrize("method", ["finite", "ewald", "rayleigh"])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 def test_native_material_loads_preserve_coherence_selection_and_periodic_representatives(
-    method, backend, request
+    method, backend
 ):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
     q, shift = np.array([0.23, -0.17]), np.array([1.3, -1.2, 0])
     periodic = (
         None

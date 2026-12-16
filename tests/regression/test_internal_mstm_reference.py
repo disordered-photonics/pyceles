@@ -18,9 +18,7 @@ pytestmark = pytest.mark.reference
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_four_sphere_internal_fields_against_mstm(dtype, backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_four_sphere_internal_fields_against_mstm(dtype, backend):
     host = 1.33 + 0.5j
     positions = np.array([[-312, -108, -132], [246, -186, -48], [-114, 288, 126], [198, 162, 264]])
     particles = spheres_from_arrays(
