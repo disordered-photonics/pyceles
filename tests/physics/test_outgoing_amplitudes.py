@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from pyceles.core.sources import DipoleCollection
+from pyceles.core.indexing import n_modes
+from pyceles.core.sources import DipoleCollection, PlaneWave
 from pyceles.postprocessing.farfield import (
     compute_far_field_patterns,
     pwp_power_flux,
@@ -14,11 +15,7 @@ from pyceles.postprocessing.farfield import (
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.01j, 1.33 + 0.5j])
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_outgoing_amplitudes_match_transverse_green_tensor_and_origin_shift(
-    host, dtype, backend, request
-):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_outgoing_amplitudes_match_transverse_green_tensor_and_origin_shift(host, dtype, backend):
     source = DipoleCollection(
         600,
         medium_n=host,
@@ -100,9 +97,7 @@ def test_outgoing_amplitudes_match_transverse_green_tensor_and_origin_shift(
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_zero_outgoing_rows_do_not_overflow_the_angular_phase(backend, request):
-    if backend == "cupy":
-        request.getfixturevalue("cupy_runtime")
+def test_zero_outgoing_rows_do_not_overflow_the_angular_phase(backend):
     spectrum = scattered_field_plane_wave_pattern(
         np.array([[1e9, 1e9, 1e9]]),
         np.zeros((1, 6)),
@@ -114,3 +109,65 @@ def test_zero_outgoing_rows_do_not_overflow_the_angular_phase(backend, request):
     )
     np.testing.assert_array_equal(spectrum.coeff_te, 0)
     np.testing.assert_array_equal(spectrum.coeff_tm, 0)
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize(
+    ("theta", "polarization"),
+    [(0.0, "TE"), (0.71, "TM"), (2.43, (0.6, 0.8j)), (np.pi, (0.6, 0.8j))],
+    ids=["north-te", "oblique-tm", "backward-jones", "south-jones"],
+)
+def test_plane_wave_coefficient_and_forward_spectrum_projections_are_dual(
+    backend, dtype, theta, polarization
+):
+    """Check basis normalization and phase for arbitrary outgoing coefficients.
+
+    This is a transform-duality check, not a physical scattering or solver test.
+    """
+    source = PlaneWave(
+        wavelength=2 * np.pi,
+        medium_n=1.33,
+        polarization=polarization,
+        polar_angle=theta,
+        azimuthal_angle=0.37,
+        focal_point=(0.8, -0.5, 0.3),
+        amplitude=1.3 - 0.4j,
+    )
+    k = 1.33
+    lmax = 4
+    positions = np.array([[-2.1, 0.3, -0.8], [1.4, -0.7, 0.5], [0.2, 1.7, 2.3]])
+    rng = np.random.default_rng(31241)
+    shape = (len(positions), n_modes(lmax))
+    coeffs = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(dtype)
+    incident_coeffs = source.incident_coeffs(positions, lmax, dtype=dtype)
+    spectrum = scattered_field_plane_wave_pattern(
+        positions,
+        coeffs,
+        k,
+        lmax,
+        np.array([source.polar_angle]),
+        np.array([source.azimuthal_angle]),
+        backend=backend,
+        dtype=dtype,
+    )
+    # The outgoing spectrum is referred to the origin, not the source focus.
+    phi = source.azimuthal_angle
+    direction = np.array([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)])
+    origin_jones = (
+        source.amplitude
+        * np.exp(-1j * k * np.dot(direction, source.focal_point))
+        * np.asarray(source.jones_coefficients())
+    )
+    outgoing = np.array([spectrum.coeff_te[0, 0], spectrum.coeff_tm[0, 0]])
+    overlap = np.vdot(origin_jones, outgoing)
+    expected = np.vdot(incident_coeffs.astype(np.complex128), coeffs.astype(np.complex128))
+    scale = np.linalg.norm(incident_coeffs) * np.linalg.norm(coeffs)
+    tolerance = 2e-7 if dtype == "complex64" else 2e-13
+    assert abs(expected) > 1e-3 * scale
+    np.testing.assert_allclose(
+        8 * np.pi * overlap,
+        expected,
+        rtol=tolerance,
+        atol=tolerance * scale,
+    )

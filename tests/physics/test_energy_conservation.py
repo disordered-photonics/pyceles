@@ -162,16 +162,20 @@ def test_pec_sphere_plane_wave_has_zero_local_absorption():
     assert float(cs.scattering) > 0.0
 
 
-def test_periodic_raw_flux_defect_matches_local_power_defect_for_exact_ewald():
+@pytest.mark.parametrize(
+    "theta", [0.0, 0.43, np.pi - 0.43], ids=["normal", "oblique-up", "oblique-down"]
+)
+def test_periodic_raw_flux_defect_matches_local_power_defect_for_exact_ewald(theta):
     """An arbitrary coefficient defect must close through the exact periodic identity."""
     wavelength = 632.8
     source = pcl.PlaneWave(
         wavelength=wavelength,
         medium_n=1.0 + 0j,
-        polarization="TE",
-        polar_angle=0.0,
-        azimuthal_angle=0.0,
-        amplitude=1.0,
+        polarization=(0.6, 0.8j),
+        polar_angle=theta,
+        azimuthal_angle=0.0 if theta == 0.0 else 0.31,
+        focal_point=(23.0, -17.0, 41.0),
+        amplitude=0.9 - 0.3j,
     )
     periodic = pcl.PeriodicSpec(
         lattice=pcl.RectangularLattice2D(900.0, 950.0),
