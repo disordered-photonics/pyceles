@@ -285,24 +285,28 @@ Standalone Ewald still evaluates all particle pairs.
 
 The periodic reference profiles use `complex128` accumulation at both compute
 precisions. Preparation includes the source and operator setup recorded before
-the linear solve.
+the linear solve. For this reference geometry, automatic Ewald conditioning
+resolves to `eta=0.0023633` with 3 real and 13 reciprocal shells.
 
-| backend and dtype | coupling | preparation | linear solve | complete solve | iterations |
+| backend and dtype | periodic method and cache | preparation | linear solve | complete run | iterations |
 | --- | --- | ---: | ---: | ---: | ---: |
-| NumPy, `complex128/complex128` | pairwise, cache on | 165.94 s | 12.76 s | 178.84 s | 160 |
-| CuPy, `complex128/complex128` | pairwise, cache on | 7.47 s | 3.45 s | 11.00 s | 160 |
-| CuPy, `complex128/complex128` | pairwise, cache off | 0.04 s | 527.65 s | 531.06 s | 160 |
-| NumPy, `complex128/complex128` | Rayleigh, cache off* | 67.62 s* | 1.18 s* | 69.48 s* | 1* |
-| CuPy, `complex128/complex128` | Rayleigh, cache off | 3.74 s | 9.49 s | 13.34 s | 160 |
-| NumPy, `complex64/complex128` | pairwise, cache on | 163.31 s | 5.84 s | 169.25 s | 160 |
-| CuPy, `complex64/complex128` | pairwise, cache on | 7.50 s | 2.57 s | 10.16 s | 160 |
-| CuPy, `complex64/complex128` | pairwise, cache off | 0.05 s | 525.07 s | 528.40 s | 160 |
-| NumPy, `complex64/complex128` | Rayleigh, cache off* | 68.92 s* | 0.97 s* | 70.45 s* | 1* |
-| CuPy, `complex64/complex128` | Rayleigh, cache off | 3.81 s | 3.18 s | 7.06 s | 160 |
+| NumPy, `complex128/complex128` | Ewald, cache on | 375.75 s | 12.70 s | 388.59 s | 160 |
+| NumPy, `complex128/complex128` | Ewald, cache off* | 0.02 s | 735.37 s | 1099.33 s | 1* |
+| NumPy, `complex128/complex128` | Rayleigh, cache off* | 132.89 s | 1.26 s | 134.81 s | 1* |
+| NumPy, `complex64/complex128` | Ewald, cache on | 363.43 s | 6.05 s | 369.59 s | 160 |
+| NumPy, `complex64/complex128` | Ewald, cache off* | 0.02 s | 726.23 s | 1084.05 s | 1* |
+| NumPy, `complex64/complex128` | Rayleigh, cache off* | 130.05 s | 0.92 s | 131.53 s | 1* |
+| CuPy, `complex128/complex128` | Ewald, cache on | 14.32 s | 3.64 s | 18.05 s | 160 |
+| CuPy, `complex128/complex128` | Ewald, cache off | 0.05 s | 1203.43 s | 1211.00 s | 160 |
+| CuPy, `complex128/complex128` | Rayleigh, cache off | 9.14 s | 9.64 s | 18.90 s | 160 |
+| CuPy, `complex64/complex128` | Ewald, cache on | 14.09 s | 2.51 s | 16.69 s | 160 |
+| CuPy, `complex64/complex128` | Ewald, cache off | 0.05 s | 1200.88 s | 1208.36 s | 160 |
+| CuPy, `complex64/complex128` | Rayleigh, cache off | 8.10 s | 3.15 s | 11.32 s | 160 |
 
-The asterisked NumPy rows report preparation and one solver iteration.
-Ewald's scalar lattice sums use `complex128` to mitigate cancellation at both
-compact compute precisions.
+The asterisked NumPy cache-off rows are capped at one GMRES iteration, so their
+complete-run times do not represent converged solves. Ewald's scalar lattice
+sums use `complex128` to mitigate cancellation at both compact compute
+precisions.
 
 The same periodic profile can be refreshed directly:
 
