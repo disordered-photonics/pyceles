@@ -352,6 +352,33 @@ def test_ladder_never_bridges_rejected_split_and_uses_cost(monkeypatch):
         policy._resolve_plan_cached.cache_clear()
 
 
+@pytest.mark.parametrize("score, expected_eta", [(0.20, 1.0), (0.30, 2.0)])
+def test_ladder_requires_cross_split_agreement_before_minimizing_cost(
+    monkeypatch, score, expected_eta
+):
+    monkeypatch.setattr(policy, "default_ewald_eta", lambda _: 1.0)
+    monkeypatch.setattr(policy, "_candidate_ewald_etas", lambda **kw: (1.0, 2.0, 3.0))
+
+    def candidate(**kwargs):
+        eta = kwargs["eta"]
+        if eta not in (1.0, 2.0, 3.0):
+            raise FloatingPointError("Outside feasible interval")
+        total = np.zeros((1, 4, 7), dtype=complex)
+        total[0, 0, 3] = 1.0 + (score * 1.01 * kwargs["rtol"] if eta == 1.0 else 0.0)
+        # The cheapest candidate passes its own checks but may disagree with
+        # its neighbour. The two more expensive candidates always agree.
+        shells = int(eta) + 1
+        return policy.EwaldPlan(eta, shells, shells, kwargs["order"]), (total, total)
+
+    monkeypatch.setattr(policy, "_resolve_candidate", candidate)
+    policy._resolve_plan_cached.cache_clear()
+    try:
+        plan = policy._resolve_plan_cached(**{**_candidate_kwargs(), "eta": None})
+        assert plan.eta == expected_eta
+    finally:
+        policy._resolve_plan_cached.cache_clear()
+
+
 def test_ladder_refines_around_isolated_passing_split(monkeypatch):
     monkeypatch.setattr(policy, "default_ewald_eta", lambda _: 1.0)
     monkeypatch.setattr(policy, "_candidate_ewald_etas", lambda **kw: (1.0, 2.0, 4.0))

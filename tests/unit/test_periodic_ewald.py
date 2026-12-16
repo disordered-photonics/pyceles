@@ -22,6 +22,7 @@ from pyceles.core.periodic.ewald import (
     ewald_structural_constant_2d,
     ewald_structural_sums_2d,
     ewald_structural_sums_2d_batch,
+    periodic_ewald_sums_for_source,
 )
 from pyceles.core.periodic.ewald_policy import resolve_ewald_plan
 from pyceles.core.periodic.scalar import (
@@ -820,22 +821,113 @@ def test_fixed_shell_counts_ignore_adaptive_limits() -> None:
     assert a == pytest.approx(b, rel=1e-14, abs=1e-14)
 
 
-def test_automatic_ewald_plan_selects_larger_split_for_large_cell() -> None:
+def _fixed_ewald_tables(
+    *,
+    lattice: pcl.RectangularLattice2D,
+    k: complex,
+    k_parallel: np.ndarray,
+    positions: np.ndarray,
+    lmax: int,
+    eta: float,
+    shells: tuple[int, int],
+    max_vertical_offset: float | None = None,
+) -> np.ndarray:
+    """Evaluate fixed-window source batches, including regular self images."""
+    workspace = EwaldShellWorkspace(lattice, k, k_parallel, eta)
+    tables = []
+    for i, source in enumerate(positions):
+        indices = (
+            None
+            if max_vertical_offset is None
+            else np.flatnonzero(np.abs(positions[:, 2] - source[2]) <= max_vertical_offset)
+        )
+        tables.append(
+            periodic_ewald_sums_for_source(
+                source_index=i,
+                lmax=lmax,
+                k=k,
+                positions=positions,
+                lattice=lattice,
+                k_parallel=k_parallel,
+                eta=eta,
+                real_shells=shells[0],
+                reciprocal_shells=shells[1],
+                shell_tolerance=1e-10,
+                max_shells=max(shells),
+                workspace=workspace,
+                destination_indices=indices,
+            )
+        )
+    return np.concatenate(tables)
+
+
+def _assert_automatic_ewald_matches_fixed_reference(
+    *,
+    periodic: pcl.PeriodicSpec,
+    k: float,
+    k_parallel: np.ndarray,
+    positions: np.ndarray,
+    lmax: int,
+    max_vertical_offset: float | None = None,
+) -> None:
+    plan = resolve_ewald_plan(
+        periodic=periodic,
+        k=k,
+        k_parallel=k_parallel,
+        positions=positions,
+        structural_order=2 * lmax,
+        max_vertical_offset=max_vertical_offset,
+    )
+    assert np.isfinite(plan.eta) and plan.eta > 0.0
+    assert plan.structural_order == 2 * lmax
+    assert 0 <= min(plan.shells) <= max(plan.shells) <= periodic.options.max_shells
+
+    def evaluate(eta: float, shells: tuple[int, int]) -> np.ndarray:
+        return _fixed_ewald_tables(
+            lattice=periodic.lattice,
+            k=k,
+            k_parallel=k_parallel,
+            positions=positions,
+            lmax=lmax,
+            eta=eta,
+            shells=shells,
+            max_vertical_offset=max_vertical_offset,
+        )
+
+    # These real-host fixtures use conditioned wavelength-scaled splits and
+    # explicit windows independent of the automatic planner. Check both split
+    # and window refinement before comparing the selected execution window.
+    reference = evaluate(0.23 * k, (5, 32))
+    refined = evaluate(0.25 * k, (6, 40))
+    tolerance = periodic.options.shell_tolerance
+    assert np.all(np.isfinite(refined))
+    np.testing.assert_allclose(
+        reference, refined, rtol=0.01 * tolerance, atol=0.0001 * tolerance, equal_nan=False
+    )
+    np.testing.assert_allclose(
+        evaluate(plan.eta, plan.shells),
+        refined,
+        rtol=tolerance,
+        atol=0.01 * tolerance,
+        equal_nan=False,
+        err_msg=f"plan={plan}",
+    )
+
+
+def test_automatic_ewald_plan_is_accurate_for_large_cell() -> None:
     k = 2.0 * np.pi / 550.0
     lattice = pcl.RectangularLattice2D(ax=3600.0, ay=3600.0)
     positions = np.asarray([[0.0, 0.0, 0.0], [100.0, 0.0, 10.0]])
-    plan = resolve_ewald_plan(
+    _assert_automatic_ewald_matches_fixed_reference(
         periodic=pcl.PeriodicSpec(lattice, pcl.PeriodicOptions(max_shells=48)),
         k=k,
         k_parallel=np.zeros(2),
         positions=positions,
-        structural_order=6,
+        lmax=3,
     )
-    assert plan.eta > 2.0 * default_ewald_eta(lattice)
-    assert max(plan.shells) <= 48
 
 
-def test_oblique_ewald_plan_uses_actual_exact_band() -> None:
+def test_oblique_ewald_plan_is_accurate_in_exact_band() -> None:
     lattice = pcl.RectangularLattice2D(ax=1500.0, ay=1500.0)
     k = 2.0 * np.pi / 366.6666666666667
     source = pcl.PlaneWave(
@@ -860,19 +952,17 @@ def test_oblique_ewald_plan_uses_actual_exact_band() -> None:
             [600.0, -400.0, 35_000.0],
         ]
     )
-    plan = resolve_ewald_plan(
+    _assert_automatic_ewald_matches_fixed_reference(
         periodic=periodic,
         k=k,
         k_parallel=plane_wave_k_parallel(source),
         positions=positions,
-        structural_order=4,
+        lmax=2,
         max_vertical_offset=366.6666667,
     )
-    assert plan.eta > default_ewald_eta(lattice)
-    assert max(plan.shells) <= 32
 
 
-def test_automatic_ewald_plan_accepts_tall_cell() -> None:
+def test_automatic_ewald_plan_is_accurate_for_tall_cell() -> None:
     k = 2.0 * np.pi / 366.6666666666667
     lattice = pcl.RectangularLattice2D(ax=3544.8765, ay=3544.8765)
     periodic = pcl.PeriodicSpec(
@@ -884,16 +974,13 @@ def test_automatic_ewald_plan_accepts_tall_cell() -> None:
         ),
     )
     positions = np.asarray([[0.0, 0.0, 0.0], [100.0, -80.0, 35_000.0]])
-    plan = resolve_ewald_plan(
+    _assert_automatic_ewald_matches_fixed_reference(
         periodic=periodic,
         k=k,
         k_parallel=np.zeros(2),
         positions=positions,
-        structural_order=4,
+        lmax=2,
     )
-    assert np.isfinite(plan.eta)
-    assert plan.eta > 2.0 * default_ewald_eta(lattice)
-    assert max(plan.shells) <= 64
 
 
 @pytest.mark.reference
@@ -991,26 +1078,61 @@ def test_automatic_ewald_preparation_is_unit_covariant(host: complex) -> None:
     points = np.asarray([[0.0, 0.0, 0.0], [0.25, -0.125, 0.03125], [0.5, 0.375, 0.25]])
     q = np.asarray([0.23, -0.17])
     k = 2.0 * np.pi * host
+    lattice = pcl.RectangularLattice2D(1.6, 1.4)
+    tolerance = 1.0e-9
 
-    def prepare(scale: float):
-        periodic = pcl.PeriodicSpec(
-            pcl.RectangularLattice2D(1.6 * scale, 1.4 * scale),
-            options=pcl.PeriodicOptions(method="ewald", shell_tolerance=1.0e-9, max_shells=32),
+    def evaluate(scale: float, eta: float, shells: tuple[int, int]) -> np.ndarray:
+        return _fixed_ewald_tables(
+            lattice=pcl.RectangularLattice2D(lattice.ax * scale, lattice.ay * scale),
+            k=k / scale,
+            k_parallel=q / scale,
+            positions=points * scale,
+            lmax=1,
+            eta=eta,
+            shells=shells,
         )
-        return resolve_ewald_plan(
+
+    # Anchor every automatic result to a conditioned, overresolved reference,
+    # not just to another output of the same heuristic. A second split and
+    # larger windows check that this reference is insensitive to truncation.
+    eta = 2.0 * default_ewald_eta(lattice)
+    reference = evaluate(1.0, eta, (8, 12))
+    refined = evaluate(1.0, math.sqrt(2.0) * eta, (12, 20))
+    np.testing.assert_allclose(reference, refined, rtol=2e-12, atol=2e-13, equal_nan=False)
+    assert np.all(np.isfinite(refined))
+
+    # Resolve the full Ewald pair domain, including the regular self images.
+    # Adjacent conditioned splits can straddle the selector cutoff on different
+    # platforms; it is the dimensionless structural tables that must agree.
+    tables = []
+    for scale in (1.0, 1.0e-9, 1.0e3):
+        periodic = pcl.PeriodicSpec(
+            pcl.RectangularLattice2D(lattice.ax * scale, lattice.ay * scale),
+            options=pcl.PeriodicOptions(method="ewald", shell_tolerance=tolerance, max_shells=32),
+        )
+        plan = resolve_ewald_plan(
             periodic=periodic,
             k=k / scale,
             k_parallel=q / scale,
             positions=points * scale,
             structural_order=2,
-            max_vertical_offset=0.2 * scale,
         )
-
-    reference = prepare(1.0)
-    for scale in (1.0e-9, 1.0e3):
-        plan = prepare(scale)
-        assert plan.eta * scale == pytest.approx(reference.eta, rel=2.0e-14, abs=0.0)
-        assert plan.shells == reference.shells
+        assert plan.structural_order == 2
+        assert 0 <= min(plan.shells) <= max(plan.shells) <= 32
+        actual = evaluate(scale, plan.eta, plan.shells)
+        np.testing.assert_allclose(
+            actual,
+            refined,
+            rtol=tolerance,
+            atol=0.01 * tolerance,
+            equal_nan=False,
+            err_msg=f"scale={scale:g}, plan={plan}",
+        )
+        tables.append(actual)
+    for actual in tables[1:]:
+        np.testing.assert_allclose(
+            actual, tables[0], rtol=tolerance, atol=0.01 * tolerance, equal_nan=False
+        )
 
 
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.08j])
@@ -1049,7 +1171,8 @@ def test_fixed_shell_selection_resolves_high_order_self_images(host):
         ewald_module._add_self_correction_to_batched_sums(
             sums, local_destination_index=0, k=k, eta=eta
         )
-    assert np.linalg.norm(actual - reference) < 2e-10 * np.linalg.norm(reference)
+    assert np.all(np.isfinite(reference))
+    np.testing.assert_allclose(actual, reference, rtol=1e-10, atol=1e-12, equal_nan=False)
 
 
 def test_near_coplanar_structural_sum_has_smooth_same_plane_limit() -> None:
