@@ -1,6 +1,6 @@
 """CuPy helpers for fixed-shell two-dimensional periodic Ewald sums.
 
-The NumPy periodic operator can adapt shell-by-shell because all convergence
+The low-level NumPy evaluator can adapt shell-by-shell because all convergence
 checks happen on the host.  GPU paths need fixed shell ranges to avoid a
 host/device synchronization after every shell.  This module owns the shared
 CuPy structural-sum evaluator used by periodic postprocessing and by the
@@ -85,6 +85,10 @@ class CupyRealTerms:
     phase_xy: Any
 
 
+# Each entry owns a reciprocal vector and its post-contraction scalar.
+_SamePlaneEntry = tuple[int, int, Any, complex]
+
+
 @dataclass
 class CupyEwaldShellWorkspace:
     """Device-side non-pair metadata cache for one periodic Ewald configuration."""
@@ -100,6 +104,9 @@ class CupyEwaldShellWorkspace:
     )
     real_terms_cache: dict[int, CupyRealTerms] = field(default_factory=dict)
     upper_gamma_terms_cache: dict[int, tuple[int, Any]] = field(default_factory=dict)
+    same_plane_cache: dict[tuple[int, int], tuple[tuple[_SamePlaneEntry, ...], ...]] = field(
+        default_factory=dict
+    )
 
     def reciprocal_terms(self, shell_count: int) -> CupyReciprocalTerms:
         """Return contiguous reciprocal vectors through one fixed shell count."""
@@ -152,6 +159,70 @@ class CupyEwaldShellWorkspace:
         )
         self.upper_gamma_terms_cache[count] = (max_i, out)
         return out
+
+    def same_plane_coefficients(
+        self, shell_count: int, order: int
+    ) -> tuple[tuple[_SamePlaneEntry, ...], ...]:
+        """Prepare pair-invariant coplanar vectors once per fixed layout.
+
+        Preserve shell-by-shell, channel-by-channel contractions. In
+        particular, do not multiply all shells at once or move the final
+        normalization inside the dot product.
+        """
+        key = (shell_count, order)
+        cached = self.same_plane_cache.get(key)
+        if cached is not None:
+            return cached
+        cp = self.cupy
+        reciprocal_terms = self.reciprocal_terms(shell_count)
+        # Use dimensionless powers, as in shifted reciprocal preparation. Raw
+        # gamma/rho powers can overflow under a change of coordinate units
+        # while their ratio to k remains modest.
+        k = complex(self.k)
+        k_abs = abs(k)
+        gamma_scaled = reciprocal_terms.gamma / k_abs
+        rho_scaled = reciprocal_terms.rho / k_abs
+        k_phase = k / k_abs
+        gamma_fun_all = self.upper_gamma_terms(shell_count, order // 2)
+        max_same_n = order // 2
+        result: list[tuple[_SamePlaneEntry, ...]] = []
+        for shell in range(shell_count + 1):
+            entries: list[_SamePlaneEntry] = []
+            start = reciprocal_terms.shell_offsets[shell]
+            stop = reciprocal_terms.shell_offsets[shell + 1]
+            rho = rho_scaled[start:stop]
+            phi = reciprocal_terms.phi[start:stop]
+            gamma = gamma_scaled[start:stop]
+
+            exp_m_phi = {m: cp.exp(1j * m * phi) for m in range(-order, order + 1)}
+            gamma_fun = gamma_fun_all[start:stop, : max_same_n + 1]
+            for degree in range(order + 1):
+                degree_log2 = degree * math.log(2.0)
+                degree_phase = k_phase ** (-(degree + 1)) / (self.lattice.area * k_abs * k_abs)
+                for m in range(-degree, degree + 1):
+                    if (degree - abs(m)) % 2:
+                        continue
+                    log_root = log_spherical_factorial_root(degree, m) - degree_log2
+                    prefactor = (1j) ** m * degree_phase
+                    inner = cp.zeros_like(gamma, dtype=cp.complex128)
+                    for n in range((degree - abs(m)) // 2 + 1):
+                        log_weight = log_root - (
+                            log_factorial(n)
+                            + log_factorial((degree + m) // 2 - n)
+                            + log_factorial((degree - m) // 2 - n)
+                        )
+                        inner += (
+                            gamma_fun[:, n]
+                            * gamma ** (2 * n - 1)
+                            * rho ** (degree - 2 * n)
+                            * math.exp(log_weight)
+                        )
+                    vec = exp_m_phi[m] * inner
+                    entries.append((degree, m, vec, structural_sum_m_normalization(m) * prefactor))
+            result.append(tuple(entries))
+        tables = tuple(result)
+        self.same_plane_cache[key] = tables
+        return tables
 
     def shifted_reciprocal_tables(
         self, shell_count: int, order: int
@@ -1490,52 +1561,16 @@ def ewald_structural_sums_2d_fixed_cupy(
         if n_same < n_pairs and include_shifted_reciprocal:
             max_gamma_index = max(max_gamma_index, int(order) + _SHIFTED_DELTA_SERIES_TERMS)
         reciprocal_terms = workspace.reciprocal_terms(int(reciprocal_shell_count))
-        # Use dimensionless powers, as in shifted reciprocal preparation. Raw
-        # gamma/rho powers can overflow under a change of coordinate units
-        # while their ratio to k remains modest.
-        k_abs = abs(k)
-        gamma_scaled = reciprocal_terms.gamma / k_abs
-        rho_scaled = reciprocal_terms.rho / k_abs
-        k_phase = k / k_abs
-        gamma_fun_all = workspace.upper_gamma_terms(
-            int(reciprocal_shell_count),
-            max_gamma_index,
-        )
-        for shell in range(int(reciprocal_shell_count) + 1):
+        workspace.upper_gamma_terms(int(reciprocal_shell_count), max_gamma_index)
+        tables = workspace.same_plane_coefficients(int(reciprocal_shell_count), order)
+        same_xy = cxy[same_idx]
+        for shell, entries in enumerate(tables):
             start = reciprocal_terms.shell_offsets[shell]
             stop = reciprocal_terms.shell_offsets[shell + 1]
-            kgt = reciprocal_terms.kgt[start:stop]
-            rho = rho_scaled[start:stop]
-            phi = reciprocal_terms.phi[start:stop]
-            gamma = gamma_scaled[start:stop]
-
-            phase_same = cp.exp(-1j * (cxy[same_idx] @ kgt.T))
-            exp_m_phi = {m: cp.exp(1j * m * phi) for m in range(-order, order + 1)}
-            gamma_fun = gamma_fun_all[start:stop, : max_same_n + 1]
-            for degree in range(order + 1):
-                degree_log2 = degree * math.log(2.0)
-                degree_phase = k_phase ** (-(degree + 1)) / (workspace.lattice.area * k_abs * k_abs)
-                for m in range(-degree, degree + 1):
-                    if (degree - abs(m)) % 2:
-                        continue
-                    log_root = log_spherical_factorial_root(degree, m) - degree_log2
-                    prefactor = (1j) ** m * degree_phase
-                    inner = cp.zeros_like(gamma, dtype=cp.complex128)
-                    for n in range((degree - abs(m)) // 2 + 1):
-                        log_weight = log_root - (
-                            log_factorial(n)
-                            + log_factorial((degree + m) // 2 - n)
-                            + log_factorial((degree - m) // 2 - n)
-                        )
-                        inner += (
-                            gamma_fun[:, n]
-                            * gamma ** (2 * n - 1)
-                            * rho ** (degree - 2 * n)
-                            * math.exp(log_weight)
-                        )
-                    vec = exp_m_phi[m] * inner
-                    vals = structural_sum_m_normalization(m) * prefactor * (phase_same @ vec)
-                    sums[same_idx, degree, m + offset] = sums[same_idx, degree, m + offset] + vals
+            phase_same = cp.exp(-1j * (same_xy @ reciprocal_terms.kgt[start:stop].T))
+            for degree, m, vec, prefactor in entries:
+                vals = prefactor * (phase_same @ vec)
+                sums[same_idx, degree, m + offset] = sums[same_idx, degree, m + offset] + vals
 
     if n_same < n_pairs and include_shifted_reciprocal:
         _add_shifted_reciprocal_structural_sums_cupy(

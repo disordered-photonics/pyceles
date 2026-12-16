@@ -182,3 +182,54 @@ def test_fixed_cupy_ewald_can_skip_shifted_reciprocal_but_keep_real_space(
     assert got.shape == (1, 3, 5)
     assert shifted_calls == 0
     assert real_calls == 1
+
+
+@pytest.mark.parametrize("imag", [0.0, 0.0001])
+def test_coplanar_reciprocal_cache_preserves_shell_contractions(monkeypatch, imag):
+    from pyceles.core.periodic.ewald import ewald_structural_sums_2d_batch
+
+    workspace = _workspace()
+    workspace.k += 1j * imag
+    points = np.array([[30.0, -40.0, 0.0], [800.0, -90.0, 0.0]])
+    reciprocal = np.zeros((2, 4, 7), dtype=np.complex128)
+
+    def observe(kind, shell, inc):
+        if kind == "reciprocal":
+            reciprocal[:] += inc
+
+    # The second point crosses a lateral seam; restore its Bloch phase.
+    ewald_structural_sums_2d_batch(
+        lmax_struct=2,
+        structural_order=3,
+        k=workspace.k,
+        lattice=workspace.lattice,
+        k_parallel=workspace.k_parallel,
+        eta=workspace.eta,
+        source=np.zeros(3),
+        destinations=points,
+        real_shells=0,
+        reciprocal_shells=3,
+        _observe_shell=observe,
+    )
+    periods = np.array([workspace.lattice.ax, workspace.lattice.ay])
+    shifts = np.rint(-points[:, :2] / periods) * periods
+    reciprocal *= np.exp(-1j * (shifts @ workspace.k_parallel))[:, None, None]
+    monkeypatch.setattr(ewald_cupy, "_add_real_space_structural_sums_cupy", lambda **_: None)
+
+    def evaluate():
+        return ewald_cupy.ewald_structural_sums_2d_fixed_cupy(
+            relative_source_minus_destination=-points,
+            lmax_struct=2,
+            structural_order=3,
+            workspace=workspace,
+            real_shell_count=0,
+            reciprocal_shell_count=3,
+        )
+
+    first = evaluate()
+    tables = workspace.same_plane_cache[(3, 3)]
+    assert len(tables) == 4
+    assert workspace.same_plane_coefficients(3, 3) is tables
+    np.testing.assert_allclose(first, reciprocal, rtol=2e-12, atol=2e-12)
+    np.testing.assert_array_equal(evaluate(), first)
+    assert workspace.same_plane_coefficients(3, 2) is not tables

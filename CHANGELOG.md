@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and duplicate self-only probes omitted.
   Unresolved automatic plans raise rather than accepting a cap; fully explicit
   discretizations remain expert overrides.
+- CuPy Ewald structural sums retain pair-independent coplanar reciprocal
+  coefficients across source batches.
 
 ### Fixed
 - Native finite translations share a normalized Legendre recurrence.
