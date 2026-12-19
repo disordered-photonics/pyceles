@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Native CuPy LGMRES initializes right-preconditioned Arnoldi from the
+  physical residual. Native CuPy restarted Arnoldi and GCRO retain wide
+  projection coefficients during orthogonalization and solution updates.
 - Native finite translations share a normalized Legendre recurrence.
   Finite translations and real-space periodic sums preserve small transverse
   angles even when the polar cosine rounds to one in magnitude.

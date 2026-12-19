@@ -25,10 +25,12 @@ from .krylov_cupy import (
     _apply_givens_rotation,
     _as_device_matrix,
     _as_device_vector,
-    _dot,
+    _basis_dots,
+    _basis_update,
     _dtype_complex,
-    _mgs_subtract_scaled,
+    _mgs,
     _norm,
+    _norms_block,
     _resolve_accum_dtype,
     _solve_rotated_upper,
 )
@@ -91,27 +93,6 @@ def _chunked_conjugate_rows_product(
         right_chunk = cupy.asarray(right_columns[start:stop, :], dtype=accum_dtype)
         out += left_chunk @ right_chunk
         del left_chunk, right_chunk
-    return out
-
-
-def _recycle_projection(
-    C: Any,
-    vector: Any,
-    *,
-    cupy: Any,
-    accum_dtype: np.dtype,
-) -> Any:
-    """Return ``C^H vector`` without widening a full-space temporary.
-
-    The recycle rank is deliberately small (normally O(10)), so a handful of
-    fused wide-accumulation reductions is preferable to converting the entire
-    vector and recycle basis to complex128 on every Arnoldi step.
-    """
-
-    rank = int(C.shape[1])
-    out = cupy.empty((rank,), dtype=accum_dtype)
-    for index in range(rank):
-        out[index] = _dot(C[:, index], vector, cupy=cupy, accum_dtype=accum_dtype)
     return out
 
 
@@ -199,7 +180,7 @@ def _harmonic_recycle_pair(
         old_u = cupy.asarray(old_space.U, dtype=operator_dtype)
         old_c = cupy.asarray(old_space.C, dtype=operator_dtype)
         u_norms = np.asarray(
-            [_norm(old_u[:, j], cupy=cupy, accum_dtype=accum_dtype) for j in range(old_rank)],
+            cupy.asnumpy(_norms_block(old_u, cupy=cupy, accum_dtype=accum_dtype)),
             dtype=float,
         )
         if not np.all(np.isfinite(u_norms) & (u_norms > 0.0)):
@@ -384,7 +365,7 @@ def gcro_cupy_native(
     true_history: list[float] = []
 
     residual = cupy.array(b_vec, dtype=op_dtype, copy=True) if x0_is_zero else b_vec - apply(x)
-    residual_norm = _norm(residual, cupy=cupy, accum_dtype=acc_dtype)
+    residual_norm = b_norm if x0_is_zero else _norm(residual, cupy=cupy, accum_dtype=acc_dtype)
     relative_residual = residual_norm / b_norm if b_norm > 0.0 else residual_norm
     true_history.append(float(relative_residual))
     if restart_callback is not None:
@@ -402,12 +383,11 @@ def gcro_cupy_native(
     while iterations < maxiter_total and info != 0:
         recycle_rank = 0 if recycle_space is None else int(recycle_space.U.shape[1])
         if recycle_space is not None and recycle_rank > 0:
-            gamma = _recycle_projection(recycle_space.C, residual, cupy=cupy, accum_dtype=acc_dtype)
-            gamma_op = cupy.asarray(gamma, dtype=op_dtype)
-            x += recycle_space.U @ gamma_op
-            residual -= recycle_space.C @ gamma_op
-            projected_norm = _norm(residual, cupy=cupy, accum_dtype=acc_dtype)
-            if projected_norm <= target_abs:
+            gamma = _basis_dots(recycle_space.C.T, residual, accum_dtype=acc_dtype)
+            x = _basis_update(x, gamma, recycle_space.U.T)
+            residual = _basis_update(residual, -gamma, recycle_space.C.T)
+            residual_norm = _norm(residual, cupy=cupy, accum_dtype=acc_dtype)
+            if residual_norm <= target_abs:
                 residual = b_vec - apply(x)
                 residual_norm = _norm(residual, cupy=cupy, accum_dtype=acc_dtype)
                 relative_residual = residual_norm / b_norm if b_norm > 0.0 else residual_norm
@@ -419,7 +399,7 @@ def gcro_cupy_native(
                     converged_reason = "converged"
                     break
 
-        beta = _norm(residual, cupy=cupy, accum_dtype=acc_dtype)
+        beta = residual_norm
         if beta == 0 or not np.isfinite(beta):
             info = iterations if iterations > 0 else maxiter_total
             converged_reason = "breakdown"
@@ -447,31 +427,23 @@ def gcro_cupy_native(
         for col in range(cycle_steps):
             w = apply(V[col, :])
             initial_w_norm = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-            w_owned = False
+            projected = False
             if recycle_space is not None and coupling is not None:
-                b_col = _recycle_projection(recycle_space.C, w, cupy=cupy, accum_dtype=acc_dtype)
+                b_col = _basis_dots(recycle_space.C.T, w, accum_dtype=acc_dtype)
                 coupling[:, col] = b_col
-                # ``apply`` may return an alias of ``V[col, :]``.  The
-                # recycle correction is the first mutating operation, so make
-                # ownership explicit before applying it in place.
-                w = cupy.array(w, dtype=op_dtype, copy=True)
-                w_owned = True
-                w -= recycle_space.C @ cupy.asarray(b_col, dtype=op_dtype)
+                w = _basis_update(w, -b_col, recycle_space.C.T)
+                projected = True
 
-            for row in range(col + 1):
-                value = _dot(V[row, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                H_rot[col, row] = value
-                Hbar[row, col] = value
-                w, w_owned = _mgs_subtract_scaled(w, V[row, :], value, cupy=cupy, owns_w=w_owned)
-            if reorthogonalize:
-                for row in range(col + 1):
-                    value = _dot(V[row, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                    H_rot[col, row] += value
-                    Hbar[row, col] += value
-                    w, w_owned = _mgs_subtract_scaled(
-                        w, V[row, :], value, cupy=cupy, owns_w=w_owned
-                    )
-
+            w = _mgs(
+                w,
+                V[: col + 1],
+                H_rot[col, : col + 1],
+                cupy=cupy,
+                accum_dtype=acc_dtype,
+                reorthogonalize=reorthogonalize,
+                owned=projected,
+            )
+            Hbar[: col + 1, col] = H_rot[col, : col + 1]
             h_next = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
             H_rot[col, col + 1] = h_next
             Hbar[col + 1, col] = h_next
@@ -517,11 +489,16 @@ def gcro_cupy_native(
             accum_dtype=acc_dtype,
             breakdown_tol=breakdown,
         )
-        y_op = cupy.asarray(y, dtype=op_dtype)
-        correction = y_op @ V[:k_used, :]
         if recycle_space is not None and coupling is not None:
-            correction -= recycle_space.U @ cupy.asarray(coupling[:, :k_used] @ y, dtype=op_dtype)
-        x += cupy.asarray(correction, dtype=op_dtype)
+            # Form the correction before adding it to x: the Arnoldi and
+            # recycle contributions can cancel. Keep both sets of weights in
+            # accumulation precision, without concatenating the two bases.
+            correction = _basis_update(cupy.zeros_like(x), y, V[:k_used, :])
+            correction = _basis_update(correction, -(coupling[:, :k_used] @ y), recycle_space.U.T)
+            x += correction
+            del correction
+        else:
+            x = _basis_update(x, y, V[:k_used, :])
 
         terminal_by_proxy = bool(
             cycle_breakdown or proxy_abs <= target_abs or iterations >= maxiter_total

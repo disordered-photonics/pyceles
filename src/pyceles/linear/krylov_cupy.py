@@ -217,7 +217,7 @@ def _norm(v: Any, *, cupy: Any, accum_dtype: np.dtype) -> float:
 
 
 @cache
-def _mgs_update_kernel(operator_dtype_name: str) -> Any:
+def _mgs_update_kernel(operator_dtype_name: str, accum_dtype_name: str) -> Any:
     """Return the elementwise kernel for one scalar MGS projection update."""
     from pyceles._optional import import_cupy
 
@@ -228,45 +228,21 @@ def _mgs_update_kernel(operator_dtype_name: str) -> Any:
             "Native CuPy MGS updates support complex64 and complex128 vectors. "
             f"Got {operator_dtype.name}."
         )
+    expression = "y = x - alpha * basis"
+    if operator_dtype.name != accum_dtype_name:
+        # Keep the subtraction in double precision and let each component
+        # use fused multiply-adds before rounding into the stored vector.
+        expression = """
+        const double re = (x.real() - alpha.real() * basis.real()) + alpha.imag() * basis.imag();
+        const double im = (x.imag() - alpha.real() * basis.imag()) - alpha.imag() * basis.real();
+        y = complex<float>(re, im);
+        """
     return cupy.ElementwiseKernel(
-        f"{operator_dtype.name} x, {operator_dtype.name} basis, {operator_dtype.name} alpha",
+        f"{operator_dtype.name} x, {operator_dtype.name} basis, {accum_dtype_name} alpha",
         f"{operator_dtype.name} y",
-        "y = x - alpha * basis",
-        f"pyceles_mgs_subtract_scaled_{operator_dtype.name}",
+        expression,
+        f"pyceles_mgs_subtract_scaled_{operator_dtype.name}_{accum_dtype_name}",
     )
-
-
-def _mgs_subtract_scaled(
-    w: Any,
-    basis: Any,
-    coefficient: Any,
-    *,
-    cupy: Any,
-    owns_w: bool,
-) -> tuple[Any, bool]:
-    """Subtract one scaled MGS basis vector while preserving alias safety.
-
-    The first update cannot assume that ``w`` is privately owned: an operator
-    or preconditioner is allowed to return a view of its input.  That update
-    therefore writes to a separate vector.  Subsequent updates reuse that
-    owned vector in place, avoiding the product temporary and the second full
-    vector write performed by ``w - alpha * basis``.
-    """
-    values = cupy.asarray(w)
-    direction = cupy.asarray(basis, dtype=values.dtype)
-    if int(values.ndim) != 1 or int(direction.ndim) != 1:
-        raise ValueError("MGS update operands must be one-dimensional.")
-    if tuple(values.shape) != tuple(direction.shape):
-        raise ValueError(
-            f"MGS update operands must have matching shapes. Got {values.shape} and "
-            f"{direction.shape}."
-        )
-    alpha = cupy.asarray(coefficient, dtype=values.dtype)
-    if int(alpha.size) != 1:
-        raise ValueError(f"MGS coefficient must be scalar. Got shape={alpha.shape}.")
-    output = values if owns_w else cupy.empty(values.shape, dtype=values.dtype)
-    _mgs_update_kernel(np.dtype(values.dtype).name)(values, direction, alpha, output)
-    return output, True
 
 
 def _norms_block(v: Any, *, cupy: Any, accum_dtype: np.dtype) -> Any:
@@ -328,45 +304,69 @@ def _solve_block_least_squares(
     return cupy.linalg.lstsq(h_acc, g_acc, rcond=None)[0]
 
 
-def _row_basis_combination(
+def _basis_dots(rows: Any, vector: Any, *, accum_dtype: np.dtype) -> Any:
+    """Reduce all conjugate row products together, widening before products."""
+    kernel = _dot_reduction_kernel(np.dtype(rows.dtype).name, accum_dtype.name)
+    return kernel(rows, vector[None, :], axis=1)
+
+
+@cache
+def _mixed_basis_update_kernel() -> Any:
+    from pyceles._optional import import_cupy
+
+    cupy, _ = import_cupy()
+    return cupy.ElementwiseKernel(
+        "complex64 x, raw complex128 weights, raw complex64 basis, int64 n",
+        "complex64 y",
+        """
+        complex<double> sum(0.0, 0.0);
+        for (long long row = 0; row < weights.size(); ++row) {
+            sum += weights[row] * complex<double>(basis[row * n + i]);
+        }
+        y = complex<float>(complex<double>(x) + sum);
+        """,
+        "pyceles_mixed_basis_update",
+    )
+
+
+def _basis_update(x: Any, weights: Any, rows: Any) -> Any:
+    """Compute x + weights @ rows, rounding only after the final addition."""
+    if rows.dtype == weights.dtype:
+        return x + weights @ rows
+    return _mixed_basis_update_kernel()(x, weights, rows, np.int64(rows.shape[1]))
+
+
+def _mgs(
+    w: Any,
+    rows: Any,
     coefficients: Any,
-    v_rows: Any,
     *,
     cupy: Any,
     accum_dtype: np.dtype,
-    workspace_bytes: int = 64 * 1024**2,
+    reorthogonalize: bool,
+    owned: bool = False,
 ) -> Any:
-    """Return ``coefficients @ V`` without promoting the entire row basis.
-
-    CGS coefficients and this contraction retain accumulation precision; only
-    the final vector is narrowed to the stored basis dtype. Chunking output
-    columns bounds the widened basis plus product to ``workspace_bytes``
-    (apart from the minimum one-column case and library workspace), without
-    splitting any dot product across chunks. The result allocation is separate.
-    """
-
-    basis = cupy.asarray(v_rows)
-    weights = cupy.asarray(coefficients, dtype=accum_dtype)
-    if np.dtype(basis.dtype) == np.dtype(accum_dtype):
-        return weights @ basis
-
-    n_rows, n = (int(value) for value in basis.shape)
-    result = cupy.empty((n,), dtype=basis.dtype)
-    if n == 0:
-        return result
-    if n_rows == 0:
-        result.fill(0)
-        return result
-    bytes_per_column = (n_rows + 1) * int(np.dtype(accum_dtype).itemsize)
-    chunk = max(1, min(n, int(workspace_bytes) // bytes_per_column))
-    for start in range(0, n, chunk):
-        stop = min(n, start + chunk)
-        # Copy/cast a possibly strided slice directly into one packed buffer.
-        widened = cupy.empty((n_rows, stop - start), dtype=accum_dtype)
-        widened[...] = basis[:, start:stop]
-        result[start:stop] = weights @ widened
-        del widened
-    return result
+    """Fill one Hessenberg column, retaining sequential MGS dependencies."""
+    if w.shape != rows.shape[1:] or w.dtype != rows.dtype:
+        raise ValueError("MGS input must match the Arnoldi basis row shape and dtype.")
+    dot = _dot_reduction_kernel(rows.dtype.name, accum_dtype.name)
+    subtract = _mgs_update_kernel(rows.dtype.name, accum_dtype.name)
+    # An operator may return a view of its input. Only the first projection
+    # needs separate storage, all later projections update that buffer.
+    output = w if owned else cupy.empty(w.shape, dtype=w.dtype)
+    for sweep in range(2 if reorthogonalize else 1):
+        # Direct reduction outputs avoid a scalar copy per projection. The
+        # second sweep contributes a single vector add to the Hessenberg row.
+        target = cupy.empty(coefficients.shape, dtype=accum_dtype) if sweep else coefficients
+        for k in range(rows.shape[0]):
+            value = target[k : k + 1].reshape(())
+            direction = rows[k]
+            dot(direction, w, out=value)
+            subtract(w, direction, value, output)
+            w = output
+        if sweep:
+            coefficients += target
+    return w
 
 
 def _block_basis_projection(
@@ -984,277 +984,29 @@ def gmres_cupy_native(
     another restarted cycle is required. ``compute_final_residual=False`` skips
     only a terminal residual evaluation when no further cycle will be started.
     """
-    b_dtype_obj = getattr(b, "dtype", None)
-    b_dtype = np.dtype(np.asarray(b).dtype if b_dtype_obj is None else b_dtype_obj)
-    orth_mode = str(orthogonalization).lower()
-    if orth_mode not in {"mgs", "cgs"}:
-        raise ValueError("`orthogonalization` must be 'mgs' or 'cgs'.")
-    cgs_refine_mode = str(cgs_refinement).lower()
-    if cgs_refine_mode not in {"never", "ifneeded", "always"}:
-        raise ValueError("`cgs_refinement` must be 'never', 'ifneeded', or 'always'.")
-    if float(happy_breakdown_tol) < 0.0:
-        raise ValueError("`happy_breakdown_tol` must be >= 0.")
-    # ``compute_final_residual`` controls only the optional terminal diagnostic.
-    # A physical residual is always rebuilt when another restarted cycle is
-    # required; otherwise the next Krylov space would start from the wrong
-    # vector even if the Arnoldi residual norm proxy were accurate.
-    op_dtype = _dtype_complex(
-        operator_dtype if operator_dtype is not None else np.result_type(b_dtype, np.complex64),
-        name="operator_dtype",
+    return _restarted_gmres(
+        A_mv,
+        b,
+        method="gmres",
+        cupy=cupy,
+        x0=x0,
+        preconditioner=preconditioner,
+        rtol=rtol,
+        atol=atol,
+        restart=restart,
+        maxiter=maxiter,
+        operator_dtype=operator_dtype,
+        accum_dtype=accum_dtype,
+        callback=callback,
+        restart_callback=restart_callback,
+        record_preconditioned_history=record_preconditioned_history,
+        orthogonalization=orthogonalization,
+        cgs_refinement=cgs_refinement,
+        reorthogonalize=reorthogonalize,
+        breakdown_tol=breakdown_tol,
+        happy_breakdown_tol=happy_breakdown_tol,
+        compute_final_residual=compute_final_residual,
     )
-    acc_dtype = _resolve_accum_dtype(op_dtype, accum_dtype)
-    b_vec = _as_device_vector(b, cupy=cupy, dtype=op_dtype, name="b")
-    n = int(b_vec.size)
-    restart_n = min(max(1, int(restart)), max(1, n))
-    maxiter_total = int(maxiter) if maxiter is not None else n * 10
-    if maxiter_total < 1:
-        raise ValueError("`maxiter` must be >= 1 when provided.")
-    x_vec = (
-        cupy.zeros_like(b_vec, dtype=op_dtype)
-        if x0 is None
-        else _as_device_vector(x0, cupy=cupy, dtype=op_dtype, name="x0")
-    )
-    if int(x_vec.size) != n:
-        raise ValueError(f"`x0` size {int(x_vec.size)} does not match `b` size {n}.")
-    x0_is_zero = x0 is None
-
-    def _apply(op: Callable[[Any], Any], vec: Any) -> Any:
-        return _as_device_vector(
-            op(cupy.asarray(vec, dtype=op_dtype)), cupy=cupy, dtype=op_dtype, name="op(x)"
-        )
-
-    def _apply_minv(vec: Any) -> Any:
-        if preconditioner is None:
-            return cupy.asarray(vec, dtype=op_dtype)
-        return _as_device_vector(
-            preconditioner(cupy.asarray(vec, dtype=op_dtype)),
-            cupy=cupy,
-            dtype=op_dtype,
-            name="M^-1(x)",
-        )
-
-    def _true_residual_stats(x_curr: Any) -> tuple[float, float, Any]:
-        r_true = b_vec - _apply(A_mv, x_curr)
-        abs_norm = _norm(r_true, cupy=cupy, accum_dtype=acc_dtype)
-        rel_norm = abs_norm / b_norm if b_norm > 0 else abs_norm
-        return abs_norm, rel_norm, r_true
-
-    b_norm = _norm(b_vec, cupy=cupy, accum_dtype=acc_dtype)
-    target_abs = _absolute_residual_target(b_norm, rtol=rtol, atol=atol)
-    eps = float(np.finfo(op_dtype.char).eps)
-    breakdown_tol_f = float(breakdown_tol)
-    Mb_norm = _norm(_apply_minv(b_vec), cupy=cupy, accum_dtype=acc_dtype)
-    ptol = Mb_norm * min(1.0, target_abs / b_norm) if b_norm > 0 else target_abs
-    precond_hist: list[float] = []
-    true_hist: list[float] = []
-    iterations = 0
-    info = maxiter_total
-    converged_reason = "maxiter_reached"
-    residual_norm: float
-    relative_residual: float
-    need_pr_rel = bool(callback is not None or record_preconditioned_history)
-    givens_residual = cupy.empty(
-        (), dtype=np.float64 if acc_dtype == np.dtype(np.complex128) else np.float32
-    )
-
-    def _record_true_residual(rel_norm: float) -> None:
-        true_hist.append(float(rel_norm))
-        if restart_callback is not None:
-            restart_callback(float(rel_norm))
-
-    if x0_is_zero:
-        residual_norm = float(b_norm)
-        relative_residual = 1.0 if b_norm > 0 else 0.0
-        r_true = cupy.asarray(b_vec, dtype=op_dtype)
-        x0_is_zero = False
-    else:
-        residual_norm, relative_residual, r_true = _true_residual_stats(x_vec)
-    _record_true_residual(relative_residual)
-    if residual_norm <= target_abs:
-        info = 0
-        converged_reason = "converged"
-
-    while iterations < maxiter_total and info != 0:
-        z0 = _apply_minv(r_true)
-        beta = _norm(z0, cupy=cupy, accum_dtype=acc_dtype)
-        # This residual carries source amplitude; only zero has no direction.
-        # Arnoldi breakdown tests below operate on normalized basis vectors.
-        if beta == 0:
-            info = iterations if iterations > 0 else maxiter_total
-            converged_reason = "breakdown"
-            break
-
-        cycle_steps = min(restart_n, maxiter_total - iterations)
-        # Every Arnoldi vector is written before it is read.  Avoid clearing
-        # the full basis (which can be a substantial device-memory bandwidth
-        # cost for large restarts); Hessenberg and recurrence arrays below
-        # remain zero-initialized because their structural zeros are used.
-        V = cupy.empty((cycle_steps + 1, n), dtype=op_dtype)
-        H = cupy.zeros((cycle_steps, cycle_steps + 1), dtype=acc_dtype)
-        cs = cupy.zeros((cycle_steps,), dtype=acc_dtype)
-        sn = cupy.zeros((cycle_steps,), dtype=acc_dtype)
-        g = cupy.zeros((cycle_steps + 1,), dtype=acc_dtype)
-        V[0, :] = z0 / beta
-        g[0] = beta
-        k_used = 0
-        cycle_breakdown = False
-        cycle_breakdown_reason = "breakdown"
-        cycle_presid = float("nan")
-
-        for col in range(cycle_steps):
-            w = _apply_minv(_apply(A_mv, V[col, :]))
-            h0 = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-            if orth_mode == "mgs":
-                w_owned = False
-                for k in range(col + 1):
-                    hik = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                    H[col, k] = hik
-                    w, w_owned = _mgs_subtract_scaled(w, V[k, :], hik, cupy=cupy, owns_w=w_owned)
-                if reorthogonalize:
-                    for k in range(col + 1):
-                        hik2 = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                        H[col, k] = H[col, k] + hik2
-                        w, w_owned = _mgs_subtract_scaled(
-                            w, V[k, :], hik2, cupy=cupy, owns_w=w_owned
-                        )
-            else:
-                h_row = cupy.zeros((col + 1,), dtype=acc_dtype)
-                for k in range(col + 1):
-                    h_row[k] = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                H[col, : col + 1] = h_row
-                w = w - _row_basis_combination(
-                    h_row, V[: col + 1, :], cupy=cupy, accum_dtype=acc_dtype
-                )
-                run_cgs_refine = False
-                if cgs_refine_mode == "always":
-                    run_cgs_refine = True
-                elif cgs_refine_mode == "ifneeded":
-                    h1 = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-                    run_cgs_refine = h1 <= 0.5 * h0
-                if run_cgs_refine:
-                    h_row2 = cupy.zeros((col + 1,), dtype=acc_dtype)
-                    for k in range(col + 1):
-                        h_row2[k] = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                    H[col, : col + 1] = H[col, : col + 1] + h_row2
-                    w = w - _row_basis_combination(
-                        h_row2, V[: col + 1, :], cupy=cupy, accum_dtype=acc_dtype
-                    )
-
-            h_next = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-            H[col, col + 1] = h_next
-            happy_tol = max(breakdown_tol_f, float(happy_breakdown_tol) * max(h0, eps))
-            if h_next > happy_tol:
-                V[col + 1, :] = w / h_next
-            if h_next <= eps * max(h0, eps):
-                H[col, col + 1] = cupy.asarray(0.0 + 0.0j, dtype=acc_dtype)
-                cycle_breakdown = True
-                cycle_breakdown_reason = "breakdown"
-            elif h_next <= happy_tol:
-                H[col, col + 1] = cupy.asarray(0.0 + 0.0j, dtype=acc_dtype)
-                cycle_breakdown = True
-                cycle_breakdown_reason = "happy_breakdown"
-
-            pr_abs = _apply_givens_rotation(H, cs, sn, g, col, residual=givens_residual)
-
-            k_used = col + 1
-            iterations += 1
-            pr_rel = (pr_abs / b_norm if b_norm > 0 else pr_abs) if need_pr_rel else float("nan")
-            cycle_presid = pr_abs
-            if record_preconditioned_history:
-                precond_hist.append(pr_rel)
-            if callback is not None:
-                callback(pr_rel)
-            if cycle_breakdown or pr_abs <= ptol or iterations >= maxiter_total:
-                break
-
-        if k_used <= 0:
-            info = iterations if iterations > 0 else maxiter_total
-            converged_reason = "breakdown"
-            break
-
-        y = _solve_rotated_upper(
-            H,
-            g,
-            k_used=k_used,
-            cupy=cupy,
-            accum_dtype=acc_dtype,
-            breakdown_tol=max(breakdown_tol_f, eps),
-        )
-        # The projected coefficients are solved in accumulation precision, but
-        # the stored Arnoldi basis remains in operator precision. Cast the
-        # small coefficient vector first; otherwise CuPy promotes the entire
-        # ``(k_used, n)`` basis to complex128 for this product.
-        y_op = cupy.asarray(y, dtype=op_dtype)
-        x_vec = x_vec + cupy.asarray(y_op @ V[:k_used, :], dtype=op_dtype)
-        # The next restart allocates a fresh basis.  Drop the completed cycle
-        # before any physical-residual matvec so two full Arnoldi bases cannot
-        # overlap at the restart boundary.
-        del V, H, cs, sn, g, y, z0
-        terminal_by_proxy = bool(
-            cycle_breakdown or cycle_presid <= ptol or iterations >= maxiter_total
-        )
-        # A physical residual is mandatory whenever another restarted cycle may
-        # follow.  At a terminal boundary it is optional and controlled by the
-        # public ``compute_final_residual`` policy.
-        if (not terminal_by_proxy) or bool(compute_final_residual):
-            residual_norm, relative_residual, r_true = _true_residual_stats(x_vec)
-            _record_true_residual(relative_residual)
-            if residual_norm <= target_abs:
-                info = 0
-                converged_reason = "converged"
-                break
-            if cycle_breakdown:
-                info = iterations if iterations > 0 else maxiter_total
-                converged_reason = cycle_breakdown_reason
-                break
-            if iterations >= maxiter_total:
-                info = iterations
-                converged_reason = "maxiter_reached"
-                break
-            continue
-        residual_norm = float("nan")
-        relative_residual = float("nan")
-        if cycle_breakdown:
-            info = iterations if iterations > 0 else maxiter_total
-            converged_reason = cycle_breakdown_reason
-        elif cycle_presid <= ptol:
-            info = 0
-            converged_reason = "converged"
-        else:
-            info = iterations
-            converged_reason = "maxiter_reached"
-        break
-
-    return CuPyGMRESNativeResult(
-        x=x_vec,
-        info=int(info),
-        iterations=int(iterations),
-        residual_norm=float(residual_norm),
-        relative_residual=float(relative_residual),
-        converged_reason=str(converged_reason),
-        preconditioned_history=np.asarray(precond_hist, dtype=float),
-        true_history=np.asarray(true_hist, dtype=float),
-    )
-
-
-def _preconditioner_accepts_state(preconditioner: Callable[[Any], Any] | None) -> bool:
-    if preconditioner is None:
-        return False
-    try:
-        sig = inspect.signature(preconditioner)
-    except (TypeError, ValueError):
-        return False
-    params = list(sig.parameters.values())
-    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
-        return True
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-        return True
-    positional = [
-        p
-        for p in params
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    return len(positional) >= 2
 
 
 def fgmres_cupy_native(
@@ -1288,254 +1040,28 @@ def fgmres_cupy_native(
     another restarted cycle is required. ``compute_final_residual=False`` skips
     only a terminal residual evaluation when no further cycle will be started.
     """
-    b_dtype_obj = getattr(b, "dtype", None)
-    b_dtype = np.dtype(np.asarray(b).dtype if b_dtype_obj is None else b_dtype_obj)
-    orth_mode = str(orthogonalization).lower()
-    if orth_mode not in {"mgs", "cgs"}:
-        raise ValueError("`orthogonalization` must be 'mgs' or 'cgs'.")
-    cgs_refine_mode = str(cgs_refinement).lower()
-    if cgs_refine_mode not in {"never", "ifneeded", "always"}:
-        raise ValueError("`cgs_refinement` must be 'never', 'ifneeded', or 'always'.")
-    if float(happy_breakdown_tol) < 0.0:
-        raise ValueError("`happy_breakdown_tol` must be >= 0.")
-    op_dtype = _dtype_complex(
-        operator_dtype if operator_dtype is not None else np.result_type(b_dtype, np.complex64),
-        name="operator_dtype",
-    )
-    acc_dtype = _resolve_accum_dtype(op_dtype, accum_dtype)
-    b_vec = _as_device_vector(b, cupy=cupy, dtype=op_dtype, name="b")
-    n = int(b_vec.size)
-    restart_n = min(max(1, int(restart)), max(1, n))
-    maxiter_total = int(maxiter) if maxiter is not None else n * 10
-    if maxiter_total < 1:
-        raise ValueError("`maxiter` must be >= 1 when provided.")
-    x_vec = (
-        cupy.zeros_like(b_vec, dtype=op_dtype)
-        if x0 is None
-        else _as_device_vector(x0, cupy=cupy, dtype=op_dtype, name="x0")
-    )
-    if int(x_vec.size) != n:
-        raise ValueError(f"`x0` size {int(x_vec.size)} does not match `b` size {n}.")
-    x0_is_zero = x0 is None
-
-    accepts_state = _preconditioner_accepts_state(preconditioner)
-
-    def _apply(op: Callable[[Any], Any], vec: Any) -> Any:
-        return _as_device_vector(
-            op(cupy.asarray(vec, dtype=op_dtype)), cupy=cupy, dtype=op_dtype, name="op(x)"
-        )
-
-    def _apply_flexible_minv(vec: Any, *, iteration: int, cycle_iteration: int) -> Any:
-        if preconditioner is None:
-            return cupy.asarray(vec, dtype=op_dtype)
-        v = cupy.asarray(vec, dtype=op_dtype)
-        if accepts_state:
-            iter_state = {
-                "iteration": int(iteration),
-                "cycle_iteration": int(cycle_iteration),
-            }
-            out = preconditioner(v, iter_state)
-        else:
-            out = preconditioner(v)
-        return _as_device_vector(out, cupy=cupy, dtype=op_dtype, name="M_i^-1(x)")
-
-    def _true_residual_stats(x_curr: Any) -> tuple[float, float, Any]:
-        r_true = b_vec - _apply(A_mv, x_curr)
-        abs_norm = _norm(r_true, cupy=cupy, accum_dtype=acc_dtype)
-        rel_norm = abs_norm / b_norm if b_norm > 0 else abs_norm
-        return abs_norm, rel_norm, r_true
-
-    b_norm = _norm(b_vec, cupy=cupy, accum_dtype=acc_dtype)
-    target_abs = _absolute_residual_target(b_norm, rtol=rtol, atol=atol)
-    eps = float(np.finfo(op_dtype.char).eps)
-    breakdown_tol_f = float(breakdown_tol)
-    ptol = target_abs
-    precond_hist: list[float] = []
-    true_hist: list[float] = []
-    iterations = 0
-    info = maxiter_total
-    converged_reason = "maxiter_reached"
-    residual_norm: float
-    relative_residual: float
-    need_pr_rel = bool(callback is not None or record_preconditioned_history)
-    givens_residual = cupy.empty(
-        (), dtype=np.float64 if acc_dtype == np.dtype(np.complex128) else np.float32
-    )
-
-    def _record_true_residual(rel_norm: float) -> None:
-        true_hist.append(float(rel_norm))
-        if restart_callback is not None:
-            restart_callback(float(rel_norm))
-
-    if x0_is_zero:
-        residual_norm = float(b_norm)
-        relative_residual = 1.0 if b_norm > 0 else 0.0
-        r_true = cupy.asarray(b_vec, dtype=op_dtype)
-        x0_is_zero = False
-    else:
-        residual_norm, relative_residual, r_true = _true_residual_stats(x_vec)
-    _record_true_residual(relative_residual)
-    if residual_norm <= target_abs:
-        info = 0
-        converged_reason = "converged"
-
-    while iterations < maxiter_total and info != 0:
-        beta = _norm(r_true, cupy=cupy, accum_dtype=acc_dtype)
-        if beta == 0:
-            info = iterations if iterations > 0 else maxiter_total
-            converged_reason = "breakdown"
-            break
-
-        cycle_steps = min(restart_n, maxiter_total - iterations)
-        V = cupy.empty((cycle_steps + 1, n), dtype=op_dtype)
-        Z = cupy.empty((cycle_steps, n), dtype=op_dtype)
-        H = cupy.zeros((cycle_steps, cycle_steps + 1), dtype=acc_dtype)
-        cs = cupy.zeros((cycle_steps,), dtype=acc_dtype)
-        sn = cupy.zeros((cycle_steps,), dtype=acc_dtype)
-        g = cupy.zeros((cycle_steps + 1,), dtype=acc_dtype)
-        V[0, :] = r_true / beta
-        g[0] = beta
-        k_used = 0
-        cycle_breakdown = False
-        cycle_breakdown_reason = "breakdown"
-        cycle_presid = float("nan")
-
-        for col in range(cycle_steps):
-            z = _apply_flexible_minv(V[col, :], iteration=iterations, cycle_iteration=col)
-            Z[col, :] = z
-            w = _apply(A_mv, z)
-            # An absent/identity preconditioner returns a view of V[col].
-            # Keeping z until the next iteration would pin the completed V
-            # across restart cleanup and the next basis allocation.
-            del z
-            h0 = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-
-            if orth_mode == "mgs":
-                w_owned = False
-                for k in range(col + 1):
-                    hik = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                    H[col, k] = hik
-                    w, w_owned = _mgs_subtract_scaled(w, V[k, :], hik, cupy=cupy, owns_w=w_owned)
-                if reorthogonalize:
-                    for k in range(col + 1):
-                        hik2 = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                        H[col, k] = H[col, k] + hik2
-                        w, w_owned = _mgs_subtract_scaled(
-                            w, V[k, :], hik2, cupy=cupy, owns_w=w_owned
-                        )
-            else:
-                h_row = cupy.zeros((col + 1,), dtype=acc_dtype)
-                for k in range(col + 1):
-                    h_row[k] = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                H[col, : col + 1] = h_row
-                w = w - _row_basis_combination(
-                    h_row, V[: col + 1, :], cupy=cupy, accum_dtype=acc_dtype
-                )
-                run_cgs_refine = False
-                if cgs_refine_mode == "always":
-                    run_cgs_refine = True
-                elif cgs_refine_mode == "ifneeded":
-                    h1 = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-                    run_cgs_refine = h1 <= 0.5 * h0
-                if run_cgs_refine:
-                    h_row2 = cupy.zeros((col + 1,), dtype=acc_dtype)
-                    for k in range(col + 1):
-                        h_row2[k] = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                    H[col, : col + 1] = H[col, : col + 1] + h_row2
-                    w = w - _row_basis_combination(
-                        h_row2, V[: col + 1, :], cupy=cupy, accum_dtype=acc_dtype
-                    )
-
-            h_next = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-            H[col, col + 1] = h_next
-            happy_tol = max(breakdown_tol_f, float(happy_breakdown_tol) * max(h0, eps))
-            if h_next > happy_tol:
-                V[col + 1, :] = w / h_next
-            if h_next <= eps * max(h0, eps):
-                H[col, col + 1] = cupy.asarray(0.0 + 0.0j, dtype=acc_dtype)
-                cycle_breakdown = True
-                cycle_breakdown_reason = "breakdown"
-            elif h_next <= happy_tol:
-                H[col, col + 1] = cupy.asarray(0.0 + 0.0j, dtype=acc_dtype)
-                cycle_breakdown = True
-                cycle_breakdown_reason = "happy_breakdown"
-
-            pr_abs = _apply_givens_rotation(H, cs, sn, g, col, residual=givens_residual)
-
-            k_used = col + 1
-            iterations += 1
-            pr_rel = (pr_abs / b_norm if b_norm > 0 else pr_abs) if need_pr_rel else float("nan")
-            cycle_presid = pr_abs
-            if record_preconditioned_history:
-                precond_hist.append(pr_rel)
-            if callback is not None:
-                callback(pr_rel)
-            if cycle_breakdown or pr_abs <= ptol or iterations >= maxiter_total:
-                break
-
-        if k_used <= 0:
-            info = iterations if iterations > 0 else maxiter_total
-            converged_reason = "breakdown"
-            break
-
-        y = _solve_rotated_upper(
-            H,
-            g,
-            k_used=k_used,
-            cupy=cupy,
-            accum_dtype=acc_dtype,
-            breakdown_tol=max(breakdown_tol_f, eps),
-        )
-        y_op = cupy.asarray(y, dtype=op_dtype)
-        x_vec = x_vec + cupy.asarray(y_op @ Z[:k_used, :], dtype=op_dtype)
-        # The next restart allocates a fresh basis.  Drop the completed cycle
-        # before any physical-residual matvec so two full Arnoldi bases cannot
-        # overlap at the restart boundary.
-        del V, Z, H, cs, sn, g, y
-        terminal_by_proxy = bool(
-            cycle_breakdown or cycle_presid <= ptol or iterations >= maxiter_total
-        )
-        # A physical residual is mandatory whenever another restarted cycle may
-        # follow.  At a terminal boundary it is optional and controlled by the
-        # public ``compute_final_residual`` policy.
-        if (not terminal_by_proxy) or bool(compute_final_residual):
-            residual_norm, relative_residual, r_true = _true_residual_stats(x_vec)
-            _record_true_residual(relative_residual)
-            if residual_norm <= target_abs:
-                info = 0
-                converged_reason = "converged"
-                break
-            if cycle_breakdown:
-                info = iterations if iterations > 0 else maxiter_total
-                converged_reason = cycle_breakdown_reason
-                break
-            if iterations >= maxiter_total:
-                info = iterations
-                converged_reason = "maxiter_reached"
-                break
-            continue
-        residual_norm = float("nan")
-        relative_residual = float("nan")
-        if cycle_breakdown:
-            info = iterations if iterations > 0 else maxiter_total
-            converged_reason = cycle_breakdown_reason
-        elif cycle_presid <= ptol:
-            info = 0
-            converged_reason = "converged"
-        else:
-            info = iterations
-            converged_reason = "maxiter_reached"
-        break
-
-    return CuPyGMRESNativeResult(
-        x=x_vec,
-        info=int(info),
-        iterations=int(iterations),
-        residual_norm=float(residual_norm),
-        relative_residual=float(relative_residual),
-        converged_reason=str(converged_reason),
-        preconditioned_history=np.asarray(precond_hist, dtype=float),
-        true_history=np.asarray(true_hist, dtype=float),
+    return _restarted_gmres(
+        A_mv,
+        b,
+        method="fgmres",
+        cupy=cupy,
+        x0=x0,
+        preconditioner=preconditioner,
+        rtol=rtol,
+        atol=atol,
+        restart=restart,
+        maxiter=maxiter,
+        operator_dtype=operator_dtype,
+        accum_dtype=accum_dtype,
+        callback=callback,
+        restart_callback=restart_callback,
+        record_preconditioned_history=record_preconditioned_history,
+        orthogonalization=orthogonalization,
+        cgs_refinement=cgs_refinement,
+        reorthogonalize=reorthogonalize,
+        breakdown_tol=breakdown_tol,
+        happy_breakdown_tol=happy_breakdown_tol,
+        compute_final_residual=compute_final_residual,
     )
 
 
@@ -1576,6 +1102,84 @@ def lgmres_cupy_native(
     """
     if prepend_outer_v:
         raise ValueError("`prepend_outer_v=True` is not supported in the native CuPy LGMRES path.")
+    return _restarted_gmres(
+        A_mv,
+        b,
+        method="lgmres",
+        cupy=cupy,
+        x0=x0,
+        preconditioner=preconditioner,
+        rtol=rtol,
+        atol=atol,
+        restart=restart,
+        maxiter=maxiter,
+        outer_k=outer_k,
+        store_outer_av=store_outer_av,
+        operator_dtype=operator_dtype,
+        accum_dtype=accum_dtype,
+        callback=callback,
+        restart_callback=restart_callback,
+        record_preconditioned_history=record_preconditioned_history,
+        orthogonalization=orthogonalization,
+        cgs_refinement=cgs_refinement,
+        reorthogonalize=reorthogonalize,
+        breakdown_tol=breakdown_tol,
+        happy_breakdown_tol=happy_breakdown_tol,
+        compute_final_residual=compute_final_residual,
+    )
+
+
+def _preconditioner_accepts_state(preconditioner: Callable[[Any], Any] | None) -> bool:
+    if preconditioner is None:
+        return False
+    try:
+        sig = inspect.signature(preconditioner)
+    except (TypeError, ValueError):
+        return False
+    params = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return True
+    positional = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(positional) >= 2
+
+
+def _restarted_gmres(
+    A_mv: Callable[[Any], Any],
+    b: Any,
+    *,
+    method: Literal["gmres", "fgmres", "lgmres"],
+    outer_k: int = 0,
+    store_outer_av: bool = True,
+    cupy: Any,
+    x0: Any | None = None,
+    preconditioner: Callable[..., Any] | None = None,
+    rtol: float = 1e-6,
+    atol: float = 0.0,
+    restart: int = 50,
+    maxiter: int | None = None,
+    operator_dtype: npt.DTypeLike | None = None,
+    accum_dtype: npt.DTypeLike | None = None,
+    callback: Callable[[float], None] | None = None,
+    restart_callback: Callable[[float], None] | None = None,
+    record_preconditioned_history: bool = False,
+    orthogonalization: Literal["mgs", "cgs"] = "mgs",
+    cgs_refinement: Literal["never", "ifneeded", "always"] = "ifneeded",
+    reorthogonalize: bool = True,
+    breakdown_tol: float = 1e-30,
+    happy_breakdown_tol: float = 0.0,
+    compute_final_residual: bool = True,
+) -> CuPyGMRESNativeResult:
+    """Share the Arnoldi recurrence across left, flexible and augmented solves."""
+    left = method == "gmres" and preconditioner is not None
+    flexible = method == "fgmres" and _preconditioner_accepts_state(preconditioner)
+    outer_keep = max(0, int(outer_k))
+    outer_v: list[tuple[Any, Any | None]] = []
     b_dtype_obj = getattr(b, "dtype", None)
     b_dtype = np.dtype(np.asarray(b).dtype if b_dtype_obj is None else b_dtype_obj)
     orth_mode = str(orthogonalization).lower()
@@ -1586,7 +1190,10 @@ def lgmres_cupy_native(
         raise ValueError("`cgs_refinement` must be 'never', 'ifneeded', or 'always'.")
     if float(happy_breakdown_tol) < 0.0:
         raise ValueError("`happy_breakdown_tol` must be >= 0.")
-    outer_keep = max(0, int(outer_k))
+    # ``compute_final_residual`` controls only the optional terminal diagnostic.
+    # A physical residual is always rebuilt when another restarted cycle is
+    # required; otherwise the next Krylov space would start from the wrong
+    # vector even if the Arnoldi residual norm proxy were accurate.
     op_dtype = _dtype_complex(
         operator_dtype if operator_dtype is not None else np.result_type(b_dtype, np.complex64),
         name="operator_dtype",
@@ -1605,25 +1212,21 @@ def lgmres_cupy_native(
     )
     if int(x_vec.size) != n:
         raise ValueError(f"`x0` size {int(x_vec.size)} does not match `b` size {n}.")
-    x0_is_zero = x0 is None
 
-    def _apply(op: Callable[[Any], Any], vec: Any) -> Any:
-        return _as_device_vector(
-            op(cupy.asarray(vec, dtype=op_dtype)), cupy=cupy, dtype=op_dtype, name="op(x)"
-        )
+    def _apply(vec: Any) -> Any:
+        return _as_device_vector(A_mv(vec), cupy=cupy, dtype=op_dtype, name="op(x)")
 
-    def _apply_minv(vec: Any) -> Any:
+    def _apply_minv(vec: Any, col: int = 0) -> Any:
         if preconditioner is None:
-            return cupy.asarray(vec, dtype=op_dtype)
-        return _as_device_vector(
-            preconditioner(cupy.asarray(vec, dtype=op_dtype)),
-            cupy=cupy,
-            dtype=op_dtype,
-            name="M^-1(x)",
-        )
+            return vec
+        if flexible:
+            out = preconditioner(vec, {"iteration": iterations, "cycle_iteration": col})
+        else:
+            out = preconditioner(vec)
+        return _as_device_vector(out, cupy=cupy, dtype=op_dtype, name="M^-1(x)")
 
     def _true_residual_stats(x_curr: Any) -> tuple[float, float, Any]:
-        r_true = b_vec - _apply(A_mv, x_curr)
+        r_true = b_vec - _apply(x_curr)
         abs_norm = _norm(r_true, cupy=cupy, accum_dtype=acc_dtype)
         rel_norm = abs_norm / b_norm if b_norm > 0 else abs_norm
         return abs_norm, rel_norm, r_true
@@ -1644,18 +1247,16 @@ def lgmres_cupy_native(
     givens_residual = cupy.empty(
         (), dtype=np.float64 if acc_dtype == np.dtype(np.complex128) else np.float32
     )
-    outer_v: list[tuple[Any, Any | None]] = []
 
     def _record_true_residual(rel_norm: float) -> None:
         true_hist.append(float(rel_norm))
         if restart_callback is not None:
             restart_callback(float(rel_norm))
 
-    if x0_is_zero:
+    if x0 is None:
         residual_norm = float(b_norm)
         relative_residual = 1.0 if b_norm > 0 else 0.0
         r_true = cupy.asarray(b_vec, dtype=op_dtype)
-        x0_is_zero = False
     else:
         residual_norm, relative_residual, r_true = _true_residual_stats(x_vec)
     _record_true_residual(relative_residual)
@@ -1664,22 +1265,32 @@ def lgmres_cupy_native(
         converged_reason = "converged"
 
     while iterations < maxiter_total and info != 0:
-        z0 = _apply_minv(r_true)
-        beta = _norm(z0, cupy=cupy, accum_dtype=acc_dtype)
+        # Right preconditioning changes the search directions only. In
+        # particular LGMRES must start from r, even when M is nontrivial.
+        z0 = _apply_minv(r_true) if left else r_true
+        beta = _norm(z0, cupy=cupy, accum_dtype=acc_dtype) if left else residual_norm
+        if left and iterations == 0 and b_norm > 0:
+            mb_norm = (
+                beta if x0 is None else _norm(_apply_minv(b_vec), cupy=cupy, accum_dtype=acc_dtype)
+            )
+            ptol = mb_norm * min(1.0, target_abs / b_norm)
+        # This residual carries source amplitude; only zero has no direction.
+        # Arnoldi breakdown tests below operate on normalized basis vectors.
         if beta == 0:
             info = iterations if iterations > 0 else maxiter_total
             converged_reason = "breakdown"
             break
 
         cycle_steps = min(restart_n, maxiter_total - iterations)
-        aug_count = min(len(outer_v), outer_keep)
-        total_steps = cycle_steps + aug_count
-        V = cupy.empty((total_steps + 1, n), dtype=op_dtype)
-        Z = cupy.empty((total_steps, n), dtype=op_dtype)
-        H = cupy.zeros((total_steps, total_steps + 1), dtype=acc_dtype)
-        cs = cupy.zeros((total_steps,), dtype=acc_dtype)
-        sn = cupy.zeros((total_steps,), dtype=acc_dtype)
-        g = cupy.zeros((total_steps + 1,), dtype=acc_dtype)
+        steps = min(cycle_steps + len(outer_v), maxiter_total - iterations)
+        V = cupy.empty((steps + 1, n), dtype=op_dtype)
+        # With no right preconditioner or augmentation the search basis is V.
+        separate = (not left and preconditioner is not None) or steps > cycle_steps
+        Z = cupy.empty((steps, n), dtype=op_dtype) if separate else V
+        H = cupy.zeros((steps, steps + 1), dtype=acc_dtype)
+        cs = cupy.zeros((steps,), dtype=acc_dtype)
+        sn = cupy.zeros((steps,), dtype=acc_dtype)
+        g = cupy.zeros((steps + 1,), dtype=acc_dtype)
         V[0, :] = z0 / beta
         g[0] = beta
         k_used = 0
@@ -1687,57 +1298,49 @@ def lgmres_cupy_native(
         cycle_breakdown_reason = "breakdown"
         cycle_presid = float("nan")
 
-        for col in range(total_steps):
-            if col < cycle_steps:
-                z = _apply_minv(V[col, :])
-                w = _apply(A_mv, z)
+        for col in range(steps):
+            if col >= cycle_steps:
+                # Cache only directions actually reached before convergence.
+                idx = col - cycle_steps
+                direction, image = outer_v[idx]
+                Z[col] = direction
+                if image is None:
+                    image = _apply(direction)
+                    if store_outer_av:
+                        outer_v[idx] = (direction, image.copy())
+                w = image
+                del direction, image
+            elif separate:
+                Z[col] = _apply_minv(V[col], col)
+                w = _apply(Z[col])
             else:
-                idx_aug = col - cycle_steps
-                z, w_cached = outer_v[idx_aug]
-                z = cupy.asarray(z, dtype=op_dtype)
-                w = _apply(A_mv, z) if w_cached is None else cupy.asarray(w_cached, dtype=op_dtype)
-            Z[col, :] = z
-            # z may be a view of the Arnoldi basis, not an owned vector.
-            del z
+                w = _apply(V[col])
+                if left:
+                    w = _apply_minv(w)
             h0 = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-
             if orth_mode == "mgs":
-                w_owned = False
-                for k in range(col + 1):
-                    hik = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                    H[col, k] = hik
-                    w, w_owned = _mgs_subtract_scaled(w, V[k, :], hik, cupy=cupy, owns_w=w_owned)
-                if reorthogonalize:
-                    for k in range(col + 1):
-                        hik2 = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                        H[col, k] = H[col, k] + hik2
-                        w, w_owned = _mgs_subtract_scaled(
-                            w, V[k, :], hik2, cupy=cupy, owns_w=w_owned
-                        )
-            else:
-                h_row = cupy.zeros((col + 1,), dtype=acc_dtype)
-                for k in range(col + 1):
-                    h_row[k] = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                H[col, : col + 1] = h_row
-                w = w - _row_basis_combination(
-                    h_row, V[: col + 1, :], cupy=cupy, accum_dtype=acc_dtype
+                w = _mgs(
+                    w,
+                    V[: col + 1],
+                    H[col, : col + 1],
+                    cupy=cupy,
+                    accum_dtype=acc_dtype,
+                    reorthogonalize=reorthogonalize,
                 )
-                run_cgs_refine = False
-                if cgs_refine_mode == "always":
-                    run_cgs_refine = True
-                elif cgs_refine_mode == "ifneeded":
-                    h1 = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
-                    run_cgs_refine = h1 <= 0.5 * h0
-                if run_cgs_refine:
-                    h_row2 = cupy.zeros((col + 1,), dtype=acc_dtype)
-                    for k in range(col + 1):
-                        h_row2[k] = _dot(V[k, :], w, cupy=cupy, accum_dtype=acc_dtype)
-                    H[col, : col + 1] = H[col, : col + 1] + h_row2
-                    w = w - _row_basis_combination(
-                        h_row2, V[: col + 1, :], cupy=cupy, accum_dtype=acc_dtype
-                    )
-
-            h_next = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
+                h_next = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
+            else:
+                coefficients = _basis_dots(V[: col + 1], w, accum_dtype=acc_dtype)
+                w = _basis_update(w, -coefficients, V[: col + 1])
+                refine = cgs_refine_mode == "always"
+                if not refine:
+                    h_next = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
+                    refine = cgs_refine_mode == "ifneeded" and h_next <= 0.5 * h0
+                if refine:
+                    correction = _basis_dots(V[: col + 1], w, accum_dtype=acc_dtype)
+                    coefficients += correction
+                    w = _basis_update(w, -correction, V[: col + 1])
+                    h_next = _norm(w, cupy=cupy, accum_dtype=acc_dtype)
+                H[col, : col + 1] = coefficients
             H[col, col + 1] = h_next
             happy_tol = max(breakdown_tol_f, float(happy_breakdown_tol) * max(h0, eps))
             if h_next > happy_tol:
@@ -1777,23 +1380,16 @@ def lgmres_cupy_native(
             accum_dtype=acc_dtype,
             breakdown_tol=max(breakdown_tol_f, eps),
         )
-        y_op = cupy.asarray(y, dtype=op_dtype)
-        dx = cupy.asarray(y_op @ Z[:k_used, :], dtype=op_dtype)
-        x_vec = x_vec + dx
-
-        if outer_keep > 0 and iterations < maxiter_total:
-            dx_norm = _norm(dx, cupy=cupy, accum_dtype=acc_dtype)
-            if dx_norm > 0:
-                dx_unit = cupy.asarray(dx / dx_norm, dtype=op_dtype)
-                ax_unit = _apply(A_mv, dx_unit) if bool(store_outer_av) else None
-                outer_v.append((dx_unit, ax_unit))
-                while len(outer_v) > outer_keep:
-                    del outer_v[0]
-
-        # The next restart allocates a fresh basis.  Drop the completed cycle
-        # before any physical-residual matvec so two full Arnoldi bases cannot
-        # overlap at the restart boundary.
-        del V, Z, H, cs, sn, g, y, z0
+        # Only a possible subsequent augmented cycle needs the standalone
+        # correction. Otherwise accumulate directly into the solution before
+        # rounding; this also avoids allocating an unused correction vector.
+        can_augment = bool(outer_keep and not cycle_breakdown and iterations < maxiter_total)
+        if can_augment:
+            dx = _basis_update(cupy.zeros_like(x_vec), y, Z[:k_used])
+            x_vec = x_vec + dx
+        else:
+            x_vec = _basis_update(x_vec, y, Z[:k_used])
+        del V, Z, H, cs, sn, g, y, z0, w
         terminal_by_proxy = bool(
             cycle_breakdown or cycle_presid <= ptol or iterations >= maxiter_total
         )
@@ -1815,6 +1411,12 @@ def lgmres_cupy_native(
                 info = iterations
                 converged_reason = "maxiter_reached"
                 break
+            if can_augment:
+                dx_norm = _norm(dx, cupy=cupy, accum_dtype=acc_dtype)
+                if dx_norm > 0:
+                    outer_v.append((dx / dx_norm, None))
+                    del outer_v[:-outer_keep]
+                del dx
             continue
         residual_norm = float("nan")
         relative_residual = float("nan")

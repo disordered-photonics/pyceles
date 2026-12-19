@@ -63,11 +63,11 @@ def _numpy_mgs_kernel_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the NumPy test double out of the production CUDA implementation."""
     device_factory = krylov_cupy._mgs_update_kernel
 
-    def factory(dtype_name: str):
+    def factory(dtype_name: str, accum_name: str):
         def update(values, direction, alpha, output):
             if not isinstance(values, np.ndarray):
-                return device_factory(dtype_name)(values, direction, alpha, output)
-            alpha_op = np.asarray(alpha, dtype=values.dtype)
+                return device_factory(dtype_name, accum_name)(values, direction, alpha, output)
+            alpha_op = np.asarray(alpha, dtype=accum_name)
             np.subtract(values, alpha_op * direction, out=output)
             return output
 
@@ -93,6 +93,20 @@ def _numpy_krylov_reduction_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
             np.asarray(cupy.asarray(v), dtype=accum_dtype),
         )
 
+    device_reduction = krylov_cupy._dot_reduction_kernel
+
+    def reduction(dtype_name, accum_name):
+        def reduce_dot(u, v, **kwargs):
+            if isinstance(u, np.ndarray):
+                out = kwargs["out"]
+                out[...] = np.vdot(u.astype(accum_name), v.astype(accum_name))
+                return out
+            return device_reduction(dtype_name, accum_name)(u, v, **kwargs)
+
+        return reduce_dot
+
+    monkeypatch.setattr(krylov_cupy, "_dot_reduction_kernel", reduction)
+
     def norm(v, *, cupy, accum_dtype):
         if hasattr(cupy, "ReductionKernel"):
             return device_norm(v, cupy=cupy, accum_dtype=accum_dtype)
@@ -106,8 +120,24 @@ def _numpy_krylov_reduction_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(krylov_cupy, "_dot", dot)
     monkeypatch.setattr(krylov_cupy, "_norm", norm)
     monkeypatch.setattr(krylov_cupy, "_norms_block", norms_block)
-    monkeypatch.setattr(_gcro_cupy, "_dot", dot)
+    device_basis_dots = krylov_cupy._basis_dots
+    device_update = krylov_cupy._basis_update
+
+    def basis_dots(rows, vector, *, accum_dtype):
+        if isinstance(rows, np.ndarray):
+            return rows.astype(accum_dtype).conj() @ vector
+        return device_basis_dots(rows, vector, accum_dtype=accum_dtype)
+
+    def update(x, weights, rows):
+        if isinstance(rows, np.ndarray):
+            return (x + weights @ rows).astype(x.dtype)
+        return device_update(x, weights, rows)
+
+    for module in (krylov_cupy, _gcro_cupy):
+        monkeypatch.setattr(module, "_basis_dots", basis_dots)
+        monkeypatch.setattr(module, "_basis_update", update)
     monkeypatch.setattr(_gcro_cupy, "_norm", norm)
+    monkeypatch.setattr(_gcro_cupy, "_norms_block", norms_block)
 
 
 def _fake_cupy_numpy_backend():
@@ -853,6 +883,59 @@ def test_lgmres_cupy_matches_gmres_on_toy_system(monkeypatch):
     assert int(out_g.info) == 0
     assert int(out_l.info) == 0
     np.testing.assert_allclose(np.asarray(out_l.x), np.asarray(out_g.x), atol=1e-8, rtol=1e-8)
+
+
+@pytest.mark.fake_gpu
+def test_lgmres_cupy_exact_right_preconditioner_converges_in_one_step(monkeypatch):
+    monkeypatch.setattr(solvers, "import_cupy", lambda: (_fake_cupy_numpy_backend(), None))
+    diagonal = np.asarray([2, 3, 5], dtype=np.complex128)
+    b = np.asarray([1j, 2, -3], dtype=np.complex128)
+    result = solvers.lgmres_cupy(
+        lambda v: diagonal * v,
+        b,
+        x0=np.ones_like(b),
+        preconditioner=lambda v: v / diagonal,
+        maxiter=1,
+        rtol=1e-12,
+        show_progress=False,
+    )
+    assert result.info == 0
+    assert result.iterations == 1
+    np.testing.assert_allclose(result.x, b / diagonal, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.fake_gpu
+@pytest.mark.parametrize("store_outer_av", (False, True))
+def test_lgmres_cupy_uses_augmentation_after_restart(monkeypatch, store_outer_av):
+    monkeypatch.setattr(solvers, "import_cupy", lambda: (_fake_cupy_numpy_backend(), None))
+    n = 12
+    matrix = np.diag(np.linspace(1.0, 5.0, n)).astype(np.complex128)
+    matrix += np.diag(np.full(n - 1, 0.15j), k=1)
+    b = np.linspace(0.5, 1.5, n) + 0.2j
+    preconditioner_calls = 0
+
+    def preconditioner(v):
+        nonlocal preconditioner_calls
+        preconditioner_calls += 1
+        return v / np.linspace(1.0, 2.0, n)
+
+    result = solvers.lgmres_cupy(
+        lambda v: matrix @ v,
+        b,
+        preconditioner=preconditioner,
+        restart=2,
+        outer_k=2,
+        store_outer_av=store_outer_av,
+        maxiter=80,
+        rtol=1e-10,
+        show_progress=False,
+    )
+    assert result.info == 0
+    # An augmented direction is already a physical search direction and must
+    # not be passed through the right preconditioner a second time.
+    assert 2 < preconditioner_calls < result.iterations
+    assert np.linalg.norm(b - matrix @ result.x) / np.linalg.norm(b) <= 1e-10
+    np.testing.assert_allclose(result.x, np.linalg.solve(matrix, b), rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.fake_gpu

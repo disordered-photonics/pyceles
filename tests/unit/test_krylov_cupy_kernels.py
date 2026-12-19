@@ -11,7 +11,8 @@ from scipy.linalg.lapack import get_lapack_funcs
 from pyceles.linear._gcro_cupy import gcro_cupy_native
 from pyceles.linear.krylov_cupy import (
     _apply_givens_rotation,
-    _mgs_subtract_scaled,
+    _mgs,
+    _mgs_update_kernel,
     fgmres_cupy_native,
     gmres_cupy_native,
     lgmres_cupy_native,
@@ -30,23 +31,37 @@ def test_fused_mgs_update_establishes_ownership_before_in_place_reuse(
     source = np.asarray(rng.normal(size=2 * n) + 1j * rng.normal(size=2 * n), dtype=dtype)
     w = cupy.asarray(source)[::2]
     basis = cupy.asarray(np.asarray(rng.normal(size=n) + 1j * rng.normal(size=n), dtype=dtype))
-    coefficient = np.asarray(0.37 - 0.19j, dtype=dtype)
+    basis /= cupy.linalg.norm(basis)
     w_before = w.copy()
-    expected = cupy.asnumpy(w) - coefficient * cupy.asnumpy(basis)
+    expected = cupy.asnumpy(w)
+    host_basis = cupy.asnumpy(basis)
+    for _ in range(2):
+        expected -= np.vdot(host_basis, expected) * host_basis
+    coefficients = cupy.empty(1, dtype=dtype)
+    for owned in (False, True):
+        updated = _mgs(
+            w,
+            basis[None, :],
+            coefficients,
+            cupy=cupy,
+            accum_dtype=np.dtype(dtype),
+            reorthogonalize=True,
+            owned=owned,
+        )
+        assert (updated is w) == owned
+        if not owned:
+            np.testing.assert_array_equal(cupy.asnumpy(w), cupy.asnumpy(w_before))
+        tolerance = 2e-6 if dtype == np.complex64 else 2e-13
+        np.testing.assert_allclose(cupy.asnumpy(updated), expected, rtol=tolerance, atol=tolerance)
 
-    updated, owns_w = _mgs_subtract_scaled(w, basis, coefficient, cupy=cupy, owns_w=False)
-    assert owns_w
-    np.testing.assert_array_equal(cupy.asnumpy(w), cupy.asnumpy(w_before))
-    np.testing.assert_allclose(cupy.asnumpy(updated), expected, rtol=2e-6, atol=2e-6)
 
-    second_coefficient = np.asarray(-0.11 + 0.07j, dtype=dtype)
-    expected_second = expected - second_coefficient * cupy.asnumpy(basis)
-    updated_again, owns_w_again = _mgs_subtract_scaled(
-        updated, basis, second_coefficient, cupy=cupy, owns_w=owns_w
-    )
-    assert owns_w_again
-    assert updated_again is updated
-    np.testing.assert_allclose(cupy.asnumpy(updated_again), expected_second, rtol=2e-6, atol=2e-6)
+def test_mixed_mgs_update_preserves_small_residual(cupy_runtime):
+    cupy, _ = cupy_runtime
+    epsilon = 2.0**-24
+    values = cupy.ones(3, dtype=cupy.complex64)
+    coefficient = cupy.asarray(1.0 + epsilon, dtype=cupy.complex128)
+    updated = _mgs_update_kernel("complex64", "complex128")(values, values, coefficient)
+    np.testing.assert_array_equal(cupy.asnumpy(updated), np.full(3, -epsilon, dtype=np.complex64))
 
 
 def _reference_step(h, cs, sn, g, col: int) -> float:
@@ -205,7 +220,12 @@ def test_restarted_solvers_use_fused_givens(
     np.testing.assert_array_equal(cupy.asnumpy(x0), cupy.asnumpy(x0_before))
     np.testing.assert_array_equal(cupy.asnumpy(device_rhs), rhs)
     actual = cupy.asnumpy(result.x)
-    assert np.linalg.norm(matrix @ actual - rhs) / np.linalg.norm(rhs) <= 1.2 * tolerance
+    # Check the stored solution using independent wide arithmetic, rather than
+    # the operator's storage-precision residual or the Arnoldi proxy.
+    matrix_wide = matrix.astype(np.complex128)
+    rhs_wide = rhs.astype(np.complex128)
+    residual = rhs_wide - matrix_wide @ actual.astype(np.complex128)
+    assert np.linalg.norm(residual) / np.linalg.norm(rhs_wide) <= 1.2 * tolerance
 
 
 @pytest.mark.parametrize("dtype", (np.complex64, np.complex128))

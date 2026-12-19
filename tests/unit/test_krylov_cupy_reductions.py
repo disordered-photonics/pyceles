@@ -7,11 +7,12 @@ import numpy as np
 import pytest
 
 from pyceles.linear.krylov_cupy import (
+    _basis_dots,
+    _basis_update,
     _block_basis_projection,
     _dot,
     _norm,
     _norms_block,
-    _row_basis_combination,
     block_gmres_cupy_native,
     fgmres_cupy_native,
     gmres_cupy_native,
@@ -139,56 +140,49 @@ def test_block_projection_packs_into_owned_accumulation_workspace(
 
 
 @pytest.mark.parametrize("input_dtype", (np.complex64, np.complex128))
-@pytest.mark.parametrize("budget", (1, 576, 2**20))
-def test_row_basis_combination_preserves_precision_and_bounds_widening(
-    cupy_runtime, monkeypatch, input_dtype, budget
-):
+def test_basis_projection_strided(cupy_runtime, input_dtype):
     cupy, _ = cupy_runtime
-    rng = np.random.default_rng(20261004)
-    storage = np.asarray(
-        rng.standard_normal((10, 34)) + 1j * rng.standard_normal((10, 34)),
-        dtype=input_dtype,
+    rng = np.random.default_rng(42)
+    storage = (rng.normal(size=(10, 34)) + 1j * rng.normal(size=(10, 34))).astype(input_dtype)
+    rows = cupy.asarray(storage)[::2, ::2]
+    x = rows[0]
+    weights = _basis_dots(rows, x, accum_dtype=np.dtype(np.complex128))
+    actual = _basis_update(x, -weights, rows)
+    host = storage[::2, ::2].astype(np.complex128)
+    expected = host.conj() @ host[0]
+    np.testing.assert_allclose(cupy.asnumpy(weights), expected, atol=1e-12, rtol=1e-12)
+    assert actual.dtype == input_dtype
+    tolerance = 3e-6 if input_dtype == np.complex64 else 1e-12
+    np.testing.assert_allclose(
+        cupy.asnumpy(actual), host[0] - expected @ host, atol=tolerance, rtol=tolerance
     )
-    basis = cupy.asarray(storage)[::2, ::2]
-    host_basis = storage[::2, ::2]
-    weights_host = rng.standard_normal(5) + 1j * rng.standard_normal(5)
-    weights = cupy.asarray(weights_host, dtype=np.complex128)
-    packed_shapes = []
-    original_empty = cupy.empty
-
-    def tracked_empty(shape, dtype=None, *args, **kwargs):
-        if len(shape) == 2 and np.dtype(dtype) == np.dtype(np.complex128):
-            packed_shapes.append(tuple(shape))
-        return original_empty(shape, dtype, *args, **kwargs)
-
-    monkeypatch.setattr(cupy, "empty", tracked_empty)
-    actual = _row_basis_combination(
-        weights, basis, cupy=cupy, accum_dtype=np.dtype(np.complex128), workspace_bytes=budget
-    )
-    expected = (weights_host @ host_basis.astype(np.complex128)).astype(input_dtype)
-    tolerance = 3.0e-6 if input_dtype == np.complex64 else 1.0e-12
-    assert actual.dtype == np.dtype(input_dtype)
-    np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=tolerance, atol=tolerance)
-    np.testing.assert_array_equal(cupy.asnumpy(basis), host_basis)
-    np.testing.assert_array_equal(cupy.asnumpy(weights), weights_host)
-    if input_dtype == np.complex64:
-        chunk = max(1, min(17, budget // (6 * 16)))
-        assert packed_shapes
-        assert all(rows == 5 and columns <= chunk for rows, columns in packed_shapes)
-    else:
-        assert not packed_shapes
+    np.testing.assert_array_equal(cupy.asnumpy(rows), storage[::2, ::2])
 
 
-def test_row_basis_combination_does_not_narrow_cgs_coefficients(cupy_runtime):
+def test_basis_update_rounds_after_cancellation(cupy_runtime):
     cupy, _ = cupy_runtime
     epsilon = 2.0**-24
-    weights = cupy.asarray([1.0 + epsilon, -1.0], dtype=cupy.complex128)
-    basis = cupy.ones((2, 3), dtype=cupy.complex64)
-    actual = _row_basis_combination(
-        weights, basis, cupy=cupy, accum_dtype=np.dtype(np.complex128), workspace_bytes=1
-    )
-    # Casting the small coefficient vector to complex64 instead would give 0.
+    weights = cupy.asarray([1.0 + epsilon], dtype=cupy.complex128)
+    basis = cupy.ones((1, 3), dtype=cupy.complex64)
+    actual = _basis_update(-basis[0], weights, basis)
     np.testing.assert_array_equal(cupy.asnumpy(actual), np.full(3, epsilon, dtype=np.complex64))
+
+
+def test_lgmres_right_preconditioning_starts_from_physical_residual(cupy_runtime):
+    cupy, _ = cupy_runtime
+    diagonal = cupy.asarray([2, 3, 5], dtype=cupy.complex128)
+    b = cupy.asarray([1j, 2, -3], dtype=cupy.complex128)
+    result = lgmres_cupy_native(
+        lambda v: diagonal * v,
+        b,
+        cupy=cupy,
+        preconditioner=lambda v: v / diagonal,
+        x0=cupy.ones_like(b),
+        maxiter=1,
+        rtol=1e-12,
+    )
+    assert result.info == 0
+    np.testing.assert_allclose(cupy.asnumpy(result.x), cupy.asnumpy(b / diagonal), atol=1e-12)
 
 
 @pytest.mark.parametrize("solver", (gmres_cupy_native, fgmres_cupy_native, lgmres_cupy_native))
@@ -219,7 +213,11 @@ def test_cgs_mixed_precision_solvers_reconstruct_across_restarts(cupy_runtime, s
     assert result.info == 0
     assert result.iterations > 3
     assert result.relative_residual <= 2e-6
-    np.testing.assert_allclose(cupy.asnumpy(result.x), expected, rtol=2e-5, atol=2e-5)
+    actual = cupy.asnumpy(result.x)
+    rhs_wide = cupy.asnumpy(b).astype(np.complex128)
+    residual = rhs_wide - matrix.astype(np.complex128) @ actual.astype(np.complex128)
+    assert np.linalg.norm(residual) / np.linalg.norm(rhs_wide) <= 2.2e-6
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
 
 
 @pytest.mark.parametrize(
