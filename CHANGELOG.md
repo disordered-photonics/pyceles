@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- CuPy far-field evaluation factors source-phase accumulation from polarization
+  projection and processes angular directions in bounded tiles. Angular
+  conversion-table caching is limited to eight grids.
 - CuPy pairwise translations reuse azimuthal-phase and Legendre-power
   recurrences. Selected mixed-precision reception retains wide geometric
   coordinates for displacement and radial lookup.

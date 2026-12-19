@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+from tqdm.auto import tqdm
 
-from pyceles._optional import asnumpy, import_cupy
-from pyceles.core.conversions import svwf_outgoing_to_pwp, transformation_coefficients
-from pyceles.core.indexing import iter_modes, n_modes
+from pyceles._dtypes import as_supported_complex_dtype
+from pyceles._optional import import_cupy
+from pyceles.core.conversions import _pwp_angular_tables, _pwp_wavevectors, svwf_outgoing_to_pwp
+from pyceles.core.indexing import n_modes
 from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
-from pyceles.core.radial import passive_wavenumber
 from pyceles.core.sources import AngularSpectrumSource, LocalExpansionSource, Source
-from pyceles.core.spherical import spherical_functions_trigon
+
+_OUTGOING_TILE_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,9 +54,10 @@ def scattered_field_plane_wave_pattern(
 
     See ``svwf_outgoing_to_pwp`` for the asymptotic field normalization.
     Both backends return a NumPy spectrum. ``dtype`` controls coefficient
-    computation, accumulation and storage; wavevector metadata stays in double
-    precision.
+    computation, accumulation and storage. Both backends evaluate geometric
+    phase arguments and wavevector coordinates in double precision.
     """
+    dtype = as_supported_complex_dtype(dtype, name="dtype")
     backend_name = str(backend).lower()
     if backend_name == "cupy":
         return _scattered_field_plane_wave_pattern_cupy(
@@ -77,6 +82,49 @@ def scattered_field_plane_wave_pattern(
     )
 
 
+@cache
+def _outgoing_kernels(dtype: str, absorbing: bool) -> tuple[Any, Any]:
+    """Fuse the geometric phase and the two final polarization projections."""
+    cp, _ = import_cupy()
+    wave = "complex128" if absorbing else "float64"
+    scalar = "float" if dtype == "complex64" else "double"
+    # Evaluate the phase on the original double-precision geometry. Rounding
+    # coordinates first can lose whole oscillations far from the origin.
+    phase = cp.ElementwiseKernel(
+        f"float64 x, float64 y, float64 z, {wave} kx, {wave} ky, {wave} kz",
+        f"{dtype} out",
+        f"""
+        const auto dot = x*kx + y*ky + z*kz;
+        double s, c;
+        sincos(-{("dot.real()" if absorbing else "dot")}, &s, &c);
+        {"const double scale = exp(dot.imag()); c *= scale; s *= scale;" if absorbing else ""}
+        out = complex<{scalar}>(c, s);
+        """,
+        "pyceles_outgoing_phase",
+    )
+    project = cp.ElementwiseKernel(
+        "raw T modes, raw T azimuth, raw T te, raw T tm, int64 start, int64 nb",
+        "T out_te, T out_tm",
+        """
+        const long long ia = (start + i) / nb;
+        const long long ib = (start + i) % nb;
+        const long long nm = modes.shape()[0];
+        const long long width = modes.shape()[1];
+        const long long column = width == 1 ? 0 : i;
+        T a(0, 0), b(0, 0);
+        for (long long m = 0; m < nm; ++m) {
+            const T value = modes[m * width + column] * azimuth[ia * nm + m];
+            a += value * te[m * nb + ib];
+            b += value * tm[m * nb + ib];
+        }
+        out_te = a;
+        out_tm = b;
+        """,
+        "pyceles_outgoing_polarizations",
+    )
+    return phase, project
+
+
 def _scattered_field_plane_wave_pattern_cupy(
     *,
     positions: np.ndarray,
@@ -88,117 +136,62 @@ def _scattered_field_plane_wave_pattern_cupy(
     dtype: npt.DTypeLike,
     show_progress: bool,
 ) -> PlaneWaveSpectrum:
-    """Batch outgoing SVWF contractions on device with small CPU angular tables."""
-    cupy, _ = import_cupy()
-
+    """Sum source phases once per mode before projecting onto TE and TM."""
+    cp, _ = import_cupy()
     ctype = np.dtype(dtype)
-    positions_np = np.asarray(positions, dtype=float)
-    coeffs_np = np.asarray(coeffs, dtype=ctype)
-    beta_np = np.asarray(polar_angles, dtype=float).reshape(-1)
-    alpha_np = np.asarray(azimuthal_angles, dtype=float).reshape(-1)
-    Ns = positions_np.shape[0]
-    if coeffs_np.shape[0] != Ns:
+    positions = np.asarray(positions, dtype=float)
+    coeffs = np.asarray(coeffs, dtype=ctype)
+    alpha = np.asarray(azimuthal_angles, dtype=float).reshape(-1)
+    beta = np.asarray(polar_angles, dtype=float).reshape(-1)
+    nm = n_modes(lmax)
+    if coeffs.shape != (len(positions), nm):
         raise ValueError("coeffs must have shape (Ns, Nm)")
-    active = np.any(coeffs_np != 0, axis=1)
-    positions_np, coeffs_np = positions_np[active], coeffs_np[active]
-    Ns = len(positions_np)
+    active = np.any(coeffs != 0, axis=1)
+    grid = _pwp_wavevectors(k, alpha, beta)
+    shape = (alpha.size, beta.size)
+    if not active.any() or not alpha.size or not beta.size:
+        return PlaneWaveSpectrum(alpha, beta, *grid, np.zeros(shape, ctype), np.zeros(shape, ctype))
 
-    real_dtype = cupy.float32 if ctype == np.dtype(np.complex64) else cupy.float64
-    complex_dtype = cupy.complex64 if ctype == np.dtype(np.complex64) else cupy.complex128
-    value = passive_wavenumber(k)
-    k = value.real if value.imag == 0 else value
-    k_phase = real_dtype(value.real) if value.imag == 0 else complex_dtype(value)
+    phase, project = _outgoing_kernels(ctype.name, np.iscomplexobj(grid[0]))
+    te, tm, azimuth = (cp.asarray(t) for t in _pwp_angular_tables(lmax, alpha, beta, ctype))
+    x, y, z = cp.asarray(positions[active]).T[:, :, None]
+    coefficients = cp.asarray(coeffs[active]).T
+    directions = alpha.size * beta.size
+    vectors = tuple(component.reshape(-1) for component in _pwp_wavevectors(k, alpha, beta, xp=cp))
+    out = cp.empty((2, directions), dtype=ctype)
 
-    beta = cupy.asarray(beta_np, dtype=real_dtype)
-    alpha = cupy.asarray(alpha_np, dtype=real_dtype)
-    positions_gpu = cupy.asarray(positions_np, dtype=real_dtype)
-    coeffs_gpu = cupy.asarray(coeffs_np, dtype=complex_dtype)
-
-    agrid = alpha[:, None]
-    bgrid = beta[None, :]
-    sb = cupy.sin(beta)
-    cb = cupy.cos(beta)
-    kx = k_phase * cupy.sin(bgrid) * cupy.cos(agrid)
-    ky = k_phase * cupy.sin(bgrid) * cupy.sin(agrid)
-    kz = cupy.broadcast_to(k_phase * cupy.cos(beta), kx.shape)
-
-    PI, TAU = spherical_functions_trigon(asnumpy(cb), asnumpy(sb), int(lmax), xp=np)
-    Nm = n_modes(int(lmax))
-    Nb = beta_np.size
-    Na = alpha_np.size
-    B_te = np.zeros((Nm, Nb), dtype=ctype)
-    B_tm = np.zeros((Nm, Nb), dtype=ctype)
-    m_of_n = np.zeros(Nm, dtype=np.int32)
-    for tau, l, m, n in iter_modes(int(lmax)):
-        m_of_n[n] = m
-        B_te[n, :] = transformation_coefficients(PI, TAU, tau, l, m, pol=1, dagger=False)
-        B_tm[n, :] = transformation_coefficients(PI, TAU, tau, l, m, pol=2, dagger=False)
-
-    B_te_gpu = cupy.asarray(B_te, dtype=complex_dtype)
-    B_tm_gpu = cupy.asarray(B_tm, dtype=complex_dtype)
-    m_gpu = cupy.asarray(m_of_n, dtype=real_dtype)
-    eima = cupy.exp(1j * agrid * m_gpu[None, :]).astype(complex_dtype, copy=False)
-
-    pwp_te_coeff = cupy.zeros((Na, Nb), dtype=complex_dtype)
-    pwp_tm_coeff = cupy.zeros((Na, Nb), dtype=complex_dtype)
-
-    # Keep public coordinate metadata in NumPy's canonical double precision.
-    # The device phase calculation intentionally remains in the requested
-    # compute precision, but exposing its rounded coordinates would make a
-    # CuPy spectrum differ from the equivalent source spectrum on the same
-    # angular grid.
-    kx_host = k * np.sin(beta_np[None, :]) * np.cos(alpha_np[:, None])
-    ky_host = k * np.sin(beta_np[None, :]) * np.sin(alpha_np[:, None])
-    kz_host = np.broadcast_to(k * np.cos(beta_np), (Na, Nb))
-
-    if show_progress:
-        try:
-            from tqdm.auto import tqdm
-
-            sphere_pbar = tqdm(total=Ns, desc="Far field (SVWF->PWP)")
-        except Exception:
-            sphere_pbar = None
-    else:
-        sphere_pbar = None
-
-    # Batch a modest number of spheres per launch. The device work is chunked,
-    # but the user-facing progress remains expressed in physical spheres rather
-    # than implementation chunks.
-    for start in range(0, Ns, 16):
-        stop = min(start + 16, Ns)
-        pos_chunk = positions_gpu[start:stop]
-        coeff_chunk = coeffs_gpu[start:stop]
-
-        beima = coeff_chunk[:, None, :] * eima[None, :, :]
-        spec_te = cupy.einsum("can,nb->cab", beima, B_te_gpu, optimize=True)
-        spec_tm = cupy.einsum("can,nb->cab", beima, B_tm_gpu, optimize=True)
-
-        phase = cupy.exp(
-            -1j
-            * (
-                pos_chunk[:, 0][:, None, None] * kx[None, :, :]
-                + pos_chunk[:, 1][:, None, None] * ky[None, :, :]
-                + pos_chunk[:, 2][:, None, None] * kz[None, :, :]
+    # Target the combined phase matrix and mode-sum payload, not total device
+    # memory. Full direction vectors, angular tables, coefficients, output and
+    # backend contraction workspace are separate; at least one direction must
+    # fit. Each tile owns complete directions, so no reductions across tiles
+    # are needed.
+    single = len(x) == 1
+    rows = len(x) if single else len(x) + nm
+    tile = max(1, _OUTGOING_TILE_BYTES // (rows * ctype.itemsize))
+    with tqdm(total=directions, desc="Far field (directions)", disable=not show_progress) as bar:
+        for start in range(0, directions, tile):
+            stop = min(directions, start + tile)
+            waves = phase(x, y, z, *(v[None, start:stop] for v in vectors))
+            # A single source has one common phase for all modes. Apply it
+            # after projection to avoid the full mode-by-direction product.
+            modes = coefficients if single else coefficients @ waves
+            project(
+                modes,
+                azimuth,
+                te,
+                tm,
+                np.int64(start),
+                np.int64(beta.size),
+                out[0, start:stop],
+                out[1, start:stop],
             )
-        ).astype(complex_dtype, copy=False)
-
-        pwp_te_coeff += cupy.sum(spec_te * phase, axis=0) / (2.0 * np.pi)
-        pwp_tm_coeff += cupy.sum(spec_tm * phase, axis=0) / (2.0 * np.pi)
-        if sphere_pbar is not None:
-            sphere_pbar.update(stop - start)
-
-    if sphere_pbar is not None:
-        sphere_pbar.close()
-
-    return PlaneWaveSpectrum(
-        alpha_np,
-        beta_np,
-        kx_host,
-        ky_host,
-        kz_host,
-        asnumpy(pwp_te_coeff).astype(ctype, copy=False),
-        asnumpy(pwp_tm_coeff).astype(ctype, copy=False),
-    )
+            if single:
+                out[:, start:stop] *= waves
+            del modes, waves
+            bar.update(stop - start)
+    out /= 2.0 * np.pi
+    a, b = cp.asnumpy(out.reshape(2, *shape))
+    return PlaneWaveSpectrum(alpha, beta, *grid, a, b)
 
 
 def total_field_plane_wave_pattern(

@@ -96,6 +96,81 @@ def test_outgoing_amplitudes_match_transverse_green_tensor_and_origin_shift(host
                 pwp_power_flux(initial, k0=k0, k_medium=normalization, direction="forward")
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("active", [1, 7])
+@pytest.mark.parametrize("absorbing", [False, True])
+def test_outgoing_direction_tiles_cross_polar_rows(monkeypatch, dtype, active, absorbing):
+    from pyceles.postprocessing.farfield import patterns
+
+    rng = np.random.default_rng(42)
+    lmax = 3
+    nm = n_modes(lmax)
+    # Six directions per tile, five polar samples per row, one final direction.
+    rows = active if active == 1 else active + nm
+    monkeypatch.setattr(patterns, "_OUTGOING_TILE_BYTES", 6 * rows * np.dtype(dtype).itemsize)
+    positions = rng.normal(size=(active + 1, 3)) * 100
+    coeffs = (rng.normal(size=(active + 1, nm)) + 1j * rng.normal(size=(active + 1, nm))).astype(
+        dtype
+    )
+    coeffs[1] = 0
+    if dtype == np.complex64 and not absorbing:
+        # Rounding positions before evaluating the phase loses oscillations.
+        positions += 1e9
+    k = 0.02 + 0.001j if absorbing else 0.02
+    args = (positions, coeffs, k, lmax, np.linspace(0, np.pi, 5), np.arange(5) * 1.1)
+    expected = scattered_field_plane_wave_pattern(*args)
+    actual = scattered_field_plane_wave_pattern(*args, backend="cupy", dtype=dtype)
+    tolerance = 2e-6 if dtype == np.complex64 else 2e-13
+    actual.require_same_grid(expected)
+    for field in ("coeff_te", "coeff_tm"):
+        observed, reference = getattr(actual, field), getattr(expected, field)
+        assert observed.dtype == dtype
+        np.testing.assert_allclose(observed, reference, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_outgoing_coherent_cancellation_with_one_direction_tiles(monkeypatch, dtype):
+    from pyceles.postprocessing.farfield import patterns
+
+    rng = np.random.default_rng(103)
+    lmax, count = 3, 257
+    nm = n_modes(lmax)
+    half = (rng.normal(size=(count, nm)) + 1j * rng.normal(size=(count, nm))).astype(dtype)
+    coeffs = np.concatenate((half, -half, half[:1] * 2.0**-10))
+    # All sources have identical phase at the north pole despite their distinct
+    # lateral locations. The exact combined outgoing vector is known without
+    # repeating the candidate's source summation or its angular contraction.
+    positions = np.column_stack((np.arange(len(coeffs)), np.zeros((len(coeffs), 2))))
+    beta, alpha = np.array([0.0]), np.array([0.17, 1.2, 4.9])
+    monkeypatch.setattr(
+        patterns, "_OUTGOING_TILE_BYTES", (len(coeffs) + nm) * np.dtype(dtype).itemsize
+    )
+    expected = scattered_field_plane_wave_pattern(
+        np.zeros((1, 3)), coeffs[-1:].astype(np.complex128), 1.33, lmax, beta, alpha
+    )
+    uncancelled = scattered_field_plane_wave_pattern(
+        np.zeros((1, 3)),
+        half.astype(np.complex128).sum(axis=0, keepdims=True),
+        1.33,
+        lmax,
+        beta,
+        alpha,
+    )
+    actual = scattered_field_plane_wave_pattern(
+        positions, coeffs, 1.33, lmax, beta, alpha, backend="cupy", dtype=dtype
+    )
+    # Near a physical null, use the amplitude before cancellation as the error
+    # scale rather than imposing a relative error against a vanishing field.
+    tolerance = 3e-6 if dtype == np.complex64 else 2e-13
+    for field in ("coeff_te", "coeff_tm"):
+        scale = np.linalg.norm(getattr(uncancelled, field))
+        reference = getattr(expected, field)
+        assert 0 < np.linalg.norm(reference) < 1e-3 * scale
+        assert np.linalg.norm(getattr(actual, field) - reference) < tolerance * scale
+
+
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 def test_zero_outgoing_rows_do_not_overflow_the_angular_phase(backend):
     spectrum = scattered_field_plane_wave_pattern(

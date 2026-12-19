@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from functools import cache
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
@@ -12,7 +12,7 @@ from tqdm.auto import tqdm
 
 from .angular import periodic_azimuthal_weights, trapezoidal_weights
 from .fourier_plane import FourierPlaneSpectrum
-from .indexing import iter_modes, n_modes, n_scalar, scalar_index
+from .indexing import iter_modes, n_modes
 from .plane_wave_spectrum import PlaneWaveSpectrum
 from .radial import passive_wavenumber
 from .spherical import spherical_functions_trigon
@@ -51,65 +51,57 @@ def plane_wave_basis(
     return e_te, e_tm, h_te, h_tm
 
 
-def _array_cache_key(arr: np.ndarray) -> tuple[tuple[int, ...], str, bytes]:
-    """Return a hashable cache key for a small angular grid."""
-
-    a = np.ascontiguousarray(np.asarray(arr))
-    return tuple(a.shape), a.dtype.str, a.tobytes()
-
-
-def _array_from_cache_key(key: tuple[tuple[int, ...], str, bytes]) -> np.ndarray:
-    """Rebuild an array stored through `_array_cache_key`."""
-
-    shape, dtype_str, payload = key
-    return np.frombuffer(payload, dtype=np.dtype(dtype_str)).reshape(shape).copy()
-
-
-@cache
+# Arbitrary user angular grids now reach this cache from both backends.
+# Limit the number of retained grids; this is not a byte-level memory cap.
+@lru_cache(maxsize=8)
 def _cached_pwp_conversion_tables(
-    lmax: int,
-    alpha_key: tuple[tuple[int, ...], str, bytes],
-    beta_key: tuple[tuple[int, ...], str, bytes],
-    dtype_str: str,
-) -> tuple[np.ndarray, ...]:
-    """Return reusable SVWF<->PWP angular basis tables for one grid.
-
-    The non-MLFMM code paths call the same conversions repeatedly on fixed
-    angular grids. Caching the expensive transformation-coefficient tables here
-    keeps the generic helpers readable while avoiding redundant setup work in
-    the shipped conversion paths.
-    """
-
-    alpha = _array_from_cache_key(alpha_key).astype(float, copy=False).reshape(-1)
-    beta = _array_from_cache_key(beta_key).astype(float, copy=False).reshape(-1)
+    lmax: int, alpha_bytes: bytes, beta_bytes: bytes, dtype_str: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cache only the forward angular factors on real, double-precision grids."""
+    alpha = np.frombuffer(alpha_bytes, dtype=np.float64)
+    beta = np.frombuffer(beta_bytes, dtype=np.float64)
     ctype = np.dtype(dtype_str)
     lmax_i = int(lmax)
     Nm = n_modes(lmax_i)
-    Nscl = n_scalar(lmax_i)
 
-    wa = periodic_azimuthal_weights(alpha).astype(np.float64, copy=False)
-    wb = trapezoidal_weights(beta).astype(np.float64, copy=False) * np.sin(beta)
     cb = np.cos(beta)
     sb = np.sin(beta)
     PI, TAU = spherical_functions_trigon(cb, sb, lmax_i, xp=np)
 
-    Bdag_pol1 = np.zeros((Nm, beta.size), dtype=ctype)
-    Bdag_pol2 = np.zeros((Nm, beta.size), dtype=ctype)
     B_te = np.zeros((Nm, beta.size), dtype=ctype)
     B_tm = np.zeros((Nm, beta.size), dtype=ctype)
     m_of_mode = np.zeros((Nm,), dtype=np.int32)
     for tau, l, m, n in iter_modes(lmax_i):
         m_of_mode[n] = m
-        sidx = scalar_index(l, m)
-        idx = (tau - 1) * Nscl + sidx
-        Bdag_pol1[idx, :] = transformation_coefficients(PI, TAU, tau, l, m, 1, dagger=True)
-        Bdag_pol2[idx, :] = transformation_coefficients(PI, TAU, tau, l, m, 2, dagger=True)
         B_te[n, :] = transformation_coefficients(PI, TAU, tau, l, m, pol=1, dagger=False)
         B_tm[n, :] = transformation_coefficients(PI, TAU, tau, l, m, pol=2, dagger=False)
 
     eima = np.exp(1j * alpha[:, None] * m_of_mode[None, :]).astype(ctype, copy=False)
-    mode_weight = np.exp(-1j * alpha[:, None] * m_of_mode[None, :]).astype(ctype, copy=False)
-    return wa, wb, Bdag_pol1, Bdag_pol2, B_te, B_tm, m_of_mode, eima, mode_weight
+    return B_te, B_tm, eima
+
+
+def _pwp_angular_tables(
+    lmax: int, alpha: np.ndarray, beta: np.ndarray, dtype: np.dtype
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return _cached_pwp_conversion_tables(
+        lmax,
+        np.asarray(alpha, dtype=float).tobytes(),
+        np.asarray(beta, dtype=float).tobytes(),
+        dtype.str,
+    )
+
+
+def _pwp_wavevectors(
+    k: complex, alpha: np.ndarray, beta: np.ndarray, *, xp: Any = np
+) -> tuple[Any, Any, Any]:
+    """Build the canonical real-angle grid in double precision for both backends."""
+    value = passive_wavenumber(k)
+    wavenumber = value.real if value.imag == 0 else value
+    # Transfer only the one-dimensional factors when expanding on device.
+    transverse = xp.asarray(wavenumber * np.sin(beta[None, :]))
+    kx = transverse * xp.asarray(np.cos(alpha[:, None]))
+    ky = transverse * xp.asarray(np.sin(alpha[:, None]))
+    return kx, ky, xp.broadcast_to(xp.asarray(wavenumber * np.cos(beta)), kx.shape)
 
 
 def transformation_coefficients(
@@ -171,14 +163,13 @@ def pwp_to_svwf_regular(
     ky = spectrum.ky
     kz = spectrum.kz
 
-    wa, wb, Bdag_pol1, Bdag_pol2, _B_te, _B_tm, _m_of_mode, _eima, mode_weight = (
-        _cached_pwp_conversion_tables(
-            lmax,
-            _array_cache_key(alpha),
-            _array_cache_key(beta),
-            ctype.str,
-        )
-    )
+    # For real angles the angular functions are real. The dagger convention
+    # conjugates only the factors of i and the azimuthal phase. This identity
+    # does not extend to the complex directions of a Fourier plane.
+    te, tm, azimuth = _pwp_angular_tables(lmax, alpha, beta, ctype)
+    Bdag_pol1, Bdag_pol2 = te.conj(), tm.conj()
+    wa = periodic_azimuthal_weights(alpha)
+    wb = trapezoidal_weights(beta) * np.sin(beta)
 
     aI = np.zeros((Ns, Nm), dtype=ctype)
     for ia, _alpha_a in enumerate(alpha):
@@ -203,7 +194,7 @@ def pwp_to_svwf_regular(
         g2 = gtm_row[active_beta][None, :] * Bdag_pol2[:, active_beta]
         mode_beta = (g1 + g2) * wb[active_beta][None, :]
 
-        weight_row = mode_weight[ia] * wa[ia]
+        weight_row = azimuth[ia].conj() * wa[ia]
         contrib = phase @ mode_beta.T
         aI += contrib * weight_row[None, :]
 
@@ -289,16 +280,14 @@ def _svwf_to_pwp_common(
     show_progress: bool = False,
 ) -> PlaneWaveSpectrum:
     """Shared SVWF->PWP kernel used by regular/outgoing conversion helpers."""
-    value = passive_wavenumber(k)
-    k = value.real if value.imag == 0 else value
     ctype = np.dtype(dtype)
     positions = np.asarray(positions, dtype=float)
     coeffs = np.asarray(coeffs, dtype=ctype)
-    beta = np.asarray(polar_angles, dtype=float)
-    alpha = np.asarray(azimuthal_angles, dtype=float)
+    beta = np.asarray(polar_angles, dtype=float).reshape(-1)
+    alpha = np.asarray(azimuthal_angles, dtype=float).reshape(-1)
 
     Ns = positions.shape[0]
-    if coeffs.shape[0] != Ns:
+    if coeffs.shape != (Ns, n_modes(lmax)):
         raise ValueError("coeffs must have shape (Ns, Nm)")
     active = np.any(coeffs != 0, axis=1)
     positions, coeffs = positions[active], coeffs[active]
@@ -307,21 +296,8 @@ def _svwf_to_pwp_common(
     Nb = beta.size
     Na = alpha.size
 
-    agrid = alpha[:, None]
-    bgrid = beta[None, :]
-
-    kx = k * np.sin(bgrid) * np.cos(agrid)
-    ky = k * np.sin(bgrid) * np.sin(agrid)
-    kz = np.broadcast_to(k * np.cos(beta), kx.shape)
-
-    _wa, _wb, _Bdag_pol1, _Bdag_pol2, B_te, B_tm, _m_of_mode, eima, _mode_weight = (
-        _cached_pwp_conversion_tables(
-            lmax,
-            _array_cache_key(alpha),
-            _array_cache_key(beta),
-            ctype.str,
-        )
-    )
+    kx, ky, kz = _pwp_wavevectors(k, alpha, beta)
+    B_te, B_tm, eima = _pwp_angular_tables(lmax, alpha, beta, ctype)
 
     coeff_te = np.zeros((Na, Nb), dtype=ctype)
     coeff_tm = np.zeros((Na, Nb), dtype=ctype)
