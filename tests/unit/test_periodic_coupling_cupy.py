@@ -35,7 +35,6 @@ from pyceles.core.periodic.rayleigh import (
     build_rayleigh_plan,
 )
 from pyceles.core.periodic.rayleigh_cupy import (
-    _scan_far_indexed_cupy,
     apply_rayleigh_far_to_points_cupy,
     apply_sparse_near_adjoint_cupy,
     apply_sparse_near_coupling_cupy,
@@ -976,7 +975,9 @@ def test_periodic_cupy_rayleigh_noncoplanar_far_action_and_adjoint(
     ).reshape(-1)
     actual = operator._apply_rayleigh_gpu(x_device)
     adjoint_reshaped, _ = operator._reshape_input_device(y_device)
-    actual_adjoint = operator._apply_rayleigh_far_adjoint_reshaped_gpu(adjoint_reshaped).reshape(-1)
+    actual_adjoint = operator._apply_rayleigh_far_reshaped_gpu(
+        adjoint_reshaped, adjoint=True
+    ).reshape(-1)
     expected_adjoint = apply_rayleigh_far_adjoint_numpy(
         plan,
         y.reshape(positions.shape[0], operator.n_modes),
@@ -1204,27 +1205,29 @@ def test_periodic_cupy_rayleigh_scan_preserves_complex_gamma_phase(
         np.testing.assert_allclose(cp.asnumpy(actual), expected, rtol=tolerance, atol=tolerance)
 
         selected = np.asarray([0, 2, 3], dtype=np.int32)
-        indexed = cp.zeros_like(cp.asarray(source))
-        _scan_far_indexed_cupy(
+        remaining = np.delete(np.arange(source.shape[1], dtype=np.int32), selected)
+        indexed = scan_far_cupy(
             source_amplitudes=cp.asarray(source),
             z=cp.asarray(z),
             gamma=cp.asarray(gamma),
             z_cut=13.0,
             upward=upward,
-            q_indices=cp.asarray(selected),
-            output=indexed,
+            mode_partition=(cp.asarray(remaining), cp.asarray(selected)),
             cupy=cp,
             accumulation_dtype=np.complex128,
         )
         np.testing.assert_allclose(
             cp.asnumpy(indexed[:, selected]),
             expected[:, selected],
-            rtol=tolerance,
-            atol=tolerance,
+            rtol=2e-6 if dtype == np.complex64 else 2e-12,
+            atol=2e-6 if dtype == np.complex64 else 2e-12,
+        )
+        np.testing.assert_array_equal(
+            cp.asnumpy(indexed[:, remaining]), cp.asnumpy(actual[:, remaining])
         )
 
 
-def test_periodic_cupy_rayleigh_indexed_wide_scan_overwrites_only_selected_modes(
+def test_periodic_cupy_rayleigh_partitioned_scan_widens_only_selected_modes(
     cupy_runtime: tuple[Any, Any],
 ) -> None:
     cp, _ = cupy_runtime
@@ -1260,15 +1263,14 @@ def test_periodic_cupy_rayleigh_indexed_wide_scan_overwrites_only_selected_modes
         cupy=cp,
         accumulation_dtype=np.complex128,
     )
-    actual = standard.copy()
-    _scan_far_indexed_cupy(
+    unselected = np.asarray([1, 2, 4, 5], dtype=np.int32)
+    actual = scan_far_cupy(
         source_amplitudes=source_gpu,
         z=z_gpu,
         gamma=gamma_gpu,
         z_cut=366.6666666666667,
         upward=True,
-        q_indices=cp.asarray(selected),
-        output=actual,
+        mode_partition=(cp.asarray(unselected), cp.asarray(selected)),
         cupy=cp,
         accumulation_dtype=np.complex128,
     )
@@ -1277,11 +1279,42 @@ def test_periodic_cupy_rayleigh_indexed_wide_scan_overwrites_only_selected_modes
     selected_host = cp.asnumpy(actual[:, selected])
     expected_host = cp.asnumpy(expected_wide[:, selected])
     np.testing.assert_allclose(selected_host, expected_host, rtol=2e-6, atol=2e-6)
-    unselected = np.asarray([1, 2, 4, 5], dtype=np.int32)
     np.testing.assert_array_equal(
         cp.asnumpy(actual[:, unselected]),
         cp.asnumpy(standard[:, unselected]),
     )
+
+
+@pytest.mark.parametrize("upward", (True, False))
+def test_periodic_cupy_rayleigh_scan_strict_cutoff_with_repeated_heights(cupy_runtime, upward):
+    cp, _ = cupy_runtime
+    # Binary-exact heights straddle a strict cutoff, including repeated z.
+    # Compare against a direct sum, not another delayed-entry recurrence.
+    z = np.asarray([0.0, 0.0, 0.5, 1.0, 1.0, 1.125, 2.0, 2.5, 3.0])
+    gamma = np.asarray([0.3, 0.12 + 0.17j, 0.9j], dtype=np.complex128)
+    rng = np.random.default_rng(42)
+    shape = (z.size, gamma.size, 2, 2)
+    source = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+    distance = z[:, None] - z[None, :]
+    if not upward:
+        distance = -distance
+    phase = np.exp(1j * np.maximum(distance, 0.0)[:, :, None] * gamma)
+    phase *= (distance > 1.0)[:, :, None]
+    reference = np.einsum("ijq,jqpr->iqpr", phase, source.astype(np.complex128))
+    actual = scan_far_cupy(
+        source_amplitudes=cp.asarray(source),
+        z=cp.asarray(z),
+        gamma=cp.asarray(gamma),
+        z_cut=1.0,
+        upward=upward,
+        cupy=cp,
+        accumulation_dtype=np.complex128,
+        mode_partition=(cp.asarray([2], dtype=cp.int32), cp.asarray([0, 1], dtype=cp.int32)),
+    )
+    host = cp.asnumpy(actual)
+    np.testing.assert_allclose(host[:, :2], reference[:, :2], rtol=2e-7, atol=2e-7)
+    np.testing.assert_allclose(host[:, 2:], reference[:, 2:], rtol=2e-6, atol=2e-6)
+    np.testing.assert_array_equal(host[~np.any(distance > 1.0, axis=1)], 0.0)
 
 
 def test_periodic_cupy_rayleigh_auto_eta_stays_finite_for_large_cell(

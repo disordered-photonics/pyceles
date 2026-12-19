@@ -37,7 +37,7 @@ from pyceles.core.periodic.rayleigh import (
     resolve_rayleigh_mode_chunk_size,
 )
 from pyceles.core.periodic.rayleigh_cupy import (
-    _scan_far_indexed_cupy,
+    _rayleigh_phase_kernels,
     apply_sparse_near_adjoint_cupy,
     apply_sparse_near_coupling_cupy,
     scan_far_cupy,
@@ -382,25 +382,26 @@ class CuPyPeriodicCouplingOperator:
         self._rayleigh_arrays_gpu[name] = out
         return out
 
-    def _rayleigh_wide_scan_indices_device(
+    def _rayleigh_scan_partition(
         self,
         *,
         plan: RayleighPlan,
         start: int,
         stop: int,
         chunk_size: int,
-    ) -> tuple[Any | None, int]:
-        """Return cached wide-scan mode ids for the active RHS chunking only."""
+    ) -> tuple[tuple[Any, Any] | None, np.dtype]:
+        """Select uniform precision or disjoint narrow and wide mode lists."""
 
-        if np.dtype(self.accum_dtype).itemsize <= self.dtype.itemsize:
-            return None, 0
+        accum_dtype = np.dtype(self.accum_dtype)
+        if accum_dtype.itemsize <= self.dtype.itemsize:
+            return None, self.dtype
         chunk_i = int(chunk_size)
         if self._rayleigh_scan_chunk_size != chunk_i:
             for key in tuple(self._rayleigh_arrays_gpu):
-                if key.startswith("scan_wide_indices_"):
+                if key.startswith("scan_partition_"):
                     self._rayleigh_arrays_gpu.pop(key, None)
             self._rayleigh_scan_chunk_size = chunk_i
-        key = f"scan_wide_indices_{int(start)}_{int(stop)}"
+        key = f"scan_partition_{int(start)}_{int(stop)}"
         cached = self._rayleigh_arrays_gpu.get(key)
         if cached is None:
             z_span = float(plan.sorted_z[-1] - plan.sorted_z[0]) if plan.sorted_z.size else 0.0
@@ -410,11 +411,29 @@ class CuPyPeriodicCouplingOperator:
                 z_cut=float(plan.z_cut),
                 storage_dtype=self.dtype,
             )
-            cp = self._cupy()
-            cached = cp.asarray(wide_indices, dtype=cp.int32)
+            # Validate the sorted, unique host selection before uploading it.
+            # The repeated scan path must not synchronize to check indices.
+            if wide_indices.size and (
+                wide_indices[0] < 0
+                or wide_indices[-1] >= stop - start
+                or np.any(np.diff(wide_indices) <= 0)
+            ):
+                raise ValueError("Invalid Rayleigh wide-scan mode selection.")
+            if not wide_indices.size:
+                cached = (None, self.dtype)
+            elif wide_indices.size == stop - start:
+                cached = (None, accum_dtype)
+            else:
+                cp = self._cupy()
+                narrow = np.ones(stop - start, dtype=bool)
+                narrow[wide_indices] = False
+                partition = (
+                    cp.asarray(np.flatnonzero(narrow), dtype=cp.int32),
+                    cp.asarray(wide_indices, dtype=cp.int32),
+                )
+                cached = (partition, accum_dtype)
             self._rayleigh_arrays_gpu[key] = cached
-        count = int(cached.size)
-        return (cached if count else None), count
+        return cached
 
     def _reshape_input_device(self, x: Array | object) -> tuple[Any, bool]:
         """Normalize a stacked vector or RHS matrix to ``(N, Nm, nrhs)``."""
@@ -719,94 +738,7 @@ class CuPyPeriodicCouplingOperator:
             del rel, local, compact
         self._near_structural_sums_gpu = sums_gpu
 
-    def _apply_rayleigh_far_adjoint_reshaped_gpu(self, arr: Any) -> Any:
-        """Apply the Hermitian adjoint of the stored reciprocal Rayleigh field."""
-        cp = self._cupy()
-        plan = self._rayleigh_plan()
-        if not plan.has_far_particle_pairs:
-            return cp.zeros(arr.shape, dtype=arr.dtype)
-        order = self._rayleigh_device_array("sort_order", plan.sort_order, dtype=cp.int32)
-        inverse = self._rayleigh_device_array("inverse_order", plan.inverse_order, dtype=cp.int32)
-        z = self._rayleigh_device_array("sorted_z", plan.sorted_z, dtype=cp.float64)
-        gamma_all = self._rayleigh_device_array("gamma", plan.gamma, dtype=cp.complex128)
-        phase_all = self._rayleigh_device_array(
-            "sorted_xy_phase", plan.sorted_xy_phase, dtype=self.dtype
-        )
-        source_tables = self._rayleigh_device_array(
-            "source_tables", plan.source_tables, dtype=self.dtype
-        )
-        destination_tables = self._rayleigh_device_array(
-            "destination_tables", plan.destination_tables, dtype=self.dtype
-        )
-        weights = self._rayleigh_device_array("weights", plan.weights, dtype=self.dtype)
-        arr_sorted = arr[order]
-        y_sorted = cp.zeros_like(arr_sorted)
-        accum_dtype = np.dtype(self.accum_dtype)
-        chunk = resolve_rayleigh_mode_chunk_size(
-            n_modes_reciprocal=plan.n_modes_reciprocal,
-            n_particles=int(arr.shape[0]),
-            n_rhs=int(arr.shape[2]),
-            dtype=self.dtype,
-        )
-        for start in range(0, plan.n_modes_reciprocal, chunk):
-            stop = min(plan.n_modes_reciprocal, start + chunk)
-            phase = phase_all[:, start:stop]
-            gamma_adjoint = -cp.conjugate(gamma_all[start:stop])
-            wide_indices_gpu, wide_count = self._rayleigh_wide_scan_indices_device(
-                plan=plan, start=start, stop=stop, chunk_size=chunk
-            )
-            for direction, upward in ((0, True), (1, False)):
-                source = cp.einsum(
-                    "qpm,amr->aqpr",
-                    cp.conjugate(destination_tables[direction, start:stop]),
-                    arr_sorted,
-                    optimize=True,
-                )
-                source *= cp.conjugate(phase)[:, :, None, None]
-                source *= cp.conjugate(weights[start:stop])[None, :, None, None]
-                if wide_count == int(stop - start) and wide_count:
-                    incoming = scan_far_cupy(
-                        source_amplitudes=source,
-                        z=z,
-                        gamma=gamma_adjoint,
-                        z_cut=float(plan.z_cut),
-                        upward=not upward,
-                        cupy=cp,
-                        accumulation_dtype=accum_dtype,
-                    )
-                else:
-                    incoming = scan_far_cupy(
-                        source_amplitudes=source,
-                        z=z,
-                        gamma=gamma_adjoint,
-                        z_cut=float(plan.z_cut),
-                        upward=not upward,
-                        cupy=cp,
-                    )
-                    if wide_indices_gpu is not None:
-                        _scan_far_indexed_cupy(
-                            source_amplitudes=source,
-                            z=z,
-                            gamma=gamma_adjoint,
-                            z_cut=float(plan.z_cut),
-                            upward=not upward,
-                            q_indices=wide_indices_gpu,
-                            output=incoming,
-                            cupy=cp,
-                            accumulation_dtype=accum_dtype,
-                        )
-                del source
-                y_sorted += cp.einsum(
-                    "qpm,aqpr,aq->amr",
-                    cp.conjugate(source_tables[direction, start:stop]),
-                    incoming,
-                    phase,
-                    optimize=True,
-                )
-                del incoming
-        return y_sorted[inverse]
-
-    def _apply_rayleigh_far_reshaped_gpu(self, arr: Any) -> Any:
+    def _apply_rayleigh_far_reshaped_gpu(self, arr: Any, *, adjoint: bool = False) -> Any:
         """Apply the reciprocal field for particle pairs outside the exact band."""
         cp = self._cupy()
         plan = self._rayleigh_plan()
@@ -827,70 +759,62 @@ class CuPyPeriodicCouplingOperator:
         )
         weights = self._rayleigh_device_array("weights", plan.weights, dtype=self.dtype)
         arr_sorted = arr[order]
+        # A^H x = conj(A^T conj(x)). Transposition swaps the angular tables,
+        # exchanges the two lateral phases and reverses the z scan. Gamma
+        # stays unchanged, including for absorbing hosts.
+        if adjoint:
+            source_tables, destination_tables = destination_tables, source_tables
+            cp.conjugate(arr_sorted, out=arr_sorted)
         y_sorted = cp.zeros_like(arr_sorted)
-        accum_dtype = np.dtype(self.accum_dtype)
         chunk = resolve_rayleigh_mode_chunk_size(
             n_modes_reciprocal=plan.n_modes_reciprocal,
             n_particles=int(arr.shape[0]),
             n_rhs=int(arr.shape[2]),
             dtype=self.dtype,
         )
+        source_phase, target_phase = _rayleigh_phase_kernels()
+        if adjoint:
+            source_phase, target_phase = target_phase, source_phase
         for start in range(0, plan.n_modes_reciprocal, chunk):
             stop = min(plan.n_modes_reciprocal, start + chunk)
             phase = phase_all[:, start:stop]
             gamma = gamma_all[start:stop]
-            wide_indices_gpu, wide_count = self._rayleigh_wide_scan_indices_device(
+            partition, precision = self._rayleigh_scan_partition(
                 plan=plan, start=start, stop=stop, chunk_size=chunk
             )
-            for direction, upward in ((0, True), (1, False)):
+            lateral = phase[:, :, None, None]
+            weight = weights[start:stop][None, :, None, None]
+            source_args = (lateral, weight) if adjoint else (lateral,)
+            target_args = (lateral,) if adjoint else (lateral, weight)
+            for direction, upward in enumerate((not adjoint, adjoint)):
                 source = cp.einsum(
                     "qpm,amr->aqpr",
                     source_tables[direction, start:stop],
                     arr_sorted,
                     optimize=True,
                 )
-                source *= cp.conjugate(phase)[:, :, None, None]
-                if wide_count == int(stop - start) and wide_count:
-                    incoming = scan_far_cupy(
-                        source_amplitudes=source,
-                        z=z,
-                        gamma=gamma,
-                        z_cut=float(plan.z_cut),
-                        upward=upward,
-                        cupy=cp,
-                        accumulation_dtype=accum_dtype,
-                    )
-                else:
-                    incoming = scan_far_cupy(
-                        source_amplitudes=source,
-                        z=z,
-                        gamma=gamma,
-                        z_cut=float(plan.z_cut),
-                        upward=upward,
-                        cupy=cp,
-                    )
-                    if wide_indices_gpu is not None:
-                        _scan_far_indexed_cupy(
-                            source_amplitudes=source,
-                            z=z,
-                            gamma=gamma,
-                            z_cut=float(plan.z_cut),
-                            upward=upward,
-                            q_indices=wide_indices_gpu,
-                            output=incoming,
-                            cupy=cp,
-                            accumulation_dtype=accum_dtype,
-                        )
+                source_phase(source, *source_args, source)
+                incoming = scan_far_cupy(
+                    source_amplitudes=source,
+                    z=z,
+                    gamma=gamma,
+                    z_cut=float(plan.z_cut),
+                    upward=upward,
+                    cupy=cp,
+                    accumulation_dtype=precision,
+                    mode_partition=partition,
+                )
                 del source
+                target_phase(incoming, *target_args, incoming)
                 y_sorted += cp.einsum(
-                    "qpm,aqpr,aq,q->amr",
+                    "qpm,aqpr->amr",
                     destination_tables[direction, start:stop],
                     incoming,
-                    phase,
-                    weights[start:stop],
                     optimize=True,
                 )
                 del incoming
+        if adjoint:
+            cp.conjugate(y_sorted, out=y_sorted)
         return y_sorted[inverse]
 
     def _apply_rayleigh_gpu(self, x: Array | object) -> Any:
@@ -1220,7 +1144,7 @@ class CuPyPeriodicCouplingOperator:
             return self._flatten_rayleigh_output_device(
                 self._cupy().empty_like(arr), squeezed=squeezed
             )
-        y = self._apply_rayleigh_far_adjoint_reshaped_gpu(arr)
+        y = self._apply_rayleigh_far_reshaped_gpu(arr, adjoint=True)
         self._apply_rayleigh_near_adjoint_reshaped_gpu(arr, target=y)
         return self._flatten_rayleigh_output_device(y, squeezed=squeezed)
 

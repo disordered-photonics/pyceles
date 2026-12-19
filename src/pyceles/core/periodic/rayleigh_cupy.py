@@ -17,6 +17,26 @@ from pyceles.core.periodic.rayleigh import (
 )
 
 
+@cache
+def _rayleigh_phase_kernels() -> tuple[Any, Any]:
+    """Apply the two lateral factors in place without a conjugated phase array."""
+    cp, _ = import_cupy()
+    return (
+        cp.ElementwiseKernel(
+            "T value, T phase",
+            "T out",
+            "out = value * conj(phase)",
+            "pyceles_rayleigh_source_phase",
+        ),
+        cp.ElementwiseKernel(
+            "T value, T phase, T weight",
+            "T out",
+            "out = (value * phase) * weight",
+            "pyceles_rayleigh_destination_phase",
+        ),
+    )
+
+
 def _cuda_types(dtype_name: str) -> tuple[str, str, str, str, str]:
     dtype = np.dtype(dtype_name)
     if dtype == np.dtype(np.complex64):
@@ -108,41 +128,35 @@ void {kernel_name}(
     const long long temp = lane / n_rhs;
     const long long pol = temp % n_pol;
     const long long q = {q_expr};
+    if (q < 0 || q >= n_q) return;
     {accum_complex} accumulator = {accum_complex}(0.0, 0.0);
-    if (upward != 0) {{
-        long long pointer = 0;
-        for (long long i = 0; i < n_particles; ++i) {{
-            if (i > 0) {{
-                accumulator *= pyceles_rayleigh_phase_{kernel_suffix}(
-                    gamma[q], z[i] - z[i - 1]
-                );
-            }}
-            while (pointer < i && z[i] - z[pointer] > z_cut) {{
-                const long long src_idx = (((pointer * n_q + q) * n_pol + pol) * n_rhs + rhs);
-                accumulator += {load_source}
-                    * pyceles_rayleigh_phase_{kernel_suffix}(gamma[q], z[i] - z[pointer]);
-                ++pointer;
-            }}
-            const long long out_idx = (((i * n_q + q) * n_pol + pol) * n_rhs + rhs);
-            {store_output}
+    const long long step = upward ? 1 : -1;
+    const long long first = upward ? 0 : n_particles - 1;
+    const long long stride = n_q * n_pol * n_rhs;
+    const long long offset = (q * n_pol + pol) * n_rhs + rhs;
+    long long pointer = first;
+    for (long long i = first; i >= 0 && i < n_particles; i += step) {{
+        // Propagate only a nonempty history. The immediately preceding
+        // source, if admitted, travels exactly the same distance.
+        const bool active = pointer != first;
+        {accum_complex} phase;
+        if (active) {{
+            phase = pyceles_rayleigh_phase_{kernel_suffix}(
+                gamma[q], fabs(z[i] - z[i - step])
+            );
+            accumulator *= phase;
         }}
-    }} else {{
-        long long pointer = n_particles - 1;
-        for (long long i = n_particles - 1; i >= 0; --i) {{
-            if (i + 1 < n_particles) {{
-                accumulator *= pyceles_rayleigh_phase_{kernel_suffix}(
-                    gamma[q], z[i + 1] - z[i]
-                );
-            }}
-            while (pointer > i && z[pointer] - z[i] > z_cut) {{
-                const long long src_idx = (((pointer * n_q + q) * n_pol + pol) * n_rhs + rhs);
-                accumulator += {load_source}
-                    * pyceles_rayleigh_phase_{kernel_suffix}(gamma[q], z[pointer] - z[i]);
-                --pointer;
-            }}
-            const long long out_idx = (((i * n_q + q) * n_pol + pol) * n_rhs + rhs);
-            {store_output}
+        while (pointer != i) {{
+            const double distance = fabs(z[i] - z[pointer]);
+            if (distance <= z_cut) break;
+            const long long src_idx = pointer * stride + offset;
+            const {accum_complex} entry = active && pointer == i - step
+                ? phase : pyceles_rayleigh_phase_{kernel_suffix}(gamma[q], distance);
+            accumulator += {load_source} * entry;
+            pointer += step;
         }}
+        const long long out_idx = i * stride + offset;
+        {store_output}
     }}
 }}
 """
@@ -160,28 +174,32 @@ def _scan_kernel(
     return cp.RawKernel(source, name)
 
 
-def _scan_far_indexed_cupy(
+def _launch_far_scan(
     *,
     source_amplitudes: Any,
     z: Any,
     gamma: Any,
     z_cut: float,
     upward: bool,
-    q_indices: Any,
+    q_indices: Any | None,
     output: Any,
     cupy: Any,
     accumulation_dtype: Any,
 ) -> None:
-    """Overwrite selected reciprocal modes with a wider scan recurrence."""
-    src = cupy.ascontiguousarray(source_amplitudes)
-    indices = cupy.ascontiguousarray(q_indices, dtype=cupy.int32)
+    """Write all modes or one disjoint precision group into the same output."""
+    src = source_amplitudes
     n_particles, n_q, n_pol, n_rhs = (int(v) for v in src.shape)
-    n_selected = int(indices.size)
+    n_selected = n_q if q_indices is None else int(q_indices.size)
     if n_selected == 0:
         return
     source_dtype = np.dtype(src.dtype)
     accum_dtype = np.dtype(accumulation_dtype)
-    kernel = _scan_kernel(source_dtype.name, accum_dtype.name, True)
+    kernel = _scan_kernel(source_dtype.name, accum_dtype.name, q_indices is not None)
+    selection = (
+        ()
+        if q_indices is None
+        else (cupy.ascontiguousarray(q_indices, dtype=cupy.int32), np.int64(n_selected))
+    )
     lanes = n_selected * n_pol * n_rhs
     threads = 128
     blocks = (lanes + threads - 1) // threads
@@ -196,8 +214,7 @@ def _scan_far_indexed_cupy(
             np.int64(n_q),
             np.int64(n_pol),
             np.int64(n_rhs),
-            indices,
-            np.int64(n_selected),
+            *selection,
             np.float64(z_cut),
             np.int32(1 if upward else 0),
             output,
@@ -676,6 +693,7 @@ def scan_far_cupy(
     upward: bool,
     cupy: Any,
     accumulation_dtype: Any | None = None,
+    mode_partition: tuple[Any, Any] | None = None,
 ) -> Any:
     """Apply the stable delayed-entry scan on the device.
 
@@ -683,6 +701,11 @@ def scan_far_cupy(
     supported mixed mode, complex64 storage with a complex128 recursive
     state, is intentionally narrow: it improves only the long serial scan
     without widening Rayleigh tables, GEMMs, or output storage.
+    A mode partition must cover all local mode indices exactly once, with
+    storage-precision indices first and accumulation-precision indices second.
+    The caller constructs and validates these index lists on the host before
+    upload; only their shapes and total size are checked here to avoid a device
+    synchronization on every application.
     """
     src = cupy.ascontiguousarray(source_amplitudes)
     if int(src.ndim) != 4:
@@ -698,28 +721,34 @@ def scan_far_cupy(
             "Rayleigh scan accumulation dtype cannot be narrower than source storage "
             f"({source_dtype.name}); got {accum_dtype.name}."
         )
-    n_particles, n_q, n_pol, n_rhs = (int(v) for v in src.shape)
     out = cupy.empty_like(src)
-    kernel = _scan_kernel(source_dtype.name, accum_dtype.name)
-    lanes = n_q * n_pol * n_rhs
-    threads = 128
-    blocks = (lanes + threads - 1) // threads
-    kernel(
-        (blocks,),
-        (threads,),
-        (
-            src,
-            cupy.asarray(z, dtype=cupy.float64),
-            cupy.asarray(gamma, dtype=cupy.complex128),
-            np.int64(n_particles),
-            np.int64(n_q),
-            np.int64(n_pol),
-            np.int64(n_rhs),
-            np.float64(z_cut),
-            np.int32(1 if upward else 0),
-            out,
-        ),
+    if not src.size:
+        return out
+    if mode_partition is not None and (
+        len(mode_partition) != 2
+        or any(group.ndim != 1 for group in mode_partition)
+        or sum(group.size for group in mode_partition) != src.shape[1]
+    ):
+        raise ValueError("Rayleigh mode partition must contain two lists covering the chunk.")
+    # A mixed chunk has two disjoint index lists in local mode coordinates.
+    # Pack the source once and evaluate each serial recurrence exactly once.
+    groups = (
+        ((None, accum_dtype),)
+        if mode_partition is None
+        else ((mode_partition[0], source_dtype), (mode_partition[1], accum_dtype))
     )
+    for indices, precision in groups:
+        _launch_far_scan(
+            source_amplitudes=src,
+            z=z,
+            gamma=gamma,
+            z_cut=z_cut,
+            upward=upward,
+            q_indices=indices,
+            output=out,
+            cupy=cupy,
+            accumulation_dtype=precision,
+        )
     return out
 
 
