@@ -29,14 +29,12 @@ def _translation_legendre_coefficients(max_degree: int, dtype: Any = np.float64)
 # This avoids cancellation between large monomial coefficients at high l.
 _TRANSLATION_LEGENDRE_COLUMN_SOURCE = r"""
 template <typename Real>
-__device__ void translation_legendre_column(
-    const int m, const int max_degree, const Real ct, const Real st,
+__device__ void translation_legendre_from_power(
+    const int m, const int max_degree, const Real ct, const Real st_power,
     const Real* coefficients, Real* values
 ) {
     const int n = max_degree + 1;
     const int triangle = n * (n + 1) / 2;
-    Real st_power = Real(1);
-    for (int j = 0; j < m; ++j) st_power *= st;
     Real current = coefficients[m] * st_power;
     values[m * (m + 1) / 2 + m] = current;
     Real previous = Real(0);
@@ -49,5 +47,17 @@ __device__ void translation_legendre_column(
         previous = current;
         current = next;
     }
+}
+
+// MLFMM assigns columns to independent lanes. A pairwise lane owns all
+// columns and can instead carry sin(theta)^m from the preceding column.
+template <typename Real>
+__device__ void translation_legendre_column(
+    const int m, const int max_degree, const Real ct, const Real st,
+    const Real* coefficients, Real* values
+) {
+    Real st_power = Real(1);
+    for (int j = 0; j < m; ++j) st_power *= st;
+    translation_legendre_from_power(m, max_degree, ct, st_power, coefficients, values);
 }
 """

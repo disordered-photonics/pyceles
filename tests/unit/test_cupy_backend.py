@@ -128,7 +128,7 @@ def test_cupy_pairwise_scalar_mode_blocks_match_numpy(
 def test_pairwise_high_order_angular_action_matches_reference(dtype):
     # Oblique and axial directions at a representable radial range.
     lmax = 10
-    positions = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 14.0], [0.0, 0.0, 30.0]])
+    positions = np.array([[0.0, 0.0, 0.0], [-2.4, 1.8, 14.0], [0.0, 0.0, 30.0]])
     particles = spheres_from_arrays(
         positions=positions, radii=np.full(len(positions), 0.1), refractive_indices=1.5
     )
@@ -156,23 +156,65 @@ def test_pairwise_high_order_angular_action_matches_reference(dtype):
 @pytest.mark.parametrize("dtype, transverse", [(np.complex64, 1e-3), (np.complex128, 1e-9)])
 def test_pairwise_preserves_small_transverse_displacement(dtype, transverse):
     k = 1.1 + 0.01j
-    positions = np.array([[0.0, 0.0, 0.0], [transverse, 0.0, 10.0]])
-    radius = np.linalg.norm(positions[1])
-    lut = RadialLUT(max_degree=2, k=k, r_max=11.0, dr=0.01, dtype=dtype)
-    lut.validate_interval(radius, radius)
-    op = CuPyPairwiseCouplingOperator(1, k, positions, lut, np.dtype(dtype))
-    source = index_vswf(1, 0, 1, 1)
-    target = index_vswf(1, 1, 1, 1)
-    x = np.zeros(2 * n_modes(1), dtype=dtype)
-    x[source] = 1
-    expected = translation_block(1, k, positions[1], ab5=translation_ab5_table(1), radial_lut=lut)[
-        target, source
-    ]
-    actual = asnumpy(op.apply(x))[n_modes(1) + target]
-    assert abs(expected) > 0
-    np.testing.assert_allclose(
-        actual, expected, rtol=2e-6 if dtype == np.complex64 else 2e-12, atol=0
+    positions = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [transverse, 0.0, 10.0],
+            [-0.8 * transverse, 0.6 * transverse, -10.0],
+        ]
     )
+    lut = RadialLUT(max_degree=2, k=k, r_max=21.0, dr=0.01, dtype=dtype)
+    distances = [np.linalg.norm(positions[j] - positions[i]) for i, j in ((0, 1), (0, 2), (1, 2))]
+    lut.validate_interval(min(distances), max(distances))
+    op = CuPyPairwiseCouplingOperator(1, k, positions, lut, np.dtype(dtype))
+    nm = n_modes(1)
+    source = index_vswf(1, 0, 1, 1)
+    x = np.zeros(len(positions) * nm, dtype=dtype)
+    x[source] = 1
+    forward = asnumpy(op.apply(x)).reshape(-1, nm)[1:]
+    received = asnumpy(
+        op.apply_rows(x, np.array([1, 2]), accum_dtype=np.dtype(np.complex128))
+    ).reshape(-1, nm)
+    assert received.dtype == np.complex128
+    tolerance = 2e-6 if dtype == np.complex64 else 2e-12
+    for row, displacement in enumerate(positions[1:]):
+        block = translation_block(1, k, displacement, ab5=translation_ab5_table(1), radial_lut=lut)
+        for m in (-1, 1):
+            target = index_vswf(1, m, 1, 1)
+            expected = block[target, source]
+            # A global norm would miss these small but nonzero angular channels.
+            assert abs(expected) > 0
+            np.testing.assert_allclose(forward[row, target], expected, rtol=tolerance, atol=0)
+            np.testing.assert_allclose(received[row, target], expected, rtol=tolerance, atol=0)
+
+
+def test_pairwise_mixed_reception_preserves_radial_interpolation_coordinate():
+    # This displacement differs from its float32 representation by a fraction
+    # of one ulp, but the outgoing phase resolves that difference at this k.
+    # Use the same LUT for the reference to isolate the device lookup arithmetic.
+    radius = 10.0 + 2.0**-22
+    k = 50.0 + 0.01j
+    lmax = 1
+    dtype = np.dtype(np.complex64)
+    positions = np.array([[0.0, 0.0, 0.0], [radius, 0.0, 0.0]])
+    lut = RadialLUT(max_degree=2, k=k, r_max=11.0, dr=0.001, dtype=dtype)
+    lut.validate_interval(radius, radius)
+    op = CuPyPairwiseCouplingOperator(lmax, k, positions, lut, dtype)
+    nm = n_modes(lmax)
+    x = np.zeros((2, nm), dtype=dtype)
+    x[0] = np.arange(1, nm + 1) * (1.0 + 0.25j)
+    ab5 = translation_ab5_table(lmax)
+    reference = translation_block(lmax, k, positions[1], ab5=ab5, radial_lut=lut) @ x[0]
+    rounded = (
+        translation_block(lmax, k, positions[1].astype(np.float32), ab5=ab5, radial_lut=lut) @ x[0]
+    )
+    scale = np.linalg.norm(reference)
+    assert np.linalg.norm(rounded - reference) > 5e-6 * scale
+    actual = asnumpy(
+        op.apply_rows(x.reshape(-1), np.array([1]), accum_dtype=np.dtype(np.complex128))
+    )
+    assert actual.dtype == np.complex128
+    assert np.linalg.norm(actual - reference) < 2e-6 * scale
 
 
 @pytest.mark.parametrize("compute_dtype", (np.complex64, np.complex128))

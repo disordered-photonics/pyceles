@@ -58,28 +58,10 @@ def _source_parallel_kernel(
         raise TypeError("Pairwise accumulation must preserve compute precision")
     if (selected_rows or separate_points) and adjoint:
         raise ValueError("Selected rows define forward reception, not an operator adjoint")
-    if dtype == np.dtype(np.complex64):
-        real_type = "float"
-        complex_type = "complex<float>"
-        math = {
-            "atan2": "atan2f",
-            "floor": "floorf",
-            "hypot": "hypotf",
-            "sincos": "sincosf",
-            "sqrt": "sqrtf",
-        }
-    elif dtype == np.dtype(np.complex128):
-        real_type = "double"
-        complex_type = "complex<double>"
-        math = {
-            "atan2": "atan2",
-            "floor": "floor",
-            "hypot": "hypot",
-            "sincos": "sincos",
-            "sqrt": "sqrt",
-        }
-    else:
+    if dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
         raise TypeError(f"Unsupported CuPy raw-kernel dtype {dtype!r}.")
+    real_type = "float" if dtype == np.dtype(np.complex64) else "double"
+    complex_type = f"complex<{real_type}>"
 
     lmax_i = int(lmax)
     lmax_o = lmax_i if lmax_out is None else int(lmax_out)
@@ -95,13 +77,16 @@ def _source_parallel_kernel(
     max_degree = lmax_i + lmax_o
     n_orders = max_degree + 1
     n_p_pdm = n_orders * (n_orders + 1) // 2
-    n_phase = 2 * n_orders - 1
     action = "adjoint" if adjoint else "forward"
     name = f"pairwise_source_parallel_{action}_{real_type}_l{lmax_i}_r{rhs_tile}"
     if lmax_o != lmax_i:
         name += f"_out{lmax_o}"
     accum_real_type = "float" if accum_dtype == np.dtype(np.complex64) else "double"
     accum_complex_type = f"complex<{accum_real_type}>"
+    # Widen displacement, radial interpolation coordinates and azimuthal
+    # recurrence when reception requests wider accumulation. The stored
+    # radial and angular factors still use compute precision.
+    geometry_suffix = "f" if accum_real_type == "float" else ""
     if selected_rows:
         name += f"_rows_{accum_real_type}"
     elif accum_dtype != dtype:
@@ -146,7 +131,7 @@ extern "C" __global__ void {name}(
     const double* __restrict__ positions,
     const {real_type}* __restrict__ re_h,
     const {real_type}* __restrict__ im_h,
-    const {real_type} inv_dr, const int last_index,
+    const double inv_dr, const int last_index,
     const {real_type}* __restrict__ legendre_coeffs,
     const {real_type}* __restrict__ re_ab,
     const {real_type}* __restrict__ im_ab,
@@ -194,29 +179,29 @@ extern "C" __global__ void {name}(
                 __syncthreads();
 
                 if ({pair_valid}) {{
-                    const {real_type} x21 = ({real_type})
+                    const {accum_real_type} x21 = ({accum_real_type})
                         ({destination_positions}[3 * {geom_dst}] - positions[3 * {geom_src}]);
-                    const {real_type} y21 = ({real_type})
+                    const {accum_real_type} y21 = ({accum_real_type})
                         ({destination_positions}[3 * {geom_dst} + 1] - positions[3 * {geom_src} + 1]);
-                    const {real_type} z21 = ({real_type})
+                    const {accum_real_type} z21 = ({accum_real_type})
                         ({destination_positions}[3 * {geom_dst} + 2] - positions[3 * {geom_src} + 2]);
-                    const {real_type} r = {math["sqrt"]}(
+                    const {accum_real_type} r = sqrt{geometry_suffix}(
                         x21 * x21 + y21 * y21 + z21 * z21);
                     const {real_type} ct = z21 / r;
-                    const {real_type} st = {math["hypot"]}(x21, y21) / r;
-                    const {real_type} phi = {math["atan2"]}(y21, x21);
+                    const {accum_real_type} rho = hypot{geometry_suffix}(x21, y21);
+                    const {real_type} st = rho / r;
 
                     {real_type} re_h_local[{n_orders}];
                     {real_type} im_h_local[{n_orders}];
                     {real_type} p_pdm[{n_p_pdm}];
-                    {real_type} cos_mphi[{n_phase}];
-                    {real_type} sin_mphi[{n_phase}];
+                    {real_type} cos_mphi[{n_orders}];
+                    {real_type} sin_mphi[{n_orders}];
                     int i0 = 0;
                     {real_type} frac = ({real_type})0;
                     if (r > ({real_type})0) {{
-                        const {real_type} t = r * inv_dr;
-                        i0 = (int){math["floor"]}(t);
-                        frac = t - ({real_type})i0;
+                        const {accum_real_type} t = r * ({accum_real_type})inv_dr;
+                        i0 = (int)floor{geometry_suffix}(t);
+                        frac = ({real_type})(t - i0);
                         if (i0 < 0) {{ i0 = 0; frac = ({real_type})0; }}
                         if (i0 >= last_index) {{
                             i0 = last_index - 1; frac = ({real_type})1;
@@ -231,14 +216,27 @@ extern "C" __global__ void {name}(
                         im_h_local[p] = r <= ({real_type})0 ? im_h[p] :
                             one_minus_frac * im_h[lo] + frac * im_h[hi];
                     }}
+                    {real_type} st_power = 1;
+                    #pragma unroll
                     for (int m = 0; m < {n_orders}; ++m) {{
-                        translation_legendre_column<{real_type}>(
-                            m, {max_degree}, ct, st, legendre_coeffs, p_pdm);
+                        translation_legendre_from_power<{real_type}>(
+                            m, {max_degree}, ct, st_power, legendre_coeffs, p_pdm);
+                        st_power *= st;
                     }}
-                    for (int idx = 0; idx < {n_phase}; ++idx) {{
-                        const int dm = idx - {max_degree};
-                        {math["sincos"]}(({real_type})dm * phi,
-                            &sin_mphi[idx], &cos_mphi[idx]);
+                    // Positive powers of (x + i y)/rho suffice. Restart the
+                    // recurrence for each displacement: its length depends
+                    // on multipole order, not particle count. On the axis
+                    // every nonzero order vanishes in the Legendre factor.
+                    const {accum_real_type} u = rho > 0 ? x21 / rho : 1;
+                    const {accum_real_type} v = rho > 0 ? y21 / rho : 0;
+                    {accum_real_type} cm = 1, sm = 0;
+                    #pragma unroll
+                    for (int m = 0; m < {n_orders}; ++m) {{
+                        cos_mphi[m] = cm;
+                        sin_mphi[m] = sm;
+                        const {accum_real_type} next = cm * u - sm * v;
+                        sm = sm * u + cm * v;
+                        cm = next;
                     }}
 
                     {accum_real_type} re_m[{rhs_tile}] = {{}};
@@ -248,7 +246,6 @@ extern "C" __global__ void {name}(
                     for (int n2 = 0; n2 < {scalar_in}; ++n2) {{
                         const int delta_m = {delta};
                         const int abs_dm = delta_m < 0 ? -delta_m : delta_m;
-                        const int phase_idx = delta_m + {max_degree};
                         const int pair_a = {pair};
                         const int pair_b = pair_a + {cross_offset};
                         {real_type} a_re = 0, a_im = 0;
@@ -271,8 +268,8 @@ extern "C" __global__ void {name}(
                             b_re += v * re_h_local[p];
                             b_im += v * im_h_local[p];
                         }}
-                        const {real_type} c = cos_mphi[phase_idx];
-                        const {real_type} s = sin_mphi[phase_idx];
+                        const {real_type} c = cos_mphi[abs_dm];
+                        const {real_type} s = delta_m < 0 ? -sin_mphi[abs_dm] : sin_mphi[abs_dm];
                         const {accum_real_type} ar = a_re * c - a_im * s;
                         const {accum_real_type} ai = {imag_sign}(a_re * s + a_im * c);
                         const {accum_real_type} br = -b_im * c - b_re * s;
@@ -403,7 +400,7 @@ class CuPyPairwiseCouplingOperator:
             cupy.asarray(np.ascontiguousarray(self.positions, dtype=np.float64).reshape(-1)),
             cupy.asarray(re_h),
             cupy.asarray(im_h),
-            real_dtype.type(radial_lut._inv_dr),
+            np.float64(radial_lut._inv_dr),
             np.int32(radial_lut._last_index),
             cupy.asarray(coeff.reshape(-1)),
             cupy.asarray(re_ab),

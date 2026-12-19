@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- CuPy pairwise translations reuse azimuthal-phase and Legendre-power
+  recurrences. Selected mixed-precision reception retains wide geometric
+  coordinates for displacement and radial lookup.
 - Homogeneous spheroid EBCM uses Laurent-regularized radial factors and
   extended-precision seed preparation. Scattering-only preparation does not
   invert the scattered-to-internal response.
