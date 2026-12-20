@@ -44,36 +44,9 @@ def _gaussian_angular_spectrum_coeffs(
     k: float,
     polar_angles: np.ndarray,
     azimuthal_angles: np.ndarray,
-    polarization_override: Polarization | None = None,
 ) -> PlaneWaveSpectrum:
     """Evaluate Gaussian-beam TE/TM angular-spectrum coefficients on a grid."""
-    jones_weight = 1.0 + 0.0j
-    if polarization_override is None:
-        a_te, a_tm = beam.jones_coefficients()
-        pure = pure_polarization_label(a_te, a_tm)
-        if pure is None:
-            te_basis = _gaussian_angular_spectrum_coeffs(
-                beam=beam,
-                k=k,
-                polar_angles=polar_angles,
-                azimuthal_angles=azimuthal_angles,
-                polarization_override="TE",
-            )
-            tm_basis = _gaussian_angular_spectrum_coeffs(
-                beam=beam,
-                k=k,
-                polar_angles=polar_angles,
-                azimuthal_angles=azimuthal_angles,
-                polarization_override="TM",
-            )
-            return _combine_jones_spectra(
-                te_basis,
-                tm_basis,
-                a_te=a_te,
-                a_tm=a_tm,
-            )
-        polarization_override = pure
-        jones_weight = a_te if pure == "TE" else a_tm
+    a_te, a_tm = beam.jones_coefficients()
 
     beta = np.asarray(polar_angles, float)
     alpha = np.asarray(azimuthal_angles, float)
@@ -88,26 +61,24 @@ def _gaussian_angular_spectrum_coeffs(
     rg = np.asarray(getattr(beam, "focal_point", (0.0, 0.0, 0.0)), float)
     e0 = float(getattr(beam, "amplitude", 1.0))
     w = float(getattr(beam, "beam_width", np.inf))
-    pol = str(polarization_override or getattr(beam, "polarization", "TE")).lower()
     phase = np.exp(-1j * (kx * rg[0] + ky * rg[1] + kz * rg[2]))
     pref = e0 * (k**2) * (w**2) / (4.0 * np.pi)
     if is_normal_incidence(float(beam.polar_angle)):
         # Express the axis-frame TE/TM polarizations in the lab ray basis.
         direction = np.sign(np.cos(float(beam.polar_angle)))
-        alpha_pol = float(beam.azimuthal_angle)
-        if pol != "te":
-            alpha_pol -= direction * np.pi / 2.0
+        delta = agrid - float(beam.azimuthal_angle)
+        cos_delta, sin_delta = np.cos(delta), np.sin(delta)
         envelope = pref * np.abs(cb) * np.exp(-(w**2) / 4.0 * (k**2) * sb**2)
         envelope *= np.sign(cb) == direction
-        common = jones_weight * envelope * phase
+        common = envelope * phase
         return PlaneWaveSpectrum(
             alpha,
             beta,
             kx,
             ky,
             kz,
-            np.cos(agrid - alpha_pol) * common,
-            direction * np.sin(agrid - alpha_pol) * common,
+            (a_te * cos_delta - direction * a_tm * sin_delta) * common,
+            (direction * a_te * sin_delta + a_tm * cos_delta) * common,
         )
 
     s = np.stack([sb * ca, sb * sa, cb], axis=2)
@@ -121,13 +92,12 @@ def _gaussian_angular_spectrum_coeffs(
     cos_beta_l = sz_l
     envelope = pref * cos_beta_l * np.exp(-(w**2) / 4.0 * (k**2) * rho2_l)
     envelope = envelope * (cos_beta_l > 0.0)
-    alpha_pol = 0.0 if pol == "te" else -np.pi / 2.0
-    g_te_l = np.cos(alpha_l - alpha_pol) * envelope
-    g_tm_l = np.sin(alpha_l - alpha_pol) * envelope
     ephi_g = np.stack([-sa, ca, np.zeros_like(agrid)], axis=2)
     etheta_g = np.stack([cb * ca, cb * sa, -sb], axis=2)
     sin_alpha_l = np.sin(alpha_l)
     cos_alpha_l = np.cos(alpha_l)
+    g_te_l = (a_te * cos_alpha_l - a_tm * sin_alpha_l) * envelope
+    g_tm_l = (a_te * sin_alpha_l + a_tm * cos_alpha_l) * envelope
     ephi_l = (-sin_alpha_l)[..., None] * u[None, None, :] + cos_alpha_l[..., None] * v[
         None, None, :
     ]
@@ -142,9 +112,6 @@ def _gaussian_angular_spectrum_coeffs(
     m22 = np.einsum("abi,abi->ab", etheta_g, etheta_l)
     coeff_te = (m11 * g_te_l + m12 * g_tm_l) * phase
     coeff_tm = (m21 * g_te_l + m22 * g_tm_l) * phase
-    if jones_weight != 1.0:
-        coeff_te *= jones_weight
-        coeff_tm *= jones_weight
     return PlaneWaveSpectrum(alpha, beta, kx, ky, kz, coeff_te, coeff_tm)
 
 

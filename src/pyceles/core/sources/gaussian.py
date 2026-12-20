@@ -100,7 +100,6 @@ class GaussianBeam:
             k=_real_beam_wavenumber(k),
             polar_angles=np.asarray(polar_angles, dtype=float),
             azimuthal_angles=np.asarray(azimuthal_angles, dtype=float),
-            polarization_override=None,
         )
 
     def incident_coeffs(

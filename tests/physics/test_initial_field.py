@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 import pytest
 from scipy.integrate import quad
@@ -6,7 +8,7 @@ from pyceles.core.angular import periodic_azimuthal_weights, trapezoidal_weights
 from pyceles.core.conversions import pwp_to_svwf_regular
 from pyceles.core.fields import FocusedLaguerreGaussianBeam, GaussianBeam, PlaneWave
 from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
-from pyceles.postprocessing.nearfield import compute_initial_field
+from pyceles.postprocessing.nearfield import compute_initial_field, initial
 
 
 @pytest.mark.reference
@@ -47,6 +49,54 @@ def test_gaussian_initial_field_at_focus_matches_angular_integral():
     expected = amplitude * a / 2 * quad(lambda u: (1 + np.sqrt(1 - u)) * np.exp(-a * u), 0, 1)[0]
     direction = np.array([-np.sin(beam.azimuthal_angle), np.cos(beam.azimuthal_angle), 0])
     np.testing.assert_allclose(E[0], expected * direction, rtol=1e-5, atol=1e-13)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_gaussian_second_harmonic_remains_resolved_near_axis(dtype):
+    beam = GaussianBeam(wavelength=532.0, beam_width=300.0, polarization="TE", azimuthal_angle=0)
+    # At phi=pi/4 the TE x-component isolates J2. The large J0 component
+    # would hide a lost second harmonic in a norm of the full electric field.
+    points = np.array([[0, 0, 0], [1e-4, 1e-4, 0], [0.01, 0.01, 30], [100, 100, -20]])
+    kwargs: dict[str, Any] = dict(
+        k=2 * np.pi / beam.wavelength,
+        n_medium=1.0,
+        beam=beam,
+        polar_angles=np.linspace(0, np.pi, 151),
+        azimuthal_angles=np.linspace(0, 2 * np.pi, 64, endpoint=False),
+        show_progress=False,
+    )
+    expected, _ = compute_initial_field(points, **kwargs)
+    actual, _ = compute_initial_field(points, backend="cupy", compute_dtype=dtype, **kwargs)
+    assert actual[0, 0] == 0
+    assert np.all(np.abs(expected[1:, 0]) > 0)
+    np.testing.assert_allclose(
+        actual[1:, 0], expected[1:, 0], rtol=2e-6 if dtype == np.complex64 else 2e-13, atol=0
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_backward_gaussian_jones_field_matches_direct_spectrum(backend):
+    beam = GaussianBeam(
+        wavelength=532.0,
+        beam_width=420.0,
+        polarization=(0.6j, -0.8),
+        polar_angle=np.pi,
+        azimuthal_angle=0.73,
+        focal_point=(12.0, -6.0, 22.0),
+    )
+    points = np.array([beam.focal_point, [125, -15, 20], [-34, 7, -53]])
+    kwargs: dict[str, Any] = dict(
+        k=2 * np.pi / beam.wavelength,
+        n_medium=1.0,
+        beam=beam,
+        polar_angles=np.linspace(0, np.pi, 257),
+        azimuthal_angles=np.linspace(0, 2 * np.pi, 64, endpoint=False),
+        show_progress=False,
+    )
+    expected = compute_initial_field(points, force_general_initial_field=True, **kwargs)
+    actual = compute_initial_field(points, backend=backend, **kwargs)
+    np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-13)
 
 
 def test_gaussian_beam_tilted_incidence_runs():
@@ -189,6 +239,38 @@ def test_general_initial_field_uses_periodic_azimuth_weights():
 
     np.testing.assert_allclose(e[0], expected_e, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(h[0], expected_h, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize(("batch_size", "budget", "expected_rows"), [(2, 4096, 2), (7, 384, 2)])
+def test_general_spectral_field_respects_point_batch_and_workspace(
+    monkeypatch, batch_size, budget, expected_rows
+):
+    points = np.arange(21, dtype=float).reshape(7, 3) / 10
+    wavevectors = np.array([[[0.2, 0.4, 0.1], [0.3, -0.5, 0.7], [0.8, 0.1, -0.2]]])
+    vectors = np.arange(18, dtype=float).reshape(1, 3, 6).astype(np.complex128)
+    expected = np.exp(1j * (points @ wavevectors[0].T)) @ vectors[0]
+    exp = np.exp
+    tile_rows = []
+
+    def record_exp(argument):
+        tile_rows.append(argument.shape[0])
+        return exp(argument)
+
+    monkeypatch.setattr(initial, "_SPECTRAL_PHASE_WORKSPACE_BYTES", budget)
+    monkeypatch.setattr(initial.np, "exp", record_exp)
+    e, h = initial._plane_wave_field(
+        points,
+        wavevectors=(wavevectors[..., 0], wavevectors[..., 1], wavevectors[..., 2]),
+        weighted_fields=vectors,
+        batch_size=batch_size,
+        show_progress=False,
+        backend="numpy",
+        compute_dtype=np.dtype(np.complex128),
+        accum_dtype=np.dtype(np.complex128),
+    )
+    assert max(tile_rows) == expected_rows
+    assert sum(tile_rows) == len(points)
+    np.testing.assert_allclose(np.column_stack((e, h)), expected, rtol=2e-14, atol=2e-14)
 
 
 @pytest.mark.parametrize("host", [1.33, 1.33 + 0.3j])

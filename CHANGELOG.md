@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CuPy scattered near-field evaluation contracts signed SVWF orders before
   Cartesian projection. Native radial LUT packing avoids temporary complex
   tables, and spherical Hankel values and derivatives reuse adjacent samples.
+- Gaussian incident fields share polarization-independent cylindrical moments
+  and combine Jones weights directly. General spectral field batches now
+  respect the requested point count and a soft workspace target.
 - CuPy far-field evaluation factors source-phase accumulation from polarization
   projection and processes angular directions in bounded tiles. Angular
   conversion-table caching is limited to eight grids.

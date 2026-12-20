@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from importlib import import_module
+from functools import cache
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from scipy.special import jv
+from scipy.special import j0, j1, jv
 from tqdm.auto import tqdm
 
+from pyceles._dtypes import as_supported_complex_dtype
 from pyceles._optional import asnumpy, import_cupy
 from pyceles.core.angular import (
     beam_axis_and_frame,
@@ -26,297 +27,96 @@ from pyceles.core.sources import (
     GaussianBeam,
     LocalExpansionSource,
     PlaneWave,
-    PolarizationInput,
     is_normal_incidence,
-    polarization_to_jones,
 )
 from pyceles.core.sources.dipole_fields import dipole_fields
 from pyceles.core.sources.plane_wave import _plane_wave_geometry
 
 from .scattered import compute_scattered_field
 
+_SPECTRAL_PHASE_WORKSPACE_BYTES = 128 * 1024**2
 
-def _compute_initial_field_gaussian_normal_incidence_analytic(
-    field_points_local: np.ndarray,
+
+@cache
+def _gaussian_moment_kernel(compute: str, accum: str) -> Any:
+    """Integrate three cylindrical harmonics in registers, one point per lane."""
+    cp, _ = import_cupy()
+    single = compute == "complex64"
+    real = "float" if single else "double"
+    suffix = "f" if single else ""
+    wide = "float" if accum == "complex64" else "double"
+    return cp.ElementwiseKernel(
+        "float64 rho, float64 z, raw float64 kr, raw float64 kz, raw W weights",
+        f"{accum} m0, {accum} m1, {accum} m2",
+        f"""
+        using Real = {real};
+        using Sum = complex<{wide}>;
+        Sum a(0, 0), b(0, 0), c(0, 0);
+        for (long long j = 0; j < kr.size(); ++j) {{
+            const Real q = kr[j] * rho;
+            const Real f0 = j0{suffix}(q);
+            const Real f1 = j1{suffix}(q);
+            Real f2;
+            if (fabs(q) < Real(1)) {{
+                // J2(q) starts at q^2/8. Avoid cancellation in 2 J1/q - J0
+                // and handle the axis without a division by zero.
+                const Real t = q * q / Real(4);
+                Real series = 1;
+                #pragma unroll
+                for (int n = {5 if single else 9}; n > 0; --n)
+                    series = 1 - t * series / Real(n * (n + 2));
+                f2 = t * series / Real(2);
+            }} else {{
+                f2 = Real(2) * f1 / q - f0;
+            }}
+            double sn, cs;
+            sincos(kz[j] * z, &sn, &cs);
+            const Sum phase(cs, sn);
+            a += phase * (({wide})weights[3*j] * f0);
+            b += phase * (({wide})weights[3*j+1] * f1);
+            c += phase * (({wide})weights[3*j+2] * f2);
+        }}
+        m0 = a;
+        m1 = b;
+        m2 = c;
+        """,
+        "pyceles_gaussian_moments",
+    )
+
+
+def _gaussian_moments(
+    rho: np.ndarray,
+    z: np.ndarray,
+    kr: np.ndarray,
+    kz: np.ndarray,
+    weights: np.ndarray,
     *,
-    k: float,
-    n_medium: complex,
-    beam_width: float,
-    amplitude: float,
-    polarization: PolarizationInput,
-    azimuthal_angle: float,
-    propagation_sign: float,
-    polar_angles: np.ndarray,
-    azimuthal_angles: np.ndarray,
-    show_progress: bool,
-    backend: str,
     compute_dtype: np.dtype,
     accum_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Fast initial-field kernel for Gaussian wavebundles aligned with local +z."""
-    if not np.isfinite(float(beam_width)) or float(beam_width) <= 0.0:
-        return None
-    if not is_uniform_periodic_azimuth(azimuthal_angles):
-        return None
+    backend: str,
+    show_progress: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the common J0, J1 and J2 integrals before Jones projection.
 
-    pts = np.asarray(field_points_local, dtype=np.float64)
-    beta = np.asarray(polar_angles, dtype=float).reshape(-1)
-    if beta.size < 2:
-        return None
-
-    compute_dtype = np.dtype(compute_dtype)
-    accum_dtype = np.dtype(accum_dtype)
-    real_compute_dtype: np.dtype[np.float32] | np.dtype[np.float64]
-    if compute_dtype == np.dtype(np.complex64):
-        real_compute_dtype = np.dtype(np.float32)
-    else:
-        real_compute_dtype = np.dtype(np.float64)
-    n_medium_c = complex(n_medium)
-
-    real_array = npt.NDArray[np.floating[Any]]
-    x: real_array = pts[:, 0].astype(real_compute_dtype, copy=False)
-    y: real_array = pts[:, 1].astype(real_compute_dtype, copy=False)
-    z: real_array = pts[:, 2].astype(real_compute_dtype, copy=False)
-    rho: real_array = np.hypot(x, y).astype(real_compute_dtype, copy=False)
-    phi: real_array = np.arctan2(y, x)
-    sin_phi: real_array = np.sin(phi).astype(real_compute_dtype, copy=False)
-    cos_phi: real_array = np.cos(phi).astype(real_compute_dtype, copy=False)
-    sin2_phi: real_array = (2.0 * sin_phi * cos_phi).astype(real_compute_dtype, copy=False)
-    cos2_phi: real_array = (cos_phi * cos_phi - sin_phi * sin_phi).astype(
-        real_compute_dtype, copy=False
-    )
-
-    sb: real_array = np.sin(beta).astype(real_compute_dtype, copy=False)
-    cb: real_array = np.cos(beta).astype(real_compute_dtype, copy=False)
-    beta_w: real_array = trapezoidal_weights(beta).astype(real_compute_dtype, copy=False)
-
-    e0 = float(amplitude)
-    w = float(beam_width)
-    pref = e0 * (k**2) * (w**2) / (4.0 * np.pi)
-    envelope: real_array = pref * np.abs(cb) * np.exp(-(w**2) / 4.0 * (k**2) * (sb**2))
-    envelope *= np.sign(cb) == np.sign(float(propagation_sign))
-    beta_weighted: real_array = envelope * sb * beta_w
-
-    a_te, a_tm = polarization_to_jones(polarization)
-    if a_te != 0.0 and a_tm != 0.0:
-        out_te = _compute_initial_field_gaussian_normal_incidence_analytic(
-            field_points_local,
-            k=k,
-            n_medium=n_medium,
-            beam_width=beam_width,
-            amplitude=amplitude,
-            polarization="TE",
-            azimuthal_angle=azimuthal_angle,
-            propagation_sign=propagation_sign,
-            polar_angles=polar_angles,
-            azimuthal_angles=azimuthal_angles,
-            show_progress=show_progress,
-            backend=backend,
-            compute_dtype=compute_dtype,
-            accum_dtype=accum_dtype,
-        )
-        out_tm = _compute_initial_field_gaussian_normal_incidence_analytic(
-            field_points_local,
-            k=k,
-            n_medium=n_medium,
-            beam_width=beam_width,
-            amplitude=amplitude,
-            polarization="TM",
-            azimuthal_angle=azimuthal_angle,
-            propagation_sign=propagation_sign,
-            polar_angles=polar_angles,
-            azimuthal_angles=azimuthal_angles,
-            show_progress=False,
-            backend=backend,
-            compute_dtype=compute_dtype,
-            accum_dtype=accum_dtype,
-        )
-        if out_te is None or out_tm is None:
-            return None
-        e_te, h_te = out_te
-        e_tm, h_tm = out_tm
-        return (
-            np.asarray(a_te * e_te + a_tm * e_tm, dtype=accum_dtype),
-            np.asarray(a_te * h_te + a_tm * h_tm, dtype=accum_dtype),
-        )
-
-    pol = "te" if a_te != 0.0 else "tm"
-    jones_weight = a_te if pol == "te" else a_tm
-    propagation = float(np.sign(propagation_sign))
-    if propagation == 0.0:
-        propagation = 1.0
-    alpha_g = (
-        float(azimuthal_angle)
-        if pol == "te"
-        else float(azimuthal_angle) - propagation * np.pi / 2.0
-    )
-    c = float(np.cos(alpha_g))
-    s = float(np.sin(alpha_g))
-
-    e = np.zeros((pts.shape[0], 3), dtype=accum_dtype)
-    h = np.zeros_like(e)
-
-    u1: real_array = (c * sin2_phi - s * cos2_phi).astype(real_compute_dtype, copy=False)
-    u2: real_array = (c * cos2_phi + s * sin2_phi).astype(real_compute_dtype, copy=False)
-    u3: real_array = (s * cos_phi - c * sin_phi).astype(real_compute_dtype, copy=False)
-    u4: real_array = (c * cos_phi + s * sin_phi).astype(real_compute_dtype, copy=False)
-
-    pi_r = float(np.pi)
-    two_i_pi = np.asarray(2j * np.pi, dtype=compute_dtype)
-    c_plus: real_array = (1.0 + propagation * cb).astype(real_compute_dtype, copy=False)
-    c_minus: real_array = (1.0 - propagation * cb).astype(real_compute_dtype, copy=False)
-    c_splus: real_array = (propagation + cb).astype(real_compute_dtype, copy=False)
-    c_sminus: real_array = (propagation - cb).astype(real_compute_dtype, copy=False)
-
-    if propagation >= 0.0:
-        hemi_mask = cb > 0.0
-        hemi_label = "fwd"
-    else:
-        hemi_mask = cb < 0.0
-        hemi_label = "bwd"
-    nonzero_mask = beta_weighted != 0.0
-    active_beta = np.flatnonzero(hemi_mask & nonzero_mask)
+    Bessel values and weights use compute precision. Longitudinal phases
+    are evaluated in double precision, and the moments use accum_dtype.
+    The fused device launch has no angular-row progress subdivisions.
+    """
     if str(backend).lower() == "cupy":
-        cupy, _ = import_cupy()
-        cupyx_special = import_module("cupyx.scipy.special")
-        compute_dtype_cp = (
-            cupy.complex64 if compute_dtype == np.dtype(np.complex64) else cupy.complex128
-        )
-        accum_dtype_cp = (
-            cupy.complex64 if accum_dtype == np.dtype(np.complex64) else cupy.complex128
-        )
-        real_dtype_cp = cupy.float32 if compute_dtype == np.dtype(np.complex64) else cupy.float64
-        two_i_pi_cp = compute_dtype_cp(2j * np.pi)
+        cp, _ = import_cupy()
+        kernel = _gaussian_moment_kernel(compute_dtype.name, accum_dtype.name)
+        a, b, c = kernel(*(cp.asarray(v) for v in (rho, z, kr, kz, weights)))
+        return asnumpy(a), asnumpy(b), asnumpy(c)
 
-        z_gpu = cupy.asarray(z, dtype=real_dtype_cp)
-        rho_gpu = cupy.asarray(rho, dtype=real_dtype_cp)
-        u1_gpu = cupy.asarray(u1, dtype=real_dtype_cp)
-        u2_gpu = cupy.asarray(u2, dtype=real_dtype_cp)
-        u3_gpu = cupy.asarray(u3, dtype=real_dtype_cp)
-        u4_gpu = cupy.asarray(u4, dtype=real_dtype_cp)
-        sb_gpu = cupy.asarray(sb[active_beta], dtype=real_dtype_cp)
-        cb_gpu = cupy.asarray(cb[active_beta], dtype=real_dtype_cp)
-        bw_gpu = cupy.asarray(beta_weighted[active_beta], dtype=compute_dtype_cp)
-        c_plus_gpu = cupy.asarray(c_plus[active_beta], dtype=real_dtype_cp)
-        c_minus_gpu = cupy.asarray(c_minus[active_beta], dtype=real_dtype_cp)
-        c_splus_gpu = cupy.asarray(c_splus[active_beta], dtype=real_dtype_cp)
-        c_sminus_gpu = cupy.asarray(c_sminus[active_beta], dtype=real_dtype_cp)
-
-        e_gpu = cupy.zeros((pts.shape[0], 3), dtype=accum_dtype_cp)
-        h_gpu = cupy.zeros_like(e_gpu)
-        beta_batch = 32
-        beta_pbar = None
-        if show_progress:
-            hemi_total = int(np.count_nonzero(hemi_mask))
-            desc = (
-                f"Initial field (non-zero {hemi_label} betas {int(active_beta.size)}/{hemi_total})"
-            )
-            beta_pbar = tqdm(total=int(active_beta.size), desc=desc)
-
-        for start in range(0, int(active_beta.size), beta_batch):
-            stop = min(int(active_beta.size), start + beta_batch)
-            sb_i = sb_gpu[start:stop][:, None]
-            cb_i = cb_gpu[start:stop][:, None]
-            bw_i = bw_gpu[start:stop][:, None]
-            c_plus_i = c_plus_gpu[start:stop][:, None]
-            c_minus_i = c_minus_gpu[start:stop][:, None]
-            c_splus_i = c_splus_gpu[start:stop][:, None]
-            c_sminus_i = c_sminus_gpu[start:stop][:, None]
-
-            q = (real_dtype_cp(k) * sb_i) * rho_gpu[None, :]
-            j0 = cupyx_special.j0(q).astype(real_dtype_cp, copy=False)
-            j1 = cupyx_special.j1(q).astype(real_dtype_cp, copy=False)
-            # CuPy exposes j0/j1 but not the generic cylindrical J_v ufunc.
-            # Build J2 from the standard recurrence so the whole Gaussian
-            # initial-field kernel stays on device.
-            j2 = cupy.where(
-                cupy.abs(q) > real_dtype_cp(1e-12),
-                (real_dtype_cp(2.0) / q) * j1 - j0,
-                real_dtype_cp(0.0),
-            ).astype(real_dtype_cp, copy=False)
-            phase_z = cupy.exp(1j * (real_dtype_cp(k) * cb_i) * z_gpu[None, :]).astype(
-                compute_dtype_cp, copy=False
-            )
-            wgt = (bw_i * phase_z).astype(compute_dtype_cp, copy=False)
-
-            ex = (-s * pi_r * c_plus_i) * j0 + (pi_r * c_minus_i) * (u1_gpu[None, :] * j2)
-            ey = (c * pi_r * c_plus_i) * j0 - (pi_r * c_minus_i) * (u2_gpu[None, :] * j2)
-            ez = (two_i_pi_cp * (propagation * sb_i)) * (u3_gpu[None, :] * j1)
-            hx = (-c * pi_r * c_splus_i) * j0 - (pi_r * c_sminus_i) * (u2_gpu[None, :] * j2)
-            hy = (-s * pi_r * c_splus_i) * j0 - (pi_r * c_sminus_i) * (u1_gpu[None, :] * j2)
-            hz = (two_i_pi_cp * sb_i) * (u4_gpu[None, :] * j1)
-
-            e_gpu[:, 0] += cupy.sum((wgt * ex).astype(accum_dtype_cp, copy=False), axis=0)
-            e_gpu[:, 1] += cupy.sum((wgt * ey).astype(accum_dtype_cp, copy=False), axis=0)
-            e_gpu[:, 2] += cupy.sum((wgt * ez).astype(accum_dtype_cp, copy=False), axis=0)
-            h_gpu[:, 0] += n_medium_c * cupy.sum(
-                (wgt * hx).astype(accum_dtype_cp, copy=False), axis=0
-            )
-            h_gpu[:, 1] += n_medium_c * cupy.sum(
-                (wgt * hy).astype(accum_dtype_cp, copy=False), axis=0
-            )
-            h_gpu[:, 2] += n_medium_c * cupy.sum(
-                (wgt * hz).astype(accum_dtype_cp, copy=False), axis=0
-            )
-            if beta_pbar is not None:
-                beta_pbar.update(stop - start)
-
-        if beta_pbar is not None:
-            beta_pbar.close()
-        if jones_weight != 1.0:
-            e_gpu *= jones_weight
-            h_gpu *= jones_weight
-        return asnumpy(e_gpu).astype(accum_dtype, copy=False), asnumpy(h_gpu).astype(
-            accum_dtype, copy=False
-        )
-
-    if show_progress:
-        hemi_total = int(np.count_nonzero(hemi_mask))
-        desc = f"Initial field (non-zero {hemi_label} betas {int(active_beta.size)}/{hemi_total})"
-        beta_iter: Iterable[int] = (
-            int(ib) for ib in tqdm(active_beta, desc=desc, total=int(active_beta.size))
-        )
-    else:
-        beta_iter = (int(ib) for ib in active_beta)
-
-    for ib_raw in beta_iter:
-        ib = ib_raw
-        bw = beta_weighted[ib]
-        if bw == 0.0:
-            continue
-        sb_i = sb[ib]
-        cb_i = cb[ib]
-        c_plus_i = float(c_plus[ib])
-        c_minus_i = float(c_minus[ib])
-        c_splus_i = float(c_splus[ib])
-        c_sminus_i = float(c_sminus[ib])
-
-        q = (k * sb_i) * rho
-        j0 = jv(0, q).astype(real_compute_dtype, copy=False)
-        j1 = jv(1, q).astype(real_compute_dtype, copy=False)
-        j2 = jv(2, q).astype(real_compute_dtype, copy=False)
-        phase_z = np.exp(1j * (k * cb_i) * z).astype(compute_dtype, copy=False)
-        wgt = (bw * phase_z).astype(compute_dtype, copy=False)
-
-        ex = (-s * pi_r * c_plus_i) * j0 + (pi_r * c_minus_i) * (u1 * j2)
-        ey = (c * pi_r * c_plus_i) * j0 - (pi_r * c_minus_i) * (u2 * j2)
-        ez = (two_i_pi * (propagation * sb_i)) * (u3 * j1)
-
-        hx = (-c * pi_r * c_splus_i) * j0 - (pi_r * c_sminus_i) * (u2 * j2)
-        hy = (-s * pi_r * c_splus_i) * j0 - (pi_r * c_sminus_i) * (u1 * j2)
-        hz = (two_i_pi * sb_i) * (u4 * j1)
-
-        e[:, 0] += (wgt * ex).astype(accum_dtype, copy=False)
-        e[:, 1] += (wgt * ey).astype(accum_dtype, copy=False)
-        e[:, 2] += (wgt * ez).astype(accum_dtype, copy=False)
-        h[:, 0] += n_medium_c * (wgt * hx).astype(accum_dtype, copy=False)
-        h[:, 1] += n_medium_c * (wgt * hy).astype(accum_dtype, copy=False)
-        h[:, 2] += n_medium_c * (wgt * hz).astype(accum_dtype, copy=False)
-
-    if jones_weight != 1.0:
-        e *= jones_weight
-        h *= jones_weight
-    return e, h
+    a, b, c = np.zeros((3, len(rho)), dtype=accum_dtype)
+    wide_weights = weights.astype(a.real.dtype, copy=False)
+    for j in tqdm(range(len(kr)), desc="Initial field (polar angles)", disable=not show_progress):
+        q = (kr[j] * rho).astype(weights.dtype, copy=False)
+        phase = np.exp(1j * kz[j] * z).astype(accum_dtype, copy=False)
+        a += phase * (wide_weights[j, 0] * j0(q))
+        b += phase * (wide_weights[j, 1] * j1(q))
+        c += phase * (wide_weights[j, 2] * jv(2, q))
+    return a, b, c
 
 
 def _compute_initial_field_gaussian_rotated_fast(
@@ -339,7 +139,7 @@ def _compute_initial_field_gaussian_rotated_fast(
 
     if is_normal_incidence(float(beam.polar_angle)):
         local = rel
-        rot_back = np.eye(3, dtype=float)
+        rot_back = None
         prop_sign = float(np.sign(np.cos(float(beam.polar_angle))))
         polarization_azimuth = float(beam.azimuthal_angle)
     else:
@@ -350,28 +150,67 @@ def _compute_initial_field_gaussian_rotated_fast(
         prop_sign = 1.0
         polarization_azimuth = 0.0
 
-    out_local = _compute_initial_field_gaussian_normal_incidence_analytic(
-        local,
-        k=float(k),
-        n_medium=complex(n_medium),
-        beam_width=float(beam.beam_width),
-        amplitude=float(beam.amplitude),
-        polarization=beam.polarization,
-        azimuthal_angle=polarization_azimuth,
-        propagation_sign=prop_sign,
-        polar_angles=np.asarray(polar_angles, dtype=float),
-        azimuthal_angles=np.asarray(azimuthal_angles, dtype=float),
-        show_progress=show_progress,
-        backend=backend,
-        compute_dtype=np.dtype(compute_dtype),
-        accum_dtype=np.dtype(accum_dtype),
-    )
-    if out_local is None:
+    beta = np.asarray(polar_angles, dtype=float).reshape(-1)
+    if beta.size < 2 or not is_uniform_periodic_azimuth(azimuthal_angles):
         return None
-    e_local, h_local = out_local
-    e_global = np.asarray(e_local, dtype=np.dtype(accum_dtype)) @ rot_back
-    h_global = np.asarray(h_local, dtype=np.dtype(accum_dtype)) @ rot_back
-    return e_global, h_global
+    width = float(beam.beam_width)
+    if not np.isfinite(width) or width <= 0.0:
+        return None
+
+    # Integrate the azimuth analytically. The transverse harmonics have
+    # weights 1 +/- |cos(beta)| and the longitudinal one has 2 sin(beta).
+    sb, cb = np.sin(beta), np.cos(beta)
+    scale = (k * width / 2.0) ** 2
+    weight = float(beam.amplitude) * scale * np.abs(cb) * sb * trapezoidal_weights(beta)
+    weight *= np.exp(-scale * sb**2)
+    plus = 1.0 + np.abs(cb)
+    real_dtype = np.float32 if compute_dtype == np.dtype(np.complex64) else np.float64
+    weights = (weight[:, None] * np.column_stack((plus, 2 * sb, sb**2 / plus))).astype(real_dtype)
+    active = (prop_sign * cb > 0) & np.any(weights != 0, axis=1)
+    x, y, z = local.T
+    rho = np.hypot(x, y)
+    a, b, c = _gaussian_moments(
+        rho,
+        z,
+        k * sb[active],
+        k * cb[active],
+        weights[active],
+        compute_dtype=compute_dtype,
+        accum_dtype=accum_dtype,
+        backend=backend,
+        show_progress=show_progress,
+    )
+
+    # The Jones vector enters only here. Both longitudinal terms vanish on
+    # axis, as does the second harmonic, so no azimuth is needed there.
+    ca, sa = np.cos(polarization_azimuth), np.sin(polarization_azimuth)
+    te, tm = beam.jones_coefficients()
+    px = prop_sign * tm * ca - te * sa
+    py = prop_sign * tm * sa + te * ca
+    cos_phi = np.divide(x, rho, out=np.zeros_like(x), where=rho != 0)
+    sin_phi = np.divide(y, rho, out=np.zeros_like(y), where=rho != 0)
+    cos2 = cos_phi**2 - sin_phi**2
+    sin2 = 2 * cos_phi * sin_phi
+    u = (px * cos2 + py * sin2) * c
+    v = (py * cos2 - px * sin2) * c
+    e = np.column_stack(
+        (
+            px * a + u,
+            py * a - v,
+            -1j * prop_sign * (px * cos_phi + py * sin_phi) * b,
+        )
+    )
+    h = np.column_stack(
+        (
+            -prop_sign * (py * a + v),
+            prop_sign * (px * a - u),
+            1j * (py * cos_phi - px * sin_phi) * b,
+        )
+    )
+    h *= n_medium
+    if rot_back is not None:
+        e, h = e @ rot_back, h @ rot_back
+    return e.astype(accum_dtype, copy=False), h.astype(accum_dtype, copy=False)
 
 
 def compute_initial_field(
@@ -398,6 +237,8 @@ def compute_initial_field(
     ``lut_dr`` controls general local-multipole field tables; electric dipoles
     and plane waves use analytic fields without radial interpolation.
     """
+    compute_dtype = as_supported_complex_dtype(compute_dtype, name="compute_dtype")
+    accum_dtype = as_supported_complex_dtype(accum_dtype, name="accum_dtype")
     k_valid = passive_wavenumber(k)
     k = k_valid.real if k_valid.imag == 0 else k_valid
     if (
@@ -414,8 +255,8 @@ def compute_initial_field(
             azimuthal_angles=np.asarray(azimuthal_angles, float),
             show_progress=show_progress,
             backend=backend,
-            compute_dtype=np.dtype(compute_dtype),
-            accum_dtype=np.dtype(accum_dtype),
+            compute_dtype=compute_dtype,
+            accum_dtype=accum_dtype,
         )
         if fast is not None:
             return fast
@@ -431,8 +272,8 @@ def compute_initial_field(
         lut_dr=lut_dr,
         show_progress=show_progress,
         backend=backend,
-        compute_dtype=np.dtype(compute_dtype),
-        accum_dtype=np.dtype(accum_dtype),
+        compute_dtype=compute_dtype,
+        accum_dtype=accum_dtype,
     )
 
 
@@ -633,9 +474,13 @@ def _plane_wave_field(
     h = np.zeros_like(e)
     if not n_radial:
         return e, h
-    target_phase_bytes = 128 * 1024**2
-    max_by_memory = max(1, target_phase_bytes // (n_radial * compute_dtype.itemsize))
-    batch_size_eff = max(int(batch_size), max_by_memory)
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    # The argument, complex exponential input/output and compute-precision
+    # phase may coexist. This is a soft tile target, not a total memory cap.
+    bytes_per_pair = 3 * np.dtype(np.complex128).itemsize + compute_dtype.itemsize
+    max_by_memory = max(1, _SPECTRAL_PHASE_WORKSPACE_BYTES // (n_radial * bytes_per_pair))
+    batch_size_eff = min(int(batch_size), max_by_memory)
 
     if str(backend).lower() == "cupy":
         cupy, _ = import_cupy()
@@ -672,7 +517,9 @@ def _plane_wave_field(
                     + p[:, 2, None] * kz[None, :]
                 )
                 phase = cupy.exp(1j * phase_arg).astype(compute_dtype_cp, copy=False)
+                del phase_arg
                 weighted = phase @ v
+                del phase
                 weighted_acc = weighted.astype(accum_dtype_cp, copy=False)
                 e_gpu[s:e_idx, 0] += weighted_acc[:, 0]
                 e_gpu[s:e_idx, 1] += weighted_acc[:, 1]
@@ -701,7 +548,9 @@ def _plane_wave_field(
                 + p[:, 2, None] * kz[None, :]
             )
             phase = np.exp(1j * phase_arg).astype(compute_dtype, copy=False)
+            del phase_arg
             weighted = phase @ v
+            del phase
             weighted_acc = weighted.astype(accum_dtype, copy=False)
             e[s:e_idx, 0] += weighted_acc[:, 0]
             e[s:e_idx, 1] += weighted_acc[:, 1]

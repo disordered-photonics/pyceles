@@ -33,6 +33,8 @@ def _source(name: str) -> Any:
         return PlaneWave(**common, polar_angle=0.31)
     if name == "gaussian_normal":
         return GaussianBeam(**common, beam_width=700.0)
+    if name == "gaussian_backward":
+        return GaussianBeam(**common, beam_width=700.0, polar_angle=np.pi)
     if name == "gaussian_tilted":
         return GaussianBeam(**common, beam_width=700.0, polar_angle=0.31)
     if name == "laguerre":
@@ -76,7 +78,10 @@ def test_incident_coefficients_retain_pure_channel_weight(name: str, weights) ->
     np.testing.assert_allclose(actual, expected, rtol=2.0e-13, atol=2.0e-14 * scale)
 
 
-@pytest.mark.parametrize("name", ("gaussian_normal", "laguerre", "focused", "bessel"))
+@pytest.mark.parametrize(
+    "name",
+    ("gaussian_normal", "gaussian_backward", "gaussian_tilted", "laguerre", "focused", "bessel"),
+)
 @pytest.mark.parametrize("weights", WEIGHTS)
 def test_angular_spectrum_retain_pure_channel_weight(name: str, weights) -> None:
     base = _source(name)
