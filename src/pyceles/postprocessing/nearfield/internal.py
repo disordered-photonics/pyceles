@@ -20,7 +20,7 @@ from pyceles.core.particles import (
     particle_contains_points,
     particle_intrinsic_t_signature,
 )
-from pyceles.core.radial import dx_xz_hankel1, passive_wavenumber, sph_hankel1
+from pyceles.core.radial import passive_wavenumber, sph_hankel1_with_derivative
 from pyceles.core.spherical import spherical_functions_trigon
 from pyceles.core.svwf import (
     _SVWF_PAIR_BATCH_SIZE,
@@ -58,8 +58,8 @@ def _layered_radial_factors(
     # The regular core has no outgoing contribution, including at its centre.
     if np.any(active):
         argument = kr[active]
-        hl = sph_hankel1(l, argument)
-        outgoing[:, active] = (hl, hl / argument, dx_xz_hankel1(l, argument) / argument)
+        hl, dxi = sph_hankel1_with_derivative(l, argument)
+        outgoing[:, active] = (hl, hl / argument, dxi / argument)
     return (
         tuple(
             np.asarray(a_m * j + b_m * h, dtype=dtype)

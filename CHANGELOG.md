@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- CuPy scattered near-field evaluation contracts signed SVWF orders before
+  Cartesian projection. Native radial LUT packing avoids temporary complex
+  tables, and spherical Hankel values and derivatives reuse adjacent samples.
 - CuPy far-field evaluation factors source-phase accumulation from polarization
   projection and processes angular directions in bounded tiles. Angular
   conversion-table caching is limited to eight grids.

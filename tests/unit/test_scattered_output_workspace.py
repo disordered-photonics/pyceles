@@ -112,3 +112,23 @@ def test_empty_work_returns_distinct_zero_fields_without_evaluation(
     np.testing.assert_array_equal(e, 0.0)
     np.testing.assert_array_equal(h, 0.0)
     assert not np.shares_memory(e, h)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_packed_radial_tables_preserve_native_samples(dtype):
+    lut = scattered.NearFieldRadialLUT(lmax=3, k=2 + 0.1j, r_max=3, dr=0.1, dtype=dtype)
+    real_dtype = np.empty((), dtype=dtype).real.dtype
+    arrays = scattered_cupy._packed_lut_arrays(lut, real_dtype=real_dtype)
+    for native, reference in zip(
+        arrays,
+        (
+            np.stack(lut.h).real,
+            np.stack(lut.h).imag,
+            np.stack(lut.dxxz).real,
+            np.stack(lut.dxxz).imag,
+        ),
+        strict=True,
+    ):
+        assert native.flags.c_contiguous
+        assert native.dtype == real_dtype
+        np.testing.assert_array_equal(native, reference.ravel())

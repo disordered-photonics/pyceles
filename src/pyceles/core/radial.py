@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import numpy as np
 import numpy.typing as npt
 from scipy.special import hankel1
@@ -18,14 +20,39 @@ def sph_hankel1(l: int | np.ndarray, z: npt.ArrayLike) -> np.ndarray:
     return np.asarray(np.sqrt(np.pi / (2 * argument)) * hankel1(np.asarray(l) + 0.5, argument))
 
 
-def dx_xz_hankel1(l: int | np.ndarray, z: npt.ArrayLike) -> np.ndarray:
-    """Evaluate d[z*h_l^(1)(z)]/dz, including order zero, in double precision."""
+def sph_hankel1_with_derivative(
+    l: int | np.ndarray, z: npt.ArrayLike
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return h_l and the Riccati derivative (z h_l)' for a requested order."""
     argument = np.asarray(z, dtype=np.complex128)
     order = np.asarray(l)
     scale = np.sqrt(np.pi / (2 * argument))
-    return np.asarray(
-        scale * (argument * hankel1(order - 0.5, argument) - order * hankel1(order + 0.5, argument))
-    )
+    current = hankel1(order + 0.5, argument)
+    previous = hankel1(order - 0.5, argument)
+    derivative = scale * (argument * previous - order * current)
+    return np.asarray(scale * current), np.asarray(derivative)
+
+
+def dx_xz_hankel1(l: int | np.ndarray, z: npt.ArrayLike) -> np.ndarray:
+    """Evaluate d[z*h_l^(1)(z)]/dz, including order zero, in double precision."""
+    return sph_hankel1_with_derivative(l, z)[1]
+
+
+def iter_hankel1_with_derivative(
+    lmax: int, z: npt.ArrayLike
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Yield h_l and (z h_l)' for l=1,...,lmax using one new sample per order.
+
+    Carry the unscaled cylindrical value so both terms of the derivative
+    retain double precision even when the caller stores a narrower table.
+    """
+    argument = np.asarray(z, dtype=np.complex128)
+    scale = np.sqrt(np.pi / (2 * argument))
+    previous = hankel1(0.5, argument)
+    for l in range(1, lmax + 1):
+        current = hankel1(l + 0.5, argument)
+        yield np.asarray(scale * current), np.asarray(scale * (argument * previous - l * current))
+        previous = current
 
 
 def passive_wavenumber(k: complex) -> complex:

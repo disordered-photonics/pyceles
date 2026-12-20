@@ -48,7 +48,7 @@ from .particles import (
     particle_intrinsic_t_signature,
     particle_t_signature,
 )
-from .radial import dx_xz_hankel1, sph_hankel1
+from .radial import iter_hankel1_with_derivative, sph_hankel1_with_derivative
 from .spheroid_ebcm import spheroid_internal_block, spheroid_tmatrix_block
 from .svwf_rotation import rotate_svwf_tmatrix_block
 
@@ -77,8 +77,9 @@ def _riccati_jh(
         xi = x * hl
         dxi = hl + x * (djl + 1j * dyl)
     else:
-        xi = x * complex(sph_hankel1(l, x))
-        dxi = complex(dx_xz_hankel1(l, x))
+        hl_out, derivative = sph_hankel1_with_derivative(l, x)
+        xi = x * complex(hl_out)
+        dxi = complex(derivative)
     return psi, dpsi, xi, dxi
 
 
@@ -226,9 +227,8 @@ def mie_ab(
     a = np.zeros(lmax + 1, dtype=np.complex128)
     b = np.zeros(lmax + 1, dtype=np.complex128)
 
-    for l in range(1, lmax + 1):
+    for l, (hl_x, dxi_x) in enumerate(iter_hankel1_with_derivative(lmax, x), 1):
         jl_x = spherical_jn(l, x)
-        hl_x = sph_hankel1(l, x)
 
         jl_mx = spherical_jn(l, mx)
 
@@ -245,7 +245,6 @@ def mie_ab(
         # derivatives psi' = j + x j', xi' = h + x h'
         dpsi_x = jl_x + x * djl_x
         dpsi_mx = jl_mx + mx * djl_mx
-        dxi_x = dx_xz_hankel1(l, x)
 
         # Standard Mie formulas
         num_a = m * psi_mx * dpsi_x - psi_x * dpsi_mx
@@ -489,16 +488,14 @@ def sphere_internal_ratios(
     ratio_M = np.zeros(lmax + 1, dtype=np.complex128)
     ratio_N = np.zeros(lmax + 1, dtype=np.complex128)
 
-    for l in range(1, lmax + 1):
+    for l, (hl_x, dhx_x) in enumerate(iter_hankel1_with_derivative(lmax, x), 1):
         # outside: j_l(x), h_l(x)
         jl_x = spherical_jn(l, x)
-        hl_x = sph_hankel1(l, x)
 
         djl_x = spherical_jn(l, x, derivative=True)
 
         # d/dx (x*z_l(x))
         djx_x = jl_x + x * djl_x
-        dhx_x = dx_xz_hankel1(l, x)
 
         # inside: only j_l(mx)
         jl_mx = spherical_jn(l, mx)

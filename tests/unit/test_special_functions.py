@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.special import spherical_jn, spherical_yn
 
-from pyceles.core.radial import dx_xz_hankel1, sph_hankel1
+from pyceles.core.radial import dx_xz_hankel1, iter_hankel1_with_derivative, sph_hankel1
 from pyceles.core.translation import spherical_bessel_jy
 
 pytestmark = pytest.mark.reference
@@ -19,6 +19,11 @@ def test_attenuated_spherical_hankel_matches_closed_forms():
     np.testing.assert_allclose(
         dx_xz_hankel1(1, z), -phase * (1j - 1 / z - 1j / z**2), rtol=2e-14, atol=0
     )
+    # The streaming table builder must retain the outgoing, attenuating
+    # branch too. A j_l + i*y_l reference loses it for large Im(z).
+    [(value, derivative)] = list(iter_hankel1_with_derivative(1, z))
+    np.testing.assert_allclose(value, -phase * (z + 1j) / z**2, rtol=2e-14, atol=0)
+    np.testing.assert_allclose(derivative, -phase * (1j - 1 / z - 1j / z**2), rtol=2e-14, atol=0)
 
 
 def _dx_xj(n: int, z: np.ndarray) -> np.ndarray:
@@ -35,6 +40,16 @@ def _dx_xh(n: int, z: np.ndarray) -> np.ndarray:
     dyn = spherical_yn(n, z, derivative=True)
     dhn = djn + 1j * dyn
     return cast(np.ndarray, hn + z * dhn)
+
+
+def test_hankel_sequence_matches_independent_derivatives():
+    z = np.array([0.125, 3.5 + 0.1j, 17.0, 32.0 + 0.5j])
+    pairs = list(iter_hankel1_with_derivative(10, z))
+    assert len(pairs) == 10
+    for l, (value, derivative) in enumerate(pairs, 1):
+        expected = spherical_jn(l, z) + 1j * spherical_yn(l, z)
+        np.testing.assert_allclose(value, expected, rtol=2e-13, atol=0)
+        np.testing.assert_allclose(derivative, _dx_xh(l, z), rtol=2e-13, atol=0)
 
 
 def test_spherical_bessel_and_hankel_against_smuthi_prototype_subset():

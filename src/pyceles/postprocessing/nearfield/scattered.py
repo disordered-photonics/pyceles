@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import cache
 from typing import Any
 
 import numpy as np
@@ -9,45 +8,17 @@ import numpy.typing as npt
 from scipy.spatial import cKDTree
 from tqdm.auto import tqdm
 
-from pyceles._optional import asnumpy, import_cupy
+from pyceles._optional import import_cupy
 from pyceles.core.geometry_bounds import conservative_cross_set_max_distance
 from pyceles.core.indexing import n_modes
 from pyceles.core.operators.radial_policy import NativeRadialInterval
 from pyceles.core.radial import (
     _cast_radial_table_with_finite_guard,
-    dx_xz_hankel1,
+    iter_hankel1_with_derivative,
     passive_wavenumber,
-    sph_hankel1,
 )
 from pyceles.core.spherical import spherical_functions_trigon
-from pyceles.core.svwf import contract_modes, mode_indices_by_l
-
-
-@cache
-def _mode_indices_by_l_cupy(
-    lmax: int,
-    *,
-    real_dtype_name: str,
-) -> tuple[tuple[Any, Any, Any, Any], ...]:
-    """Cache per-``l`` mode tables on device for repeated CuPy near-field calls.
-
-    The index tables themselves are tiny, but rebuilding and re-uploading them
-    on every scattered-field call is unnecessary. Caching them once per
-    ``(lmax, real_dtype)`` keeps the hot path focused on particle/point work.
-    """
-    cupy, _ = import_cupy()
-    real_dtype_cp = getattr(cupy, real_dtype_name)
-    out = []
-    for m_vals, abs_m, n1_idx, n2_idx in mode_indices_by_l(int(lmax)):
-        out.append(
-            (
-                cupy.asarray(m_vals, dtype=real_dtype_cp),
-                cupy.asarray(abs_m, dtype=cupy.int32),
-                cupy.asarray(n1_idx, dtype=cupy.int32),
-                cupy.asarray(n2_idx, dtype=cupy.int32),
-            )
-        )
-    return tuple(out)
+from pyceles.core.svwf import build_mode_tensors, contract_modes, mode_indices_by_l, spherical_frame
 
 
 @dataclass(frozen=True)
@@ -95,9 +66,9 @@ class NearFieldRadialLUT:
         h = [np.zeros_like(x, dtype=self.dtype) for _ in range(self.lmax + 1)]
         dxxz = [np.zeros_like(x, dtype=self.dtype) for _ in range(self.lmax + 1)]
         first_index = 1
-        for l in range(1, self.lmax + 1):
-            h[l], h_first = _cast_radial_table_with_finite_guard(sph_hankel1(l, x), self.dtype)
-            dxxz[l], d_first = _cast_radial_table_with_finite_guard(dx_xz_hankel1(l, x), self.dtype)
+        for l, (value, derivative) in enumerate(iter_hankel1_with_derivative(self.lmax, x), 1):
+            h[l], h_first = _cast_radial_table_with_finite_guard(value, self.dtype)
+            dxxz[l], d_first = _cast_radial_table_with_finite_guard(derivative, self.dtype)
             first_index = max(first_index, int(h_first), int(d_first))
         object.__setattr__(self, "minimum_hankel_radius", float(ri[first_index]))
         object.__setattr__(self, "_first_index", first_index)
@@ -332,13 +303,9 @@ def compute_scattered_field(
             rvec = p - pos[j_sphere]
 
             r = np.linalg.norm(rvec, axis=1)
-            e_r = rvec / r[:, None]
-            ct = np.clip(e_r[:, 2], -1.0, 1.0)
-            st = np.sqrt(np.maximum(0.0, 1.0 - ct**2))
-            phi = np.arctan2(rvec[:, 1], rvec[:, 0])
-
-            e_theta = np.stack([ct * np.cos(phi), ct * np.sin(phi), -st], axis=1)
-            e_phi = np.stack([-np.sin(phi), np.cos(phi), np.zeros_like(phi)], axis=1)
+            ct, st, phi, e_r, e_theta, e_phi = spherical_frame(
+                rvec, r, xp=np, dtype=np.dtype(np.float64)
+            )
             kr = k * r
             pi_all, tau_all, p_all = spherical_functions_trigon(
                 ct, st, lmax, xp=np, return_plm=True
@@ -346,40 +313,25 @@ def compute_scattered_field(
 
             for l in range(1, lmax + 1):
                 m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
-                pref = 1.0 / np.sqrt(2.0 * l * (l + 1.0))
                 z, dxxz = lut.interp(l, r)
-                z_over_kr = z / kr
-                dxxz_over_kr = dxxz / kr
-
-                p_lm = p_all[l, abs_m, :].T
-                pi_lm = pi_all[l, abs_m, :].T
-                tau_lm = tau_all[l, abs_m, :].T
-                eimphi = np.asarray(
-                    np.exp(1j * phi[:, None] * m_vals[None, :]), dtype=compute_dtype
+                m_all, n_all = build_mode_tensors(
+                    l=l,
+                    m_vals=m_vals,
+                    abs_m=abs_m,
+                    phi=phi,
+                    e_r=e_r,
+                    e_theta=e_theta,
+                    e_phi=e_phi,
+                    pi_all=pi_all,
+                    tau_all=tau_all,
+                    p_all=p_all,
+                    z_l=z,
+                    z_over_kr=z / kr,
+                    dxxz_over_kr=dxxz / kr,
+                    compute_dtype=compute_dtype,
                 )
-                impi = np.asarray((1j * m_vals[None, :]) * pi_lm, dtype=compute_dtype)
-
-                a_vec = c[j_sphere, n1_idx].astype(compute_dtype, copy=False)
-                b_vec = c[j_sphere, n2_idx].astype(compute_dtype, copy=False)
-
-                theta_phi_m = (
-                    impi[:, :, None] * e_theta[:, None, :] - tau_lm[:, :, None] * e_phi[:, None, :]
-                )
-                m_all = pref * z[:, None, None] * theta_phi_m * eimphi[:, :, None]
-
-                radial_er = (l * (l + 1.0) * z_over_kr)[:, None] * p_lm
-                mix_theta_phi = (
-                    tau_lm[:, :, None] * e_theta[:, None, :] + impi[:, :, None] * e_phi[:, None, :]
-                )
-                n_all = (
-                    pref
-                    * (
-                        radial_er[:, :, None] * e_r[:, None, :]
-                        + dxxz_over_kr[:, None, None] * mix_theta_phi
-                    )
-                    * eimphi[:, :, None]
-                )
-
+                a_vec = c[j_sphere, n1_idx]
+                b_vec = c[j_sphere, n2_idx]
                 e_eval[s:e_idx] += contract_modes(a_vec, m_all)
                 e_eval[s:e_idx] += contract_modes(b_vec, n_all)
                 h_eval[s:e_idx] += (-1j * n_medium_c) * contract_modes(a_vec, n_all)
@@ -535,212 +487,6 @@ def compute_scattered_electric_field(
         accum_dtype=accum_dtype,
     )
     return e
-
-
-def _compute_scattered_field_cupy_vectorized(
-    *,
-    field_points: np.ndarray,
-    positions: np.ndarray,
-    coeffs: np.ndarray,
-    k: complex,
-    lmax: int,
-    n_medium: complex,
-    particle_distance_resolution: float,
-    lut: NearFieldRadialLUT | None,
-    active_mask: np.ndarray | None,
-    batch_size: int,
-    show_progress: bool,
-    compute_dtype: npt.DTypeLike,
-    accum_dtype: npt.DTypeLike,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Reference CuPy assembly retained for differential benchmarking.
-
-    This keeps the same near-field formulas as the NumPy reference path but
-    batches spheres and field points on device. Field evaluation uses the
-    generated fused kernel above; retaining this implementation makes focused
-    kernel parity and regression comparisons possible without restoring a
-    public cutoff policy.
-    """
-    cupy, _ = import_cupy()
-
-    pts = np.asarray(field_points, np.float64)
-    lmax = int(lmax)
-    k = passive_wavenumber(k)
-    n_medium_c = complex(n_medium)
-    compute_dtype_np = np.dtype(compute_dtype)
-    accum_dtype_np = np.dtype(accum_dtype)
-    compute_dtype_cp = (
-        cupy.complex64 if compute_dtype_np == np.dtype(np.complex64) else cupy.complex128
-    )
-    accum_dtype_cp = cupy.complex64 if accum_dtype_np == np.dtype(np.complex64) else cupy.complex128
-    real_dtype_cp = cupy.float32 if compute_dtype_np == np.dtype(np.complex64) else cupy.float64
-
-    pos, c = _active_expansions(positions, coeffs, lmax, compute_dtype_np)
-    n_spheres = len(pos)
-    e = np.zeros((pts.shape[0], 3), dtype=accum_dtype_np)
-    h = np.zeros_like(e)
-    if n_spheres == 0 or len(pts) == 0:
-        return e, h
-
-    idx_eval: np.ndarray | None = None
-    if active_mask is None:
-        pts_eval = pts
-        e_eval = e
-        h_eval = h
-    else:
-        mask = np.asarray(active_mask, dtype=bool).reshape(-1)
-        if mask.shape[0] != pts.shape[0]:
-            raise ValueError(f"`active_mask` must have length {pts.shape[0]}. Got {mask.shape[0]}.")
-        idx_eval = np.flatnonzero(mask)
-        if idx_eval.size == 0:
-            return e, h
-        pts_eval = pts[idx_eval]
-        e_eval = np.zeros((pts_eval.shape[0], 3), dtype=accum_dtype_np)
-        h_eval = np.zeros_like(e_eval)
-
-    lut = _field_radial_lut(
-        pos,
-        pts_eval,
-        k=k,
-        lmax=lmax,
-        resolution=float(particle_distance_resolution),
-        dtype=compute_dtype_np,
-        lut=lut,
-        native_lookup=True,
-    )
-
-    pos_gpu = cupy.asarray(pos)
-    coeffs_gpu = cupy.asarray(c, dtype=compute_dtype_cp)
-    pts_gpu = cupy.asarray(pts_eval)
-    e_gpu = cupy.zeros((pts_eval.shape[0], 3), dtype=accum_dtype_cp)
-    h_gpu = cupy.zeros_like(e_gpu)
-
-    mode_by_l = _mode_indices_by_l_cupy(lmax, real_dtype_name=real_dtype_cp.__name__)
-    # The fixed sphere chunk is the leanest policy we have shipped so far.
-    # A more elaborate hardware-aware chunk heuristic was benchmarked here, but
-    # the gains were not robust across near-field canvases and regressed the
-    # dense `dx=10` profile. Keep the simple default until a clearer win
-    # justifies more policy surface.
-    sphere_chunk_size = 8
-    sphere_pbar = None
-    if show_progress:
-        sphere_pbar = tqdm(total=n_spheres, desc="Scattered field (spheres)")
-
-    medium_factor = accum_dtype_cp(np.asarray(-1j * n_medium_c, dtype=accum_dtype_np))
-
-    for j_sphere in range(0, n_spheres, sphere_chunk_size):
-        j_stop = min(n_spheres, j_sphere + sphere_chunk_size)
-        pos_chunk = pos_gpu[j_sphere:j_stop]
-        coeff_chunk = coeffs_gpu[j_sphere:j_stop]
-
-        for s in range(0, pts_eval.shape[0], batch_size):
-            e_idx = min(pts_eval.shape[0], s + batch_size)
-            p = pts_gpu[s:e_idx]
-            rvec = (p[None, :, :] - pos_chunk[:, None, :]).astype(real_dtype_cp, copy=False)
-
-            r = cupy.linalg.norm(rvec, axis=2)
-            e_r = rvec / r[:, :, None]
-            ct = cupy.clip(e_r[:, :, 2], -1.0, 1.0)
-            st = cupy.sqrt(cupy.maximum(0.0, 1.0 - ct**2))
-            phi = cupy.arctan2(rvec[:, :, 1], rvec[:, :, 0])
-
-            e_theta = cupy.stack([ct * cupy.cos(phi), ct * cupy.sin(phi), -st], axis=2)
-            e_phi = cupy.stack([-cupy.sin(phi), cupy.cos(phi), cupy.zeros_like(phi)], axis=2)
-            kr = compute_dtype_cp(k) * r
-            pi_all, tau_all, p_all = spherical_functions_trigon(
-                ct, st, lmax, xp=cupy, return_plm=True
-            )
-
-            e_chunk = cupy.zeros((e_idx - s, 3), dtype=accum_dtype_cp)
-            h_chunk = cupy.zeros_like(e_chunk)
-
-            for l in range(1, lmax + 1):
-                m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
-                pref = real_dtype_cp(1.0 / np.sqrt(2.0 * l * (l + 1.0)))
-                z, dxxz = lut.interp_cupy(l, r)
-                z = z.astype(compute_dtype_cp, copy=False)
-                dxxz = dxxz.astype(compute_dtype_cp, copy=False)
-                z_over_kr = z / kr.astype(compute_dtype_cp, copy=False)
-                dxxz_over_kr = dxxz / kr.astype(compute_dtype_cp, copy=False)
-
-                p_lm = cupy.transpose(p_all[l][abs_m], (1, 2, 0)).astype(
-                    compute_dtype_cp, copy=False
-                )
-                pi_lm = cupy.transpose(pi_all[l][abs_m], (1, 2, 0)).astype(
-                    compute_dtype_cp, copy=False
-                )
-                tau_lm = cupy.transpose(tau_all[l][abs_m], (1, 2, 0)).astype(
-                    compute_dtype_cp, copy=False
-                )
-                eimphi = cupy.exp(1j * phi[:, :, None] * m_vals[None, None, :]).astype(
-                    compute_dtype_cp, copy=False
-                )
-                impi = ((1j * m_vals[None, None, :]) * pi_lm).astype(compute_dtype_cp, copy=False)
-
-                a_vec = coeff_chunk[:, n1_idx].astype(compute_dtype_cp, copy=False)
-                b_vec = coeff_chunk[:, n2_idx].astype(compute_dtype_cp, copy=False)
-                # Contract over the mode index first so we do not materialize
-                # the full `(sphere, batch, mode, xyz)` M/N tensors. The
-                # algebra is the same as the reference formulation, but the GPU
-                # path only keeps a handful of scalar fields per `(sphere,point)`
-                # pair alive before combining them with the basis vectors.
-                a_phase = a_vec[:, None, :] * eimphi
-                b_phase = b_vec[:, None, :] * eimphi
-
-                a_impi = cupy.sum(a_phase * impi, axis=2)
-                a_tau = cupy.sum(a_phase * tau_lm, axis=2)
-                a_p = cupy.sum(a_phase * p_lm, axis=2)
-                b_impi = cupy.sum(b_phase * impi, axis=2)
-                b_tau = cupy.sum(b_phase * tau_lm, axis=2)
-                b_p = cupy.sum(b_phase * p_lm, axis=2)
-
-                m_from_a = (
-                    pref
-                    * z[:, :, None]
-                    * (a_impi[:, :, None] * e_theta - a_tau[:, :, None] * e_phi)
-                )
-                m_from_b = (
-                    pref
-                    * z[:, :, None]
-                    * (b_impi[:, :, None] * e_theta - b_tau[:, :, None] * e_phi)
-                )
-
-                radial_pref = real_dtype_cp(l * (l + 1.0))
-                n_from_a = pref * (
-                    (radial_pref * z_over_kr * a_p)[:, :, None] * e_r
-                    + dxxz_over_kr[:, :, None]
-                    * (a_tau[:, :, None] * e_theta + a_impi[:, :, None] * e_phi)
-                )
-                n_from_b = pref * (
-                    (radial_pref * z_over_kr * b_p)[:, :, None] * e_r
-                    + dxxz_over_kr[:, :, None]
-                    * (b_tau[:, :, None] * e_theta + b_impi[:, :, None] * e_phi)
-                )
-
-                e_chunk += cupy.sum(
-                    m_from_a + n_from_b,
-                    axis=0,
-                ).astype(accum_dtype_cp, copy=False)
-                h_chunk += medium_factor * cupy.sum(
-                    n_from_a + m_from_b,
-                    axis=0,
-                ).astype(accum_dtype_cp, copy=False)
-
-            e_gpu[s:e_idx] += e_chunk
-            h_gpu[s:e_idx] += h_chunk
-        if sphere_pbar is not None:
-            sphere_pbar.update(j_stop - j_sphere)
-
-    if sphere_pbar is not None:
-        sphere_pbar.close()
-
-    e_eval[:] = asnumpy(e_gpu).astype(accum_dtype_np, copy=False)
-    h_eval[:] = asnumpy(h_gpu).astype(accum_dtype_np, copy=False)
-    if idx_eval is not None:
-        e[idx_eval] = e_eval
-        h[idx_eval] = h_eval
-        return e, h
-    return e_eval, h_eval
 
 
 __all__ = [

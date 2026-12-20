@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from pyceles._cupy_memory import cupy_pool_limit_bytes
-from pyceles.core.indexing import n_modes
+from pyceles.core.indexing import index_vswf, n_modes
 from pyceles.core.particles import LayeredSphere, ParticleCollection, Sphere, spheres_from_arrays
 from pyceles.core.svwf import _cupy_svwf_pair_batch_size
 from pyceles.postprocessing.nearfield.classification import classify_internal_points
@@ -19,6 +19,34 @@ from pyceles.postprocessing.nearfield.scattered import (
 )
 
 pytestmark = pytest.mark.gpu
+
+
+@pytest.mark.parametrize("compute_dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("m", [-2, 2])
+def test_scattered_signed_modes_at_small_transverse_displacement(m, compute_dtype):
+    # P and tau depend on |m|, while i*m*pi and the azimuthal phase retain
+    # the sign. cos(theta) rounds to one here despite nonzero transverse field.
+    points = np.array([[0, 0, 256], [1e-7, -2e-7, 256], [-2e-7, 1e-7, -256]])
+    positions = np.zeros((1, 3))
+    coeffs = np.zeros((1, n_modes(3)), dtype=np.complex128)
+    coeffs[0, index_vswf(3, m, 1, 3)] = 0.3j
+    coeffs[0, index_vswf(3, m, 2, 3)] = 0.7
+    options: dict[str, Any] = dict(
+        k=0.01 + 0.0002j,
+        lmax=3,
+        n_medium=1.0 + 0.02j,
+        particle_distance_resolution=0.5,
+        show_progress=False,
+    )
+    expected = compute_scattered_field(points, positions, coeffs, backend="numpy", **options)
+    actual = compute_scattered_field(
+        points, positions, coeffs, backend="cupy", compute_dtype=compute_dtype, **options
+    )
+    rtol = 3e-6 if compute_dtype == np.complex64 else 2e-12
+    for field, reference in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(field[0], 0)
+        assert np.all(np.linalg.norm(reference[1:], axis=1) > 0)
+        np.testing.assert_allclose(field, reference, rtol=rtol, atol=1e-30)
 
 
 @pytest.mark.parametrize(

@@ -8,7 +8,7 @@ large ``(sphere, point, mode, xyz)`` temporaries and the many small CuPy
 operations used by the previous general vectorized implementation.
 
 The compiled specialization depends on ``lmax``, compute/accumulation dtypes,
-and whether magnetic fields are requested.  Frequency, geometry, coefficients,
+whether magnetic fields are requested, and whether the wavenumber is complex.  Frequency, geometry, coefficients,
 and radial-LUT values are launch data, so repeated broadband frequencies reuse
 the in-process ``functools.cache`` entry rather than recompiling a kernel.
 """
@@ -37,43 +37,39 @@ def _angular_recurrence_source(lmax: int) -> str:
     stride = lmax + 1
     a0, b0, c_mm, a_lm, b_lm = _legendre_scalar_tables(lmax)
     lines = [
-        f"REAL plm[{stride * stride}] = {{(REAL)0}};",
+        f"REAL zonal[{stride}];",
         f"REAL pi_lm[{stride * stride}] = {{(REAL)0}};",
         f"REAL tau_lm[{stride * stride}] = {{(REAL)0}};",
         f"REAL pprime0[{stride}] = {{(REAL)0}};",
-        f"plm[0] = (REAL){_real_literal(np.sqrt(2.0) / 2.0)};",
+        f"zonal[0] = (REAL){_real_literal(np.sqrt(2.0) / 2.0)};",
     ]
     if lmax >= 1:
         lines.extend(
             [
-                f"plm[{stride}] = (REAL){_real_literal(np.sqrt(3.0 / 2.0))} * ct;",
-                f"pprime0[1] = (REAL){_real_literal(np.sqrt(3.0))} * plm[0];",
+                f"zonal[1] = (REAL){_real_literal(np.sqrt(3.0 / 2.0))} * ct;",
+                f"pprime0[1] = (REAL){_real_literal(np.sqrt(3.0))} * zonal[0];",
                 f"tau_lm[{stride}] = -st * pprime0[1];",
             ]
         )
     for l in range(1, lmax):
         lp1 = l + 1
         idx = lp1 * stride
-        prev = l * stride
-        prev2 = (l - 1) * stride
         coeff = np.sqrt((2 * lp1 + 1.0) / (2 * lp1 - 1.0))
         lines.extend(
             [
-                f"plm[{idx}] = (REAL){_real_literal(a0[l])} * ct * plm[{prev}] "
-                f"- (REAL){_real_literal(b0[l])} * plm[{prev2}];",
-                f"pprime0[{lp1}] = (REAL){_real_literal(lp1 * coeff)} * plm[{prev}] "
+                f"zonal[{lp1}] = (REAL){_real_literal(a0[l])} * ct * zonal[{l}] "
+                f"- (REAL){_real_literal(b0[l])} * zonal[{l - 1}];",
+                f"pprime0[{lp1}] = (REAL){_real_literal(lp1 * coeff)} * zonal[{l}] "
                 f"+ (REAL){_real_literal(coeff)} * ct * pprime0[{l}];",
                 f"tau_lm[{idx}] = -st * pprime0[{lp1}];",
             ]
         )
-    lines.append("REAL st_pow_prev = (REAL)1;")
-    lines.append("REAL st_pow = st;")
+    lines.append("REAL st_pow = (REAL)1;")
     for m in range(1, lmax + 1):
         idx = m * stride + m
         lines.extend(
             [
-                f"plm[{idx}] = (REAL){_real_literal(c_mm[m])} * st_pow;",
-                f"pi_lm[{idx}] = (REAL){_real_literal(c_mm[m])} * st_pow_prev;",
+                f"pi_lm[{idx}] = (REAL){_real_literal(c_mm[m])} * st_pow;",
                 f"tau_lm[{idx}] = (REAL){m} * ct * pi_lm[{idx}];",
             ]
         )
@@ -87,106 +83,75 @@ def _angular_recurrence_source(lmax: int) -> str:
             )
             lines.extend(
                 [
-                    f"plm[{idx_next}] = (REAL){_real_literal(a_lm[l, m])} * ct * "
-                    f"plm[{idx_cur}] - (REAL){_real_literal(b_lm[l, m])} * plm[{idx_prev}];",
                     f"pi_lm[{idx_next}] = (REAL){_real_literal(a_lm[l, m])} * ct * "
                     f"pi_lm[{idx_cur}] - (REAL){_real_literal(b_lm[l, m])} * pi_lm[{idx_prev}];",
                     f"tau_lm[{idx_next}] = (REAL){lp1} * ct * pi_lm[{idx_next}] "
                     f"- (REAL){_real_literal(tau_coeff)} * pi_lm[{idx_cur}];",
                 ]
             )
-        lines.append("st_pow_prev = st_pow;")
         lines.append("st_pow *= st;")
     return "\n                ".join(lines)
 
 
-def _mode_accumulation_source(lmax: int, *, compute_magnetic: bool, complex_k: bool) -> str:
-    stride = int(lmax) + 1
-    denominator = "kr" if complex_k else "(ACC_REAL)kr"
-    lines: list[str] = []
-    for l in range(1, int(lmax) + 1):
-        pref = 1.0 / np.sqrt(2.0 * l * (l + 1.0))
-        lines.extend(
-            [
-                "{",
-                f"const int lut_base = {l} * n_r;",
-                "const int lut_i0 = radial_i0;",
-                "const ACC_COMPLEX h_l(",
-                "    (ACC_REAL)(((REAL)1 - radial_frac) * h_re[lut_base + lut_i0] "
-                "+ radial_frac * h_re[lut_base + lut_i0 + 1]),",
-                "    (ACC_REAL)(((REAL)1 - radial_frac) * h_im[lut_base + lut_i0] "
-                "+ radial_frac * h_im[lut_base + lut_i0 + 1])",
-                ");",
-                "const ACC_COMPLEX d_l(",
-                "    (ACC_REAL)(((REAL)1 - radial_frac) * d_re[lut_base + lut_i0] "
-                "+ radial_frac * d_re[lut_base + lut_i0 + 1]),",
-                "    (ACC_REAL)(((REAL)1 - radial_frac) * d_im[lut_base + lut_i0] "
-                "+ radial_frac * d_im[lut_base + lut_i0 + 1])",
-                ");",
-                f"const ACC_COMPLEX h_over_kr = h_l / {denominator};",
-                f"const ACC_COMPLEX d_over_kr = d_l / {denominator};",
-            ]
-        )
-        for m in range(-l, l + 1):
-            abs_m = abs(m)
-            idx_ang = l * stride + abs_m
-            idx_a = index_vswf(l, m, 1, int(lmax))
-            idx_b = index_vswf(l, m, 2, int(lmax))
-            tag = f"l{l}_{'n' + str(abs(m)) if m < 0 else 'p' + str(m)}"
-            phase = (
-                f"phase_pos[{m}]"
-                if m >= 0
-                else f"ACC_COMPLEX(phase_pos[{abs_m}].real(), -phase_pos[{abs_m}].imag())"
-            )
-            lines.extend(
-                [
-                    "{",
-                    f"const ACC_REAL p = (ACC_REAL)plm[{idx_ang}];",
-                    f"const ACC_REAL pi_v = (ACC_REAL)pi_lm[{idx_ang}];",
-                    f"const ACC_REAL tau_v = (ACC_REAL)tau_lm[{idx_ang}];",
-                    f"const ACC_COMPLEX phase = {phase};",
-                    f"const ACC_COMPLEX impi((ACC_REAL)0, (ACC_REAL){m} * pi_v);",
-                    f"const COMPUTE_COMPLEX a_in = coeffs[{idx_a} * n_sources + source_idx];",
-                    f"const COMPUTE_COMPLEX b_in = coeffs[{idx_b} * n_sources + source_idx];",
-                    "const ACC_COMPLEX a((ACC_REAL)a_in.real(), (ACC_REAL)a_in.imag());",
-                    "const ACC_COMPLEX b((ACC_REAL)b_in.real(), (ACC_REAL)b_in.imag());",
-                    f"const ACC_REAL pref = (ACC_REAL){_real_literal(pref)};",
-                    "const ACC_COMPLEX m_theta = pref * h_l * impi * phase;",
-                    "const ACC_COMPLEX m_phi = -pref * h_l * tau_v * phase;",
-                    (
-                        f"const ACC_COMPLEX n_r = pref * (ACC_REAL){l * (l + 1)} "
-                        "* h_over_kr * p * phase;"
-                    ),
-                    "const ACC_COMPLEX n_theta = pref * d_over_kr * tau_v * phase;",
-                    "const ACC_COMPLEX n_phi = pref * d_over_kr * impi * phase;",
-                    "const ACC_COMPLEX mx = m_theta * (ACC_REAL)etx + m_phi * (ACC_REAL)epx;",
-                    "const ACC_COMPLEX my = m_theta * (ACC_REAL)ety + m_phi * (ACC_REAL)epy;",
-                    "const ACC_COMPLEX mz = m_theta * (ACC_REAL)etz;",
-                    (
-                        "const ACC_COMPLEX nx = n_r * (ACC_REAL)erx "
-                        "+ n_theta * (ACC_REAL)etx + n_phi * (ACC_REAL)epx;"
-                    ),
-                    (
-                        "const ACC_COMPLEX ny = n_r * (ACC_REAL)ery "
-                        "+ n_theta * (ACC_REAL)ety + n_phi * (ACC_REAL)epy;"
-                    ),
-                    "const ACC_COMPLEX nz = n_r * (ACC_REAL)erz + n_theta * (ACC_REAL)etz;",
-                    "ex += a * mx + b * nx;",
-                    "ey += a * my + b * ny;",
-                    "ez += a * mz + b * nz;",
-                ]
-            )
-            if compute_magnetic:
-                lines.extend(
-                    [
-                        "hx += medium_factor * (a * nx + b * mx);",
-                        "hy += medium_factor * (a * ny + b * my);",
-                        "hz += medium_factor * (a * nz + b * mz);",
-                    ]
-                )
-            lines.extend([f"// end mode {tag}", "}"])
-        lines.append("}")
-    return "\n                ".join(lines)
+def _mode_accumulation_source(lmax: int) -> str:
+    """Contract signed orders, then apply radial factors once per degree."""
+    degrees = []
+    for l in range(1, lmax + 1):
+        a0 = index_vswf(l, 0, 1, lmax)
+        b0 = index_vswf(l, 0, 2, lmax)
+        idx = l * (lmax + 1)
+        pref = _real_literal(1 / np.sqrt(2 * l * (l + 1)))
+        degrees.append(f"""
+            {{
+                const long long ia = (long long){a0} * n_sources + source_idx;
+                const long long ib = (long long){b0} * n_sources + source_idx;
+                const ACC_COMPLEX a0(coeffs[ia]), b0(coeffs[ib]);
+                ACC_COMPLEX ap = a0 * (ACC_REAL)zonal[{l}], bp = b0 * (ACC_REAL)zonal[{l}];
+                ACC_COMPLEX at = a0 * (ACC_REAL)tau_lm[{idx}], bt = b0 * (ACC_REAL)tau_lm[{idx}];
+                ACC_COMPLEX ai(0, 0), bi(0, 0);
+                // P and tau are even in m. The i*m*pi term uses the difference.
+                #pragma unroll
+                for (int m = 1; m <= {l}; ++m) {{
+                    const long long offset = (long long)m * n_sources;
+                    const ACC_COMPLEX phase = phase_pos[m];
+                    const ACC_COMPLEX a_plus = ACC_COMPLEX(coeffs[ia + offset]) * phase;
+                    const ACC_COMPLEX a_minus = ACC_COMPLEX(coeffs[ia - offset]) * conj(phase);
+                    const ACC_COMPLEX b_plus = ACC_COMPLEX(coeffs[ib + offset]) * phase;
+                    const ACC_COMPLEX b_minus = ACC_COMPLEX(coeffs[ib - offset]) * conj(phase);
+                    const ACC_REAL pi_v = pi_lm[{idx} + m];
+                    const ACC_REAL tau_v = tau_lm[{idx} + m];
+                    const ACC_REAL p = st * pi_v;
+                    const ACC_COMPLEX impi(0, m * pi_v);
+                    const ACC_COMPLEX a_even = a_plus + a_minus;
+                    const ACC_COMPLEX b_even = b_plus + b_minus;
+                    ap += a_even * p;
+                    bp += b_even * p;
+                    at += a_even * tau_v;
+                    bt += b_even * tau_v;
+                    ai += (a_plus - a_minus) * impi;
+                    bi += (b_plus - b_minus) * impi;
+                }}
+                const int i = {l} * n_r + radial_i0;
+                const REAL lo = (REAL)1 - radial_frac;
+                const ACC_COMPLEX h_l(
+                    lo * h_re[i] + radial_frac * h_re[i+1],
+                    lo * h_im[i] + radial_frac * h_im[i+1]);
+                const ACC_COMPLEX d_l(
+                    lo * d_re[i] + radial_frac * d_re[i+1],
+                    lo * d_im[i] + radial_frac * d_im[i+1]);
+                const ACC_COMPLEX h = h_l * (ACC_REAL){pref};
+                const ACC_COMPLEX d = (d_l / kr) * (ACC_REAL){pref};
+                const ACC_COMPLEX radial = (h_l / kr) * (ACC_REAL){pref} * (ACC_REAL){l * (l + 1)};
+                e_r += radial * bp;
+                e_theta += h * ai + d * bt;
+                e_phi += d * bi - h * at;
+                if (magnetic) {{
+                    h_r += radial * ap;
+                    h_theta += h * bi + d * at;
+                    h_phi += d * ai - h * bt;
+                }}
+            }}""")
+    return "".join(degrees)
 
 
 @cache
@@ -210,11 +175,9 @@ def _scattered_field_raw_kernel(
     accum_real = "float" if accum_dtype == np.dtype(np.complex64) else "double"
     accum_complex = f"complex<{accum_real}>"
     math = {
-        "atan2": "atan2f" if real_type == "float" else "atan2",
         "floor": "floorf" if real_type == "float" else "floor",
         "max": "fmaxf" if real_type == "float" else "fmax",
         "min": "fminf" if real_type == "float" else "fmin",
-        "sincos": "sincosf" if real_type == "float" else "sincos",
         "sqrt": "sqrtf" if real_type == "float" else "sqrt",
     }
     suffix = "eh" if compute_magnetic else "e"
@@ -225,18 +188,12 @@ def _scattered_field_raw_kernel(
     if complex_k:
         kernel_name += "_complexk"
     k_argument = ", const REAL k_im" if complex_k else ""
-    kr_type = "ACC_COMPLEX" if complex_k else "REAL"
-    kr_expression = "ACC_COMPLEX((ACC_REAL)k * r, (ACC_REAL)k_im * r)" if complex_k else "k * r"
+    kr_type = "ACC_COMPLEX" if complex_k else "ACC_REAL"
+    kr_expression = (
+        "ACC_COMPLEX((ACC_REAL)k * r, (ACC_REAL)k_im * r)" if complex_k else "(ACC_REAL)k * r"
+    )
     magnetic_decl = (
         f"__shared__ ACC_COMPLEX shx[{_BLOCK_SIZE}], shy[{_BLOCK_SIZE}], shz[{_BLOCK_SIZE}];"
-        if compute_magnetic
-        else ""
-    )
-    magnetic_locals = (
-        "ACC_COMPLEX hx((ACC_REAL)0, (ACC_REAL)0);\n"
-        "        ACC_COMPLEX hy((ACC_REAL)0, (ACC_REAL)0);\n"
-        "        ACC_COMPLEX hz((ACC_REAL)0, (ACC_REAL)0);\n"
-        "        const ACC_COMPLEX medium_factor(medium_re, medium_im);"
         if compute_magnetic
         else ""
     )
@@ -249,9 +206,9 @@ def _scattered_field_raw_kernel(
         else ""
     )
     magnetic_output = (
-        "out_h[3 * point + 0] = shx[0];\n"
-        "            out_h[3 * point + 1] = shy[0];\n"
-        "            out_h[3 * point + 2] = shz[0];"
+        "out_h[3 * point + 0] = medium_factor * shx[0];\n"
+        "            out_h[3 * point + 1] = medium_factor * shy[0];\n"
+        "            out_h[3 * point + 2] = medium_factor * shz[0];"
         if compute_magnetic
         else ""
     )
@@ -290,7 +247,9 @@ def _scattered_field_raw_kernel(
         ACC_COMPLEX ex((ACC_REAL)0, (ACC_REAL)0);
         ACC_COMPLEX ey((ACC_REAL)0, (ACC_REAL)0);
         ACC_COMPLEX ez((ACC_REAL)0, (ACC_REAL)0);
-        {magnetic_locals}
+        constexpr bool magnetic = {str(compute_magnetic).lower()};
+        ACC_COMPLEX hx(0, 0), hy(0, 0), hz(0, 0);
+        const ACC_COMPLEX medium_factor(medium_re, medium_im);
 
         const double px = points[3 * point + 0];
         const double py = points[3 * point + 1];
@@ -333,7 +292,19 @@ def _scattered_field_raw_kernel(
             for (int m = 1; m <= {int(lmax)}; ++m) {{
                 phase_pos[m] = phase_pos[m - 1] * phase_unit;
             }}
-            {_mode_accumulation_source(int(lmax), compute_magnetic=compute_magnetic, complex_k=complex_k)}
+            ACC_COMPLEX e_r(0, 0), e_theta(0, 0), e_phi(0, 0);
+            ACC_COMPLEX h_r(0, 0), h_theta(0, 0), h_phi(0, 0);
+            {_mode_accumulation_source(int(lmax))}
+
+            // All degrees of this source share a single spherical frame.
+            ex += e_r * (ACC_REAL)erx + e_theta * (ACC_REAL)etx + e_phi * (ACC_REAL)epx;
+            ey += e_r * (ACC_REAL)ery + e_theta * (ACC_REAL)ety + e_phi * (ACC_REAL)epy;
+            ez += e_r * (ACC_REAL)erz + e_theta * (ACC_REAL)etz;
+            if (magnetic) {{
+                hx += h_r * (ACC_REAL)erx + h_theta * (ACC_REAL)etx + h_phi * (ACC_REAL)epx;
+                hy += h_r * (ACC_REAL)ery + h_theta * (ACC_REAL)ety + h_phi * (ACC_REAL)epy;
+                hz += h_r * (ACC_REAL)erz + h_theta * (ACC_REAL)etz;
+            }}
         }}
 
         sex[tid] = ex; sey[tid] = ey; sez[tid] = ez;
@@ -362,15 +333,19 @@ def _scattered_field_raw_kernel(
 def _packed_lut_arrays(lut: Any, *, real_dtype: np.dtype) -> tuple[np.ndarray, ...]:
     if (lut.lmax + 1) * len(lut.ri) > int(np.iinfo(np.int32).max) + 1:
         raise ValueError("Scattered-field radial table does not fit native int32 indexing.")
-    h = np.ascontiguousarray(np.stack(lut.h, axis=0), dtype=lut.dtype)
-    d = np.ascontiguousarray(np.stack(lut.dxxz, axis=0), dtype=lut.dtype)
-    if h.real.dtype != real_dtype or d.real.dtype != real_dtype:
+    if np.empty((), dtype=lut.dtype).real.dtype != real_dtype:
         raise ValueError("Scattered-field radial storage must match native compute precision.")
+    # Pack directly from the per-degree views, without first stacking two
+    # complete complex tables and then splitting them into real buffers.
     return (
-        np.ascontiguousarray(h.real, dtype=real_dtype).reshape(-1),
-        np.ascontiguousarray(h.imag, dtype=real_dtype).reshape(-1),
-        np.ascontiguousarray(d.real, dtype=real_dtype).reshape(-1),
-        np.ascontiguousarray(d.imag, dtype=real_dtype).reshape(-1),
+        np.ascontiguousarray(np.stack([row.real for row in lut.h]), dtype=real_dtype).reshape(-1),
+        np.ascontiguousarray(np.stack([row.imag for row in lut.h]), dtype=real_dtype).reshape(-1),
+        np.ascontiguousarray(np.stack([row.real for row in lut.dxxz]), dtype=real_dtype).reshape(
+            -1
+        ),
+        np.ascontiguousarray(np.stack([row.imag for row in lut.dxxz]), dtype=real_dtype).reshape(
+            -1
+        ),
     )
 
 

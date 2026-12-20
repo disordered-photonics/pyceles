@@ -15,7 +15,7 @@ from pyceles._cupy_memory import cupy_allocator_snapshot
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, import_cupy, is_cupy_array
 from pyceles.core.indexing import index_vswf
-from pyceles.core.radial import dx_xz_hankel1, sph_hankel1
+from pyceles.core.radial import sph_hankel1_with_derivative
 from pyceles.core.spherical import spherical_functions_trigon
 
 
@@ -285,8 +285,8 @@ def iter_mode_tensors(
         if scale == 0:
             continue
         if outgoing:
-            z = sph_hankel1(l, kr)
-            native = z, z / kr, dx_xz_hankel1(l, kr) / kr
+            z, dxi = sph_hankel1_with_derivative(l, kr)
+            native = z, z / kr, dxi / kr
         else:
             native = regular_radial_factors(l, kr, dtype=np.complex128)
         # Combine the degree amplitude with native radial values before the

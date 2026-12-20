@@ -14,7 +14,7 @@ from scipy.special import spherical_jn
 
 from .indexing import n_modes
 from .particles import LayeredSphere, Sphere
-from .radial import dx_xz_hankel1, passive_wavenumber, sph_hankel1
+from .radial import passive_wavenumber, sph_hankel1_with_derivative
 from .svwf import mode_indices_by_l
 
 
@@ -36,8 +36,9 @@ def spherical_material_profile(
 
 def _tangential_trace(l: int, x: complex, n: complex, tau: int, outgoing: bool) -> np.ndarray:
     if outgoing:
-        z = complex(sph_hankel1(l, x))
-        derivative = complex(dx_xz_hankel1(l, x)) / x
+        hl, dxi = sph_hankel1_with_derivative(l, x)
+        z = complex(hl)
+        derivative = complex(dxi) / x
     else:
         z = spherical_jn(l, x)
         derivative = z / x + spherical_jn(l, x, derivative=True)
