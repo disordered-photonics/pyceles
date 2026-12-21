@@ -722,6 +722,12 @@ def _upload_leaf_boundary(
         raise ValueError("MLFMM leaf directions must match the angular grid and Cartesian axes.")
     if np.shape(basis) != (2, grid.n_directions, n_modes(source_order)):
         raise ValueError("MLFMM leaf basis must match the angular grid and source order.")
+    half = n_modes(source_order) // 2
+    if not (
+        np.array_equal(basis[0, :, :half], basis[0, :, half:])
+        and np.array_equal(basis[1, :, :half], -basis[1, :, half:])
+    ):
+        raise ValueError("MLFMM leaf basis must preserve circular polarization symmetry.")
     return CuPyLeafBoundaryData(
         grid=grid,
         basis=cupy.asarray(basis, dtype=cupy.complex128, order="C"),

@@ -44,6 +44,9 @@ def test_particle_basis_matches_independent_linear_polarization_matrix(order: in
     expected = _rotate(_linear_emission(dense).reshape(2, len(grid.directions), -1))
     tolerance = 256 * order * np.finfo(float).eps
     np.testing.assert_allclose(basis, expected, rtol=tolerance, atol=tolerance)
+    half = basis.shape[-1] // 2
+    np.testing.assert_array_equal(basis[0, :, :half], basis[0, :, half:])
+    np.testing.assert_array_equal(basis[1, :, :half], -basis[1, :, half:])
     assert basis.flags.c_contiguous
     assert not basis.flags.writeable
 

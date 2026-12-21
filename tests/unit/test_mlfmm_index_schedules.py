@@ -605,6 +605,16 @@ def test_leaf_boundary_rejects_malformed_native_array_shape(kind: str) -> None:
         )
 
 
+def test_leaf_boundary_rejects_noncanonical_circular_basis() -> None:
+    grid = runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=2)
+    # Correct shape, but the second polarization block of c- has the wrong sign.
+    basis = np.ones((2, 8, 6), dtype=np.complex128)
+    with pytest.raises(ValueError, match="circular polarization symmetry"):
+        runtime._upload_leaf_boundary(
+            grid=grid, source_order=1, basis=basis, directions=np.ones((8, 3)), k=1, cupy=np
+        )
+
+
 @pytest.mark.parametrize("kind", ["phase", "phase_keys", "factor"])
 def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> None:
     from types import SimpleNamespace

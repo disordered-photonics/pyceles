@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- CuPy MLFMM leaf emission and reception share the circular polarization
+  basis across M and N modes. Both channels use complex128 arithmetic.
 - CuPy dipole fields accumulate electric and magnetic components directly
   across sources, avoiding point-by-source field arrays. Sparse probes use
   bounded partial sums in the requested accumulation precision.

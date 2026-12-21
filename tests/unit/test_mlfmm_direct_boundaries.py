@@ -403,9 +403,9 @@ def test_native_leaf_chunk_budget_preserves_forward_and_adjoint(
 @pytest.mark.parametrize(
     ("dtype", "degree", "nrhs"),
     [
-        (np.complex64, 1, 1),  # width 8, padded final lanes
-        (np.complex128, 2, 1),  # width 16, exact tile
-        (np.complex64, 1, 3),  # width 32, padded final lanes
+        (np.complex64, 1, 1),  # width 4, padded final lane
+        (np.complex128, 2, 1),  # width 8, exact tile
+        (np.complex64, 1, 3),  # width 16, padded final lanes
         (np.complex128, 3, 3),  # width 32, multiple tiles per particle
     ],
 )
@@ -466,6 +466,38 @@ def test_native_kernels_preserve_strided_rhs_and_add_into_strided_output(
     cp.testing.assert_array_equal(output[..., 1::2], 1)
     cp.testing.assert_array_equal(output[[2, 3]], 1)
     cp.testing.assert_array_equal(states, cp.asarray(states_host[..., ::2]))
+
+
+@pytest.mark.gpu
+def test_circular_emission_widens_before_combining_polarizations(cupy_runtime):
+    from pyceles.core.operators import mlfmm_leaf_cupy
+
+    cp, _ = cupy_runtime
+    grid, basis = sampled_particle_basis(1, 3)
+    # Both the sum beyond float32 range and the weak difference matter.
+    large = np.finfo(np.float32).max
+    small = np.nextafter(large, np.float32(0))
+    x = np.zeros((1, 6, 2), dtype=np.complex64)
+    x[0, 0] = large
+    x[0, 3] = [small, -small]
+    out = cp.empty((1, 2, len(grid.directions), 2), dtype=cp.complex128)
+    rows = cp.zeros(1, cp.int32)
+    mlfmm_leaf_cupy.emit_particle_directions(
+        cp.asarray(x),
+        group_rows=rows,
+        target_rows=rows,
+        indices=rows[:, None],
+        deltas=cp.zeros((1, 3)),
+        occupancy=1,
+        basis=cp.asarray(basis),
+        directions=cp.asarray(grid.directions),
+        k=1,
+        cupy=cp,
+        out=out,
+    )
+    a, b = float(large), float(small)
+    expected = basis[:, :, :1] * np.array([[a + b, a - b], [a - b, a + b]])[:, None, :]
+    np.testing.assert_allclose(cp.asnumpy(out[0]), expected, rtol=2e-15, atol=0)
 
 
 @pytest.mark.gpu
