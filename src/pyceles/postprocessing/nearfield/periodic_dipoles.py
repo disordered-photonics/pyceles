@@ -98,6 +98,7 @@ def periodic_outgoing_fields(
                     order_kz=sign * outgoing.orders.kz,
                     amplitudes=amplitude,
                     reference_z=reference,
+                    backend=run.config.resolved_postprocessing_backend(),
                 )
             regular_points &= ~(above | below)
     local_l1 = apply_periodic_reception(

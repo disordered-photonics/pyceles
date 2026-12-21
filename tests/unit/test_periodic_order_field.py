@@ -49,7 +49,8 @@ def test_plane_wave_basis_broadcasts_wavevector_axes(n_medium, sign):
 
 @pytest.mark.parametrize("n_medium", [1.0, 1.33 + 0.08j])
 @pytest.mark.parametrize("sign", [-1, 1])
-def test_streamed_periodic_fields_match_scalar_maxwell_fields(n_medium, sign):
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_streamed_periodic_fields_match_scalar_maxwell_fields(n_medium, sign, backend):
     k = 2 * np.pi / 550 * n_medium
     kpar = np.array([[0, 0], [0.004, -0.003], [-0.009, 0.002], [0.03, 0.01]])
     kz = sign * np.sqrt(k * k - np.sum(kpar**2, axis=-1) + 0j)
@@ -74,14 +75,16 @@ def test_streamed_periodic_fields_match_scalar_maxwell_fields(n_medium, sign):
         order_kz=kz,
         amplitudes=amplitudes,
         reference_z=reference_z,
+        backend=backend,
         progress=progress,
     )
     for field, expected in zip(actual, (expected_e, expected_h), strict=True):
         np.testing.assert_allclose(field, expected, rtol=5e-14, atol=5e-15)
-    assert progress.updates == [1] * len(kpar)
+    assert progress.updates == [len(kpar)]
 
 
-def test_zero_order_fields_skip_growing_phases_and_report_progress():
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_zero_order_fields_skip_growing_phases_and_report_progress(backend):
     progress = _Progress()
     with np.errstate(over="raise", invalid="raise"):
         e, h = _accumulate_order_field(
@@ -91,11 +94,12 @@ def test_zero_order_fields_skip_growing_phases_and_report_progress():
             order_k_parallel=np.array([[0.03, 0], [0, 0.04]]),
             order_kz=np.array([-0.02j, -0.03j]),
             amplitudes=np.zeros((2, 2)),
+            backend=backend,
             progress=progress,
         )
     np.testing.assert_array_equal(e, 0)
     np.testing.assert_array_equal(h, 0)
-    assert progress.updates == [1, 1]
+    assert progress.updates == [2]
 
 
 def test_streamed_order_batches_sum_repeated_wavevectors():
@@ -128,7 +132,7 @@ def test_streamed_order_batches_sum_repeated_wavevectors():
     )
     for field, expected in zip(actual, (expected_e, expected_h), strict=True):
         np.testing.assert_allclose(field, expected, rtol=2e-12, atol=2e-12)
-    assert progress.updates == [1] * len(labels)
+    assert progress.updates == [4096, len(labels) - 4096]
 
 
 def test_periodic_flux_batches_match_scalar_maxwell_fields():

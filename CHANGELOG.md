@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- General spectral and periodic exterior fields share batched Cartesian E/H
+  synthesis. Periodic orders use the configured postprocessing backend.
 - Rectangular CuPy MLFMM reception shares the pairwise azimuthal recurrence
   and rotates each translation element once after summing radial terms.
 - Periodic outgoing diffraction amplitudes reuse phase-weighted mode sums

@@ -8,7 +8,7 @@ from pyceles.core.angular import periodic_azimuthal_weights, trapezoidal_weights
 from pyceles.core.conversions import pwp_to_svwf_regular
 from pyceles.core.fields import FocusedLaguerreGaussianBeam, GaussianBeam, PlaneWave
 from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
-from pyceles.postprocessing.nearfield import compute_initial_field, initial
+from pyceles.postprocessing.nearfield import _spectral, compute_initial_field, initial
 
 
 @pytest.mark.reference
@@ -241,6 +241,32 @@ def test_general_initial_field_uses_periodic_azimuth_weights():
     np.testing.assert_allclose(h[0], expected_h, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_spectral_mixed_precision_preserves_angular_cancellation(backend, monkeypatch):
+    # Each radial dot is exactly representable in complex64. Summing the
+    # angular rows in that precision would lose the unit contribution.
+    # Cross a ray-batch boundary, an inactive row and a change of active width.
+    monkeypatch.setattr(initial, "SPECTRAL_BATCH_RAYS", 4)
+    coefficients = np.zeros((5, 3, 6), dtype=np.complex64)
+    coefficients[:3, :2] = np.array([2**25, 0.5, -(2**25)])[:, None, None]
+    coefficients[4, 0] = 2
+    kz = np.where(np.any(coefficients != 0, axis=-1), 0, -1000j)
+    with np.errstate(over="raise", invalid="raise"):
+        e, h = initial._plane_wave_field(
+            np.ones((5, 3)),
+            wavevectors=(np.zeros_like(kz), np.zeros_like(kz), kz),
+            weighted_fields=coefficients,
+            batch_size=2,
+            show_progress=False,
+            backend=backend,
+            compute_dtype=np.dtype(np.complex64),
+            accum_dtype=np.dtype(np.complex128),
+        )
+    for field in (e, h):
+        assert field.dtype == np.complex128
+        np.testing.assert_array_equal(field, 3)
+
+
 @pytest.mark.parametrize(("batch_size", "budget", "expected_rows"), [(2, 4096, 2), (7, 384, 2)])
 def test_general_spectral_field_respects_point_batch_and_workspace(
     monkeypatch, batch_size, budget, expected_rows
@@ -256,8 +282,8 @@ def test_general_spectral_field_respects_point_batch_and_workspace(
         tile_rows.append(argument.shape[0])
         return exp(argument)
 
-    monkeypatch.setattr(initial, "_SPECTRAL_PHASE_WORKSPACE_BYTES", budget)
-    monkeypatch.setattr(initial.np, "exp", record_exp)
+    monkeypatch.setattr(_spectral, "_SPECTRAL_PHASE_WORKSPACE_BYTES", budget)
+    monkeypatch.setattr(_spectral.np, "exp", record_exp)
     e, h = initial._plane_wave_field(
         points,
         wavevectors=(wavevectors[..., 0], wavevectors[..., 1], wavevectors[..., 2]),

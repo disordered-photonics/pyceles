@@ -33,9 +33,8 @@ from pyceles.core.sources import (
 from pyceles.core.sources.dipole_fields import dipole_fields
 from pyceles.core.sources.plane_wave import _plane_wave_geometry
 
+from ._spectral import SPECTRAL_BATCH_RAYS, synthesize_plane_waves
 from .scattered import compute_scattered_field
-
-_SPECTRAL_PHASE_WORKSPACE_BYTES = 128 * 1024**2
 
 
 @cache
@@ -463,99 +462,42 @@ def _plane_wave_field(
     accum_dtype: np.dtype,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Contract vector densities and phases for either spectral measure."""
-    pts = np.asarray(field_points, dtype=np.float64)
-    v_all = np.asarray(weighted_fields, dtype=compute_dtype)
-    kx_all, ky_all, kz_all = wavevectors
-    n_alpha, n_radial = v_all.shape[:2]
-    n_points = len(pts)
-    e = np.zeros((n_points, 3), dtype=accum_dtype)
-    h = np.zeros_like(e)
-    if not n_radial:
-        return e, h
-    if batch_size < 1:
-        raise ValueError("batch_size must be positive")
-    # The argument, complex exponential input/output and compute-precision
-    # phase may coexist. This is a soft tile target, not a total memory cap.
-    bytes_per_pair = 3 * np.dtype(np.complex128).itemsize + compute_dtype.itemsize
-    max_by_memory = max(1, _SPECTRAL_PHASE_WORKSPACE_BYTES // (n_radial * bytes_per_pair))
-    batch_size_eff = min(int(batch_size), max_by_memory)
+    densities = np.asarray(weighted_fields, dtype=compute_dtype)
+    n_alpha = len(densities)
 
-    if str(backend).lower() == "cupy":
-        cupy, _ = import_cupy()
-        compute_dtype_cp = (
-            cupy.complex64 if compute_dtype == np.dtype(np.complex64) else cupy.complex128
-        )
-        accum_dtype_cp = (
-            cupy.complex64 if accum_dtype == np.dtype(np.complex64) else cupy.complex128
-        )
-        pts_gpu = cupy.asarray(pts, dtype=cupy.float64)
-        e_gpu = cupy.zeros((pts.shape[0], 3), dtype=accum_dtype_cp)
-        h_gpu = cupy.zeros_like(e_gpu)
-        alpha_iter: Iterable[int] = range(n_alpha)
-        if show_progress:
-            alpha_iter = tqdm(
-                range(n_alpha),
-                desc="Initial field (alpha)",
-                total=n_alpha,
-            )
-        for ja in alpha_iter:
-            active_beta = np.flatnonzero(np.any(v_all[ja] != 0, axis=-1))
-            if active_beta.size == 0:
-                continue
-            kx = cupy.asarray(kx_all[ja, active_beta])
-            ky = cupy.asarray(ky_all[ja, active_beta])
-            kz = cupy.asarray(kz_all[ja, active_beta])
-            v = cupy.asarray(v_all[ja, active_beta, :], dtype=compute_dtype_cp)
-            for s in range(0, n_points, batch_size_eff):
-                e_idx = min(n_points, s + batch_size_eff)
-                p = pts_gpu[s:e_idx, :]
-                phase_arg = (
-                    p[:, 0, None] * kx[None, :]
-                    + p[:, 1, None] * ky[None, :]
-                    + p[:, 2, None] * kz[None, :]
-                )
-                phase = cupy.exp(1j * phase_arg).astype(compute_dtype_cp, copy=False)
-                del phase_arg
-                weighted = phase @ v
-                del phase
-                weighted_acc = weighted.astype(accum_dtype_cp, copy=False)
-                e_gpu[s:e_idx, 0] += weighted_acc[:, 0]
-                e_gpu[s:e_idx, 1] += weighted_acc[:, 1]
-                e_gpu[s:e_idx, 2] += weighted_acc[:, 2]
-                h_gpu[s:e_idx] += weighted_acc[:, 3:]
-        return asnumpy(e_gpu).astype(accum_dtype, copy=False), asnumpy(h_gpu).astype(
-            accum_dtype, copy=False
-        )
+    def batches() -> Iterable[tuple[np.ndarray, np.ndarray]]:
+        # Group consecutive angular rows of equal active width. Mixed precision
+        # needs the row boundary so only the radial dot runs in compute precision.
+        mask = np.any(densities != 0, axis=-1)
+        counts = np.count_nonzero(mask, axis=1)
+        boundaries = np.flatnonzero(np.diff(counts)) + 1
+        with tqdm(total=n_alpha, desc="Initial field (alpha)", disable=not show_progress) as bar:
+            first = 0
+            for stop in (*boundaries, n_alpha):
+                if first == stop:
+                    continue
+                width = int(counts[first])
+                if width:
+                    step = max(1, SPECTRAL_BATCH_RAYS // width)
+                    for start in range(first, stop, step):
+                        rows = slice(start, min(start + step, stop))
+                        active = mask[rows]
+                        vectors = np.column_stack(
+                            [component[rows][active] for component in wavevectors]
+                        )
+                        groups = len(active) if compute_dtype != accum_dtype else 1
+                        yield vectors, densities[rows][active].reshape(groups, -1, 6)
+                bar.update(stop - first)
+                first = stop
 
-    for ja in tqdm(
-        range(n_alpha), desc="Initial field (alpha)", total=n_alpha, disable=not show_progress
-    ):
-        active_beta = np.flatnonzero(np.any(v_all[ja] != 0, axis=-1))
-        if active_beta.size == 0:
-            continue
-        kx = kx_all[ja, active_beta]
-        ky = ky_all[ja, active_beta]
-        kz = kz_all[ja, active_beta]
-        v = v_all[ja, active_beta, :]
-        for s in range(0, n_points, batch_size_eff):
-            e_idx = min(n_points, s + batch_size_eff)
-            p = pts[s:e_idx, :]
-            phase_arg = (
-                p[:, 0, None] * kx[None, :]
-                + p[:, 1, None] * ky[None, :]
-                + p[:, 2, None] * kz[None, :]
-            )
-            phase = np.exp(1j * phase_arg).astype(compute_dtype, copy=False)
-            del phase_arg
-            weighted = phase @ v
-            del phase
-            weighted_acc = weighted.astype(accum_dtype, copy=False)
-            e[s:e_idx, 0] += weighted_acc[:, 0]
-            e[s:e_idx, 1] += weighted_acc[:, 1]
-            e[s:e_idx, 2] += weighted_acc[:, 2]
-            h[s:e_idx] += weighted_acc[:, 3:]
-
-    return e, h
+    return synthesize_plane_waves(
+        field_points,
+        batches(),
+        batch_size=batch_size,
+        backend=backend,
+        compute_dtype=compute_dtype,
+        accum_dtype=accum_dtype,
+    )
 
 
 __all__ = ["compute_initial_field"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -10,6 +11,7 @@ from pyceles.core.periodic import PeriodicSpec, plane_wave_k_parallel
 from pyceles.core.sources import BlochPlaneWave, PlaneWave
 from pyceles.postprocessing.farfield import compute_periodic_outgoing_amplitudes
 
+from ._spectral import SPECTRAL_BATCH_RAYS, synthesize_plane_waves
 from .components import NearFieldComponents
 from .initial import compute_initial_field
 from .scattered import compute_scattered_field
@@ -153,48 +155,40 @@ def _accumulate_order_field(
     amplitudes: np.ndarray,
     reference_z: float = 0.0,
     progress: Any | None = None,
+    backend: str = "numpy",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Accumulate one-hemisphere periodic order field on query points."""
-    pts = np.asarray(points, dtype=float).reshape(-1, 3)
-    n_points = int(pts.shape[0])
-    e = np.zeros((n_points, 3), dtype=np.complex128)
-    h = np.zeros((n_points, 3), dtype=np.complex128)
-    if n_points == 0:
-        return e, h
-
+    """Accumulate one hemisphere relative to its finite reference plane."""
+    pts = np.asarray(points, dtype=float).reshape(-1, 3).copy()
+    if not len(pts):
+        empty = np.zeros((0, 3), dtype=np.complex128)
+        return empty, empty.copy()
+    pts[:, 2] -= reference_z
     kpar = np.asarray(order_k_parallel, dtype=float).reshape(-1, 2)
-    kz_arr = np.asarray(order_kz, dtype=np.complex128).reshape(-1)
+    kz = np.asarray(order_kz, dtype=np.complex128).reshape(-1)
     amp = np.asarray(amplitudes, dtype=np.complex128).reshape(-1, 2)
-    # Bound basis/vector temporaries to a few MiB, independently of the number
-    # of output orders. Point phases remain streamed for large field maps.
-    for start in range(0, len(kpar), 4096):
-        stop = min(start + 4096, len(kpar))
-        active = np.any(amp[start:stop] != 0, axis=1)
-        e_vectors = np.zeros((stop - start, 3), dtype=np.complex128)
-        h_vectors = np.zeros_like(e_vectors)
-        if np.any(active):
-            e_te, e_tm, h_te, h_tm = plane_wave_basis(
-                k=complex(k), k_parallel=kpar[start:stop][active], kz=kz_arr[start:stop][active]
-            )
-            a_te, a_tm = amp[start:stop][active, 0, None], amp[start:stop][active, 1, None]
-            e_vectors[active] = a_te * e_te + a_tm * e_tm
-            h_vectors[active] = complex(n_medium) * (a_te * h_te + a_tm * h_tm)
-        for j, i in enumerate(range(start, stop)):
-            try:
-                if not active[j]:
-                    continue
-                kx = float(kpar[i, 0])
-                ky = float(kpar[i, 1])
-                kz = complex(kz_arr[i])
-                phase = np.exp(
-                    1j * (kx * pts[:, 0] + ky * pts[:, 1] + kz * (pts[:, 2] - reference_z))
-                )
-                e += phase[:, None] * e_vectors[j]
-                h += phase[:, None] * h_vectors[j]
-            finally:
-                if progress is not None:
-                    progress.update(1)
-    return e, h
+
+    def batches() -> Iterable[tuple[np.ndarray, np.ndarray]]:
+        for start in range(0, len(kpar), SPECTRAL_BATCH_RAYS):
+            rows = slice(start, start + SPECTRAL_BATCH_RAYS)
+            active = np.any(amp[rows] != 0, axis=1)
+            if np.any(active):
+                q, z = kpar[rows][active], kz[rows][active]
+                e_te, e_tm, h_te, h_tm = plane_wave_basis(k=k, k_parallel=q, kz=z)
+                te, tm = amp[rows][active].T
+                e = te[:, None] * e_te + tm[:, None] * e_tm
+                h = n_medium * (te[:, None] * h_te + tm[:, None] * h_tm)
+                yield np.column_stack((q, z)), np.column_stack((e, h))[None]
+            if progress is not None:
+                progress.update(len(active))
+
+    return synthesize_plane_waves(
+        pts,
+        batches(),
+        batch_size=max(1, len(pts)),
+        backend=backend,
+        compute_dtype=np.dtype(np.complex128),
+        accum_dtype=np.dtype(np.complex128),
+    )
 
 
 def compute_periodic_near_field_exterior(
@@ -287,6 +281,7 @@ def compute_periodic_near_field_exterior(
                     order_kz=outgoing.orders.kz,
                     amplitudes=outgoing.up_amplitudes,
                     reference_z=outgoing.reference_z[0],
+                    backend=run.config.resolved_postprocessing_backend(),
                     progress=progress,
                 )
                 e_scattered[above_mask] = e_up
@@ -300,6 +295,7 @@ def compute_periodic_near_field_exterior(
                     order_kz=-outgoing.orders.kz,
                     amplitudes=outgoing.down_amplitudes,
                     reference_z=outgoing.reference_z[1],
+                    backend=run.config.resolved_postprocessing_backend(),
                     progress=progress,
                 )
                 e_scattered[below_mask] = e_down
