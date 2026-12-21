@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- CuPy dipole fields accumulate electric and magnetic components directly
+  across sources, avoiding point-by-source field arrays. Sparse probes use
+  bounded partial sums in the requested accumulation precision.
 - CuPy MLFMM exact-near translations now share radial sums across both
   polarizations in forward and adjoint actions. Summation order changes
   can cause small floating-point differences.

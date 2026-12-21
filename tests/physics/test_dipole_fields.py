@@ -7,6 +7,7 @@ import pytest
 
 from pyceles.core.indexing import index_vswf
 from pyceles.core.sources import DipoleCollection, DipoleSource
+from pyceles.core.sources.dipole_fields import dipole_fields
 from pyceles.postprocessing.nearfield.initial import compute_initial_field
 
 
@@ -151,3 +152,45 @@ def test_native_dipole_field_batches_preserve_compute_and_accumulation(backend):
             assert value.dtype == accum
             assert np.linalg.norm(value - reference) / np.linalg.norm(reference) < 2e-6
     np.testing.assert_array_equal(points, original)
+
+
+@pytest.mark.gpu
+def test_dipole_reduction_preserves_weak_moment_and_translated_geometry():
+    # The full batch sums across source strides in one lane. The short
+    # final batch sums the same three terms across separate warps.
+    positions = np.full((65, 3), 2.0**30)
+    points = positions[0] + np.arange(1, 6)[:, None] * [0.25, -0.5, 0.125]
+    points = np.tile(points, (52, 1))
+    moments = np.zeros_like(positions, dtype=complex)
+    moments[[0, 32, 64], 0] = [2**26, 1, -(2**26)]
+    # Keep intervening lanes active without a net contribution.
+    moments[1:32, 1] = 1j
+    moments[33:64, 1] = -1j
+    expected = dipole_fields(points, positions[:1], [[1, 0, 0]], k=1.2 + 0.1j, k0=1)
+    actual = dipole_fields(
+        points,
+        positions,
+        moments,
+        k=1.2 + 0.1j,
+        k0=1,
+        backend="cupy",
+        compute_dtype=np.complex64,
+        accum_dtype=np.complex128,
+        batch_size=256,
+    )
+    for field, reference in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(field, reference, rtol=2e-6, atol=1e-9)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("exclude_self", [False, True])
+def test_dipole_coincidence_distinguishes_exact_reaction_from_bulk_mask(exclude_self):
+    points = np.array([[0, 0, 0], [5e-13, 0, 0], [1, 0, 0], [0, 2, 0]])
+    positions = points[[0, 0, 2, 3]]
+    moments = np.array([[0, 1, 0], [0, 0, 1j], [0, 0, 0], [1, 0, 0]])
+    for p, m in [(points, moments), (points[:0], moments), (points, moments * 0)]:
+        args = dict(k=1.2 + 0.1j, k0=1, exclude_self=exclude_self)
+        expected = dipole_fields(p, positions, m, **args)
+        actual = dipole_fields(p, positions, m, backend="cupy", **args)
+        for field, reference in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(field, reference, rtol=2e-13, atol=1e-15)
