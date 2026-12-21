@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- Full forward CuPy MLFMM actions can reuse outgoing leaf fields within
+  one application when the existing source and allocation budgets permit.
+  Adjoint actions and selected-target reception continue to stream leaves.
 - CuPy MLFMM leaf emission and reception share the circular polarization
   basis across M and N modes. Both channels use complex128 arithmetic.
 - CuPy dipole fields accumulate electric and magnetic components directly

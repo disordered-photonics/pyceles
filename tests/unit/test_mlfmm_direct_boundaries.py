@@ -501,6 +501,60 @@ def test_circular_emission_widens_before_combining_polarizations(cupy_runtime):
 
 
 @pytest.mark.gpu
+def test_leaf_reuse_is_budgeted_and_scoped_to_one_forward_action(
+    direct_hierarchy, cupy_runtime, monkeypatch
+):
+    from pyceles.core.operators import mlfmm_cupy as runtime
+
+    cp, _ = cupy_runtime
+    host = direct_hierarchy(3, 1.3 + 0.08j)
+    operator = runtime.prepare_mlfmm_cupy_coupling(host)
+    hierarchy = operator.prepared_data.hierarchy
+    leaf = hierarchy.levels[hierarchy.leaf_level]
+    payload = leaf.n_boxes * runtime._level_group_bytes_per_box(level=leaf, nrhs=2)
+    rng = np.random.default_rng(42)
+    shape = (len(host.positions) * n_modes(1), 2)
+    x = cp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    emissions = []
+    emit = runtime._emit_selected_leaves
+
+    def record(*args, **kwargs):
+        emissions.append(kwargs["selected_leaf_ids"].size)
+        return emit(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_emit_selected_leaves", record)
+    y = operator.apply(x)
+    plan = operator._last_stream_memory_plan
+    assert plan is not None
+    assert plan.leaf_outgoing_bytes == payload
+    assert (
+        payload + plan.source_outgoing_bytes_budget + plan.frontier_bytes_budget
+        <= plan.stream_transient_budget_bytes
+    )
+    # Change values in place without changing the address or rotating the
+    # real and imaginary products in the directional contractions.
+    x *= -2
+    updated = operator.apply(x)
+    cp.testing.assert_allclose(updated, -2 * y, rtol=2e-11, atol=2e-11)
+    assert emissions == [leaf.n_boxes, leaf.n_boxes]
+    operator.apply_adjoint(x)
+    assert operator._last_stream_memory_plan is not None
+    assert operator._last_stream_memory_plan.leaf_outgoing_bytes == 0
+
+    # A fragmented pool must fall back even with a generous total budget.
+    resolve = runtime._resolve_streamed_far_memory_plan
+
+    def fragmented(*args, **kwargs):
+        snapshot, plan = resolve(*args, **kwargs)
+        return snapshot, replace(plan, guaranteed_fresh_allocation_bytes=payload)
+
+    monkeypatch.setattr(runtime, "_resolve_streamed_far_memory_plan", fragmented)
+    cp.testing.assert_allclose(operator.apply(x), updated, rtol=2e-11, atol=2e-11)
+    assert operator._last_stream_memory_plan is not None
+    assert operator._last_stream_memory_plan.leaf_outgoing_bytes == 0
+
+
+@pytest.mark.gpu
 def test_forward_descendant_reservation_preserves_native_action_and_adjoint(
     direct_hierarchy, cupy_runtime, monkeypatch
 ):
