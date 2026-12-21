@@ -8,7 +8,7 @@ from pyceles.core.conversions import plane_wave_basis
 from pyceles.core.lattice import canonical_cell_points
 from pyceles.core.periodic import PeriodicSpec, plane_wave_k_parallel
 from pyceles.core.sources import BlochPlaneWave, PlaneWave
-from pyceles.postprocessing.farfield import periodic_order_amplitudes
+from pyceles.postprocessing.farfield import compute_periodic_outgoing_amplitudes
 
 from .components import NearFieldComponents
 from .initial import compute_initial_field
@@ -216,7 +216,7 @@ def compute_periodic_near_field_exterior(
         raise TypeError(
             "Periodic near-field evaluation requires `run.config.periodic` to be a PeriodicSpec."
         )
-    coeffs, source = _resolve_periodic_channel_payload(run)
+    _, source = _resolve_periodic_channel_payload(run)
 
     pts_flat, lead_shape = reshape_field_points(points)
     n_points = int(pts_flat.shape[0])
@@ -262,15 +262,9 @@ def compute_periodic_near_field_exterior(
                 "Periodic near-field exterior evaluation requires an explicit reciprocal output basis. "
                 "Set `field_bmax` on the call or configure `periodic.options.output_bmax`."
             )
-        order_payload = periodic_order_amplitudes(
-            source=source,
-            lattice=periodic.lattice,
-            positions=run.positions,
-            coeffs=np.asarray(coeffs),
-            lmax=int(run.config.lmax),
-            k=k,
-            output_bmax=output_bmax,
-        )
+        # Reconstruct scattered fields from finite slab reference planes.
+        # Global-zero amplitudes can overflow for displaced evanescent sources.
+        outgoing = compute_periodic_outgoing_amplitudes(run, output_bmax=output_bmax)
 
         e_scattered = np.zeros_like(e_initial)
         h_scattered = np.zeros_like(h_initial)
@@ -278,7 +272,7 @@ def compute_periodic_near_field_exterior(
         progress = None
         if show_progress:
             hemisphere_count = int(np.any(above_mask)) + int(np.any(below_mask))
-            total = hemisphere_count * int(order_payload.order_mn.shape[0])
+            total = hemisphere_count * int(outgoing.orders.m.size)
             if total > 0:
                 from tqdm.auto import tqdm
 
@@ -289,9 +283,10 @@ def compute_periodic_near_field_exterior(
                     pts_flat[above_mask],
                     k=k,
                     n_medium=run.config.n_medium,
-                    order_k_parallel=order_payload.order_k_parallel,
-                    order_kz=order_payload.order_kz,
-                    amplitudes=order_payload.scattered_up_amplitudes,
+                    order_k_parallel=outgoing.orders.k_parallel,
+                    order_kz=outgoing.orders.kz,
+                    amplitudes=outgoing.up_amplitudes,
+                    reference_z=outgoing.reference_z[0],
                     progress=progress,
                 )
                 e_scattered[above_mask] = e_up
@@ -301,9 +296,10 @@ def compute_periodic_near_field_exterior(
                     pts_flat[below_mask],
                     k=k,
                     n_medium=run.config.n_medium,
-                    order_k_parallel=order_payload.order_k_parallel,
-                    order_kz=-np.asarray(order_payload.order_kz, dtype=np.complex128),
-                    amplitudes=order_payload.scattered_down_amplitudes,
+                    order_k_parallel=outgoing.orders.k_parallel,
+                    order_kz=-outgoing.orders.kz,
+                    amplitudes=outgoing.down_amplitudes,
+                    reference_z=outgoing.reference_z[1],
                     progress=progress,
                 )
                 e_scattered[below_mask] = e_down

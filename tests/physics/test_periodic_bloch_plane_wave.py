@@ -195,16 +195,27 @@ def test_periodic_total_field_obeys_bloch_phase_between_cells() -> None:
         refractive_index=1.5 + 0.01j,
     )
     result = pcl.Simulation(config, particles=[particle]).run(source, include_farfield=False)
-    point = np.asarray([[230.0, 80.0, 100.0]])
-    fields = pcl.compute_periodic_near_field(
-        result,
-        points=np.concatenate((point, point + lattice.a1), axis=0),
-        field_bmax=0.14,
+    points = np.asarray([[230.0, 80.0, 100.0], [230.0, 80.0, -100.0]])
+    points = np.concatenate((points, points + lattice.a1), axis=0)
+    fields = pcl.compute_periodic_near_field(result, points=points, field_bmax=0.14)
+
+    # Translating the source, slab and probes together must not change the
+    # fields. The upward evanescent amplitude would overflow at global zero.
+    dz = 1e6
+    shifted_particle = replace(particle, position=(140.0, 120.0, dz))
+    shifted_source = replace(source, reference_point=(0.0, 0.0, 250.0 + dz))
+    shifted_run = pcl.Simulation(config, particles=[shifted_particle]).run(
+        shifted_source, include_farfield=False
     )
+    with np.errstate(over="raise", invalid="raise"):
+        shifted = pcl.compute_periodic_near_field(
+            shifted_run, points=points + np.array([0.0, 0.0, dz]), field_bmax=0.14
+        )
     phase = np.exp(1j * source.k_parallel[0] * lattice.ax)
     for name in ("E_initial", "H_initial", "E_scattered", "H_scattered", "E_total", "H_total"):
         values = np.asarray(getattr(fields, name))
-        np.testing.assert_allclose(values[1], phase * values[0], rtol=2e-11, atol=2e-11)
+        np.testing.assert_allclose(values[2:], phase * values[:2], rtol=2e-11, atol=2e-11)
+        np.testing.assert_allclose(getattr(shifted, name), values, rtol=2e-11, atol=2e-13)
 
 
 def test_lossless_bloch_incidence_uses_longitudinal_flux_for_power_normalization() -> None:

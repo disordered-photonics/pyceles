@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Periodic exterior fields use the slab boundaries as reference planes to
+  avoid overflow from evanescent waves when the slab is far from the origin.
 - Native CuPy block GMRES retains accumulation precision through projection
   subtraction and solution updates without packing a second block basis.
 - Gaussian SVWF projection now uses the full polar grid's trapezoidal weights
