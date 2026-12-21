@@ -91,6 +91,53 @@ def test_project_source_to_svwf_matches_gaussian_formula():
     np.testing.assert_allclose(got, ref, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("polar_angle", [0.0, np.pi])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_gaussian_projection_nonuniform_grid(monkeypatch, polar_angle, dtype):
+    # Force multiple batches and include the beam axis, where only J0 survives.
+    monkeypatch.setattr("pyceles.core.projection._GAUSSIAN_WORKSPACE_BYTES", 1)
+    positions = np.array([[3, -5, 2], [105, -70, 38], [-230, 110, -57]])
+    source = GaussianBeam(
+        wavelength=550.0,
+        medium_n=1.3,
+        polarization=(0.7 - 0.3j, 0.4j),
+        polar_angle=polar_angle,
+        azimuthal_angle=0.63,
+        beam_width=130.0,
+        focal_point=(3.0, -5.0, 2.0),
+        amplitude=1.2,
+    )
+    polar = np.array([0, 0.14, 0.47, 0.8, 1.36, 1.72, 2.1, 2.77, 3.04, np.pi])
+    azimuthal = np.linspace(0, 2 * np.pi, 96, endpoint=False)
+    k = 2 * np.pi * complex(source.medium_n).real / source.wavelength
+    spectrum = source.angular_spectrum(k=k, polar_angles=polar, azimuthal_angles=azimuthal)
+    ref = pwp_to_svwf_regular(positions, 10, k=k, spectrum=spectrum)
+    got = project_source_to_svwf(positions, 10, source, polar_angles=polar, dtype=dtype)
+    assert got.dtype == dtype
+    np.testing.assert_allclose(got, ref, rtol=2 * np.finfo(dtype).eps, atol=2e-14)
+
+
+def test_gaussian_projection_single_active_ring_with_override():
+    source = GaussianBeam(
+        wavelength=2 * np.pi,
+        medium_n=1.0,
+        polarization="TE",
+        polar_angle=np.pi,
+        azimuthal_angle=0.73,
+        beam_width=2.0,
+    )
+    polar = np.array([0.3, 0.9, 2.4])
+    positions = np.array([[0, 0, 0], [1, -2, 0.5]])
+    spectrum = source.with_polarization("TM").angular_spectrum(
+        k=1.0, polar_angles=polar, azimuthal_angles=np.arange(48) * np.pi / 24
+    )
+    expected = pwp_to_svwf_regular(positions, 1, k=1.0, spectrum=spectrum)
+    actual = incident_coeffs_wavebundle_normal_incidence(
+        positions, 1, source, polar, polarization_override="TM"
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=2e-14)
+
+
 @pytest.mark.parametrize("polar_angle", [0.0, 5e-13, np.pi])
 def test_gaussian_angular_spectrum_projection_parity_normal(polar_angle):
     positions = np.array(

@@ -13,6 +13,7 @@ from pyceles._dtypes import as_supported_complex_dtype
 from pyceles._optional import asnumpy, import_cupy
 from pyceles.core.angular import (
     beam_axis_and_frame,
+    gaussian_polar_quadrature,
     is_uniform_periodic_azimuth,
     periodic_azimuthal_weights,
     trapezoidal_weights,
@@ -159,14 +160,11 @@ def _compute_initial_field_gaussian_rotated_fast(
 
     # Integrate the azimuth analytically. The transverse harmonics have
     # weights 1 +/- |cos(beta)| and the longitudinal one has 2 sin(beta).
-    sb, cb = np.sin(beta), np.cos(beta)
-    scale = (k * width / 2.0) ** 2
-    weight = float(beam.amplitude) * scale * np.abs(cb) * sb * trapezoidal_weights(beta)
-    weight *= np.exp(-scale * sb**2)
+    sb, cb, weight = gaussian_polar_quadrature(beta, k * width, float(beam.amplitude), prop_sign)
     plus = 1.0 + np.abs(cb)
     real_dtype = np.float32 if compute_dtype == np.dtype(np.complex64) else np.float64
     weights = (weight[:, None] * np.column_stack((plus, 2 * sb, sb**2 / plus))).astype(real_dtype)
-    active = (prop_sign * cb > 0) & np.any(weights != 0, axis=1)
+    active = np.any(weights != 0, axis=1)
     x, y, z = local.T
     rho = np.hypot(x, y)
     a, b, c = _gaussian_moments(

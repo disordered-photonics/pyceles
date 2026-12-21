@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import numpy.typing as npt
-from scipy.special import jv
+from scipy.special import j0, j1, jv
 
+from .angular import gaussian_polar_quadrature
 from .conversions import transformation_coefficients
 from .indexing import n_modes, n_scalar, scalar_index
-from .polarization import pure_polarization_label
 from .spherical import spherical_functions_trigon
 
 if TYPE_CHECKING:
@@ -158,6 +158,9 @@ def incident_coeffs_planewave(
     return np.asarray(aI, dtype=ctype)
 
 
+_GAUSSIAN_WORKSPACE_BYTES = 32 * 1024**2
+
+
 def incident_coeffs_wavebundle_normal_incidence(
     positions: np.ndarray,
     lmax: int,
@@ -196,119 +199,75 @@ def incident_coeffs_wavebundle_normal_incidence(
             "incident_coeffs_wavebundle_normal_incidence requires polar_angle = 0 or pi."
         )
 
-    jones_weight = 1.0 + 0.0j
     if polarization_override is None:
         a_te, a_tm = beam.jones_coefficients()
-        pure = pure_polarization_label(a_te, a_tm)
-        if pure is None:
-            a_te_field = incident_coeffs_wavebundle_normal_incidence(
-                positions,
-                lmax,
-                beam.with_polarization("TE"),
-                polar_angles_array,
-                dtype=dtype,
-                polarization_override="TE",
-            )
-            a_tm_field = incident_coeffs_wavebundle_normal_incidence(
-                positions,
-                lmax,
-                beam.with_polarization("TM"),
-                polar_angles_array,
-                dtype=dtype,
-                polarization_override="TM",
-            )
-            return np.asarray(a_te * a_te_field + a_tm * a_tm_field, dtype=ctype)
-        polarization_override = pure
-        jones_weight = a_te if pure == "TE" else a_tm
-
-    prefac = E0 * (k**2) * (w**2) / np.pi
-
-    direction = np.sign(np.cos(float(beam.polar_angle)))
-    if str(polarization_override).upper() == "TE":
-        alphaG = float(beam.azimuthal_angle)
     else:
-        alphaG = float(beam.azimuthal_angle) - direction * np.pi / 2
+        a_te, a_tm = (1.0, 0.0) if polarization_override.upper() == "TE" else (0.0, 1.0)
 
-    full_beta = np.asarray(polar_angles_array, dtype=float).reshape(-1)
-    mask = np.sign(np.cos(full_beta)) == direction
-    beta = full_beta[mask]
-    d_beta = float(np.mean(np.diff(beta)))
-    cb = np.cos(beta)
-    sb = np.sin(beta)
-
-    gaussfac = np.exp(-(w**2) / 4 * (k**2) * (sb**2))
-    gaussfac_sincos = gaussfac * np.abs(cb) * sb
+    direction = float(np.sign(np.cos(float(beam.polar_angle))))
+    sb, cb, weight = gaussian_polar_quadrature(polar_angles_array, k * w, E0, direction)
+    if not Ns or not Nm or not cb.size:
+        return np.zeros((Ns, Nm), dtype=ctype)
 
     pilm, taulm = spherical_functions_trigon(cb, sb, lmax, xp=np)
+    # The two azimuthal harmonics h = +/-1 have Bessel order |m-h|.
+    # For B = Bdag_TE - i*h*direction*Bdag_TM, B_M is invariant under
+    # (m,h) -> (-m,-h) and B_N = h*direction*B_M. Keep one representative
+    # of each pair (m-h positive, or h positive at zero).
+    alpha = float(beam.azimuthal_angle)
+    jones_plus = np.exp(-1j * alpha) * (a_te + 1j * direction * a_tm)
+    jones_minus = np.exp(1j * alpha) * (a_te - 1j * direction * a_tm)
+    tables = []
+    for q in range(lmax + 2):
+        rows, indices, reflected, harmonics = [], [], [], []
+        for h in (1, -1):
+            if q == 0 and h == -1:
+                continue
+            m = q + h
+            for l in range(max(1, m), lmax + 1):
+                te = transformation_coefficients(pilm, taulm, 1, l, m, 1, dagger=True)
+                tm = transformation_coefficients(pilm, taulm, 1, l, m, 2, dagger=True)
+                rows.append(te - 1j * h * direction * tm)
+                indices.append(scalar_index(l, m))
+                reflected.append(scalar_index(l, -m))
+                harmonics.append(h)
+        # The SVWF projection contributes a factor of four.
+        table = np.stack(rows, axis=1) * (4 * 1j**q * weight[:, None])
+        signs = np.asarray(harmonics)
+        direct_jones = np.where(signs > 0, jones_plus, jones_minus)
+        mirror_jones = np.where(signs > 0, jones_minus, jones_plus)
+        projections = (
+            (np.asarray(indices), signs * direction, direct_jones),
+            (np.asarray(reflected), -signs * direction, mirror_jones),
+        )
+        tables.append((table, projections))
 
-    Nk = cb.size
-    Bdag_pol1 = np.zeros((Nm, Nk), dtype=ctype)
-    Bdag_pol2 = np.zeros((Nm, Nk), dtype=ctype)
-    mode_indices_by_m: list[list[int]] = [[] for _ in range(2 * lmax + 1)]
-    for tau in (1, 2):
-        for l in range(1, lmax + 1):
-            for m in range(-l, l + 1):
-                sidx = scalar_index(l, m)
-                idx = (tau - 1) * Nscl + sidx
-                Bdag_pol1[idx, :] = transformation_coefficients(
-                    pilm, taulm, tau, l, m, 1, dagger=True
-                )
-                Bdag_pol2[idx, :] = transformation_coefficients(
-                    pilm, taulm, tau, l, m, 2, dagger=True
-                )
-                mode_indices_by_m[m + lmax].append(idx)
-
-    g1_modes = Bdag_pol1 * gaussfac_sincos[None, :]
-    # TM's spherical basis reverses relative to the transverse polarization
-    # for backward propagation, as in the incident-field azimuth integral.
-    g2_modes = direction * Bdag_pol2 * gaussfac_sincos[None, :]
-
+    # Budget the radial argument, Bessel values, axial phase, their product
+    # and complex128 mode accumulation independently of the output dtype.
+    tile = max(1, _GAUSSIAN_WORKSPACE_BYTES // (48 * cb.size + 16 * (Nm + 6 * lmax)))
     fp = np.asarray(beam.focal_point, dtype=float).reshape(3)
-    rel = pos - fp
-    rho = np.sqrt(rel[:, 0] ** 2 + rel[:, 1] ** 2)
-    phiG = np.arctan2(rel[:, 1], rel[:, 0])
-    zG = rel[:, 2]
-
-    aI = np.zeros((Ns, Nm), dtype=ctype)
-
-    exp_ikz = np.exp(1j * (zG[:, None] * k) * cb[None, :])
-    krho_sb = (rho[:, None] * k) * sb[None, :]
-
-    for m in range(-lmax, lmax + 1):
-        Jm1 = jv(abs(m - 1), krho_sb)
-        Jp1 = jv(abs(m + 1), krho_sb)
-
-        term_m1 = np.exp(-1j * (m - 1) * phiG)[:, None] * (exp_ikz * Jm1)
-        term_p1 = np.exp(-1j * (m + 1) * phiG)[:, None] * (exp_ikz * Jp1)
-
-        eikzI1 = np.pi * (
-            np.exp(-1j * alphaG) * (1j ** abs(m - 1)) * term_m1
-            + np.exp(+1j * alphaG) * (1j ** abs(m + 1)) * term_p1
-        )
-        eikzI2 = (
-            np.pi
-            * 1j
-            * (
-                -np.exp(-1j * alphaG) * (1j ** abs(m - 1)) * term_m1
-                + np.exp(+1j * alphaG) * (1j ** abs(m + 1)) * term_p1
-            )
-        )
-
-        idx_m = np.asarray(mode_indices_by_m[m + lmax], dtype=np.intp)
-        if idx_m.size == 0:
-            continue
-
-        g1 = g1_modes[idx_m, :]
-        g2 = g2_modes[idx_m, :]
-
-        contrib = (
-            eikzI1[:, 1:] @ g1[:, 1:].T
-            + eikzI1[:, :-1] @ g1[:, :-1].T
-            + eikzI2[:, 1:] @ g2[:, 1:].T
-            + eikzI2[:, :-1] @ g2[:, :-1].T
-        )
-        aI[:, idx_m] = prefac * contrib * (d_beta / 2.0)
-
-    if jones_weight != 1.0:
-        aI *= jones_weight
-    return np.asarray(aI, dtype=ctype)
+    result = np.empty((Ns, Nm), dtype=ctype)
+    for start in range(0, Ns, tile):
+        x, y, z = (pos[start : start + tile] - fp).T
+        phi = np.arctan2(y, x)
+        radial = (k * np.hypot(x, y))[:, None] * sb
+        axial = np.exp((1j * k * z)[:, None] * cb)
+        coeffs = np.zeros((x.size, Nm), dtype=np.complex128)
+        for q, (table, projections) in enumerate(tables):
+            if q == 0:
+                bessel = j0(radial)
+            elif q == 1:
+                bessel = j1(radial)
+            else:
+                bessel = jv(q, radial)
+            integral = (axial * bessel) @ table
+            phase = np.exp((-1j * q) * phi)[:, None]
+            # Both harmonics contribute to m=0, so accumulate the two signs separately.
+            for (idx, n_factor, jones), rotation in zip(
+                projections, (phase, phase.conj()), strict=True
+            ):
+                values = integral * rotation * jones
+                coeffs[:, idx] += values
+                coeffs[:, idx + Nscl] += values * n_factor
+        result[start : start + tile] = coeffs
+    return result

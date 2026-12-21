@@ -38,6 +38,20 @@ def trapezoidal_weights(x: np.ndarray) -> np.ndarray:
     return w
 
 
+def gaussian_polar_quadrature(
+    beta: np.ndarray, kw: float, amplitude: float, direction: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return sine, cosine and Gaussian weights before azimuthal contraction."""
+    beta = np.asarray(beta, dtype=float).reshape(-1)
+    sb, cb = np.sin(beta), np.cos(beta)
+    scale = (kw / 2.0) ** 2
+    # Weight the full grid before selecting the propagation hemisphere.
+    weight = amplitude * scale * np.abs(cb) * sb * trapezoidal_weights(beta)
+    weight *= np.exp(-scale * sb**2)
+    active = (direction * cb > 0) & (weight != 0)
+    return sb[active], cb[active], weight[active]
+
+
 def is_uniform_periodic_azimuth(alpha: np.ndarray) -> bool:
     """Return True when azimuthal samples are uniform and span 2*pi periodically."""
     a = np.asarray(alpha, dtype=float).reshape(-1)

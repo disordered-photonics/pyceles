@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- Normal-incidence Gaussian SVWF projection shares Bessel integrals across
+  signed orders and polarizations and bounds particle workspace by batching.
 - CuPy scattered near-field evaluation contracts signed SVWF orders before
   Cartesian projection. Native radial LUT packing avoids temporary complex
   tables, and spherical Hankel values and derivatives reuse adjacent samples.
@@ -62,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Gaussian SVWF projection now uses the full polar grid's trapezoidal weights
+  on nonuniform grids and at the propagation hemisphere boundary.
 - Native CuPy LGMRES initializes right-preconditioned Arnoldi from the
   physical residual. Native CuPy restarted Arnoldi and GCRO retain wide
   projection coefficients during orthogonalization and solution updates.
