@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from scipy.spatial import cKDTree
 from tqdm.auto import tqdm
 
-from pyceles._optional import import_cupy
 from pyceles.core.geometry_bounds import conservative_cross_set_max_distance
 from pyceles.core.indexing import n_modes
 from pyceles.core.operators.radial_policy import NativeRadialInterval
@@ -39,9 +37,6 @@ class NearFieldRadialLUT:
     minimum_hankel_radius: float
     _first_index: int
     _r_max: float
-    _ri_gpu: Any
-    _h_gpu: tuple[Any, ...]
-    _dxxz_gpu: tuple[Any, ...]
 
     def __init__(
         self,
@@ -76,9 +71,6 @@ class NearFieldRadialLUT:
         object.__setattr__(self, "ri", ri)
         object.__setattr__(self, "h", h)
         object.__setattr__(self, "dxxz", dxxz)
-        object.__setattr__(self, "_ri_gpu", None)
-        object.__setattr__(self, "_h_gpu", tuple([None] * (self.lmax + 1)))
-        object.__setattr__(self, "_dxxz_gpu", tuple([None] * (self.lmax + 1)))
 
     def with_storage(self, dtype: npt.DTypeLike) -> NearFieldRadialLUT:
         """Prepare values and derivatives on the same grid in the requested precision."""
@@ -106,36 +98,6 @@ class NearFieldRadialLUT:
         z1 = self.h[l][idx + 1]
         d0 = self.dxxz[l][idx]
         d1 = self.dxxz[l][idx + 1]
-        z = (1 - t) * z0 + t * z1
-        d = (1 - t) * d0 + t * d1
-        return z, d
-
-    def interp_cupy(self, l: int, r) -> tuple[Any, Any]:
-        """Linearly interpolate precomputed radial kernels on device.
-
-        The LUT tables are built once on CPU because they are setup-only data.
-        When a CuPy near-field path is active we upload them lazily and keep the
-        device copies resident on the LUT object so repeated batches do not
-        bounce radial tables through host memory.
-        """
-        cupy, _ = import_cupy()
-        if self._ri_gpu is None:
-            object.__setattr__(self, "_ri_gpu", cupy.asarray(self.ri, dtype=cupy.float64))
-        h_gpu = list(self._h_gpu)
-        dxxz_gpu = list(self._dxxz_gpu)
-        if h_gpu[l] is None:
-            h_gpu[l] = cupy.asarray(self.h[l])
-            dxxz_gpu[l] = cupy.asarray(self.dxxz[l])
-            object.__setattr__(self, "_h_gpu", tuple(h_gpu))
-            object.__setattr__(self, "_dxxz_gpu", tuple(dxxz_gpu))
-
-        r_arr = cupy.asarray(r, dtype=cupy.float64)
-        idx = cupy.clip((r_arr / self.dr).astype(cupy.int64), 0, len(self.ri) - 2)
-        t = (r_arr - self._ri_gpu[idx]) / self.dr
-        z0 = h_gpu[l][idx]
-        z1 = h_gpu[l][idx + 1]
-        d0 = dxxz_gpu[l][idx]
-        d1 = dxxz_gpu[l][idx + 1]
         z = (1 - t) * z0 + t * z1
         d = (1 - t) * d0 + t * d1
         return z, d

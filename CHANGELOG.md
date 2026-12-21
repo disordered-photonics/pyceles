@@ -81,6 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Periodic Ewald reciprocal shell floors and coefficients preserve unit
   covariance at large and small length scales.
 
+### Removed
+- Removed `NearFieldRadialLUT.interp_cupy()`. Host interpolation remains
+  available through `interp()`. CuPy near-field kernels interpolate directly.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
