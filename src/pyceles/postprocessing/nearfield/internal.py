@@ -39,7 +39,7 @@ from pyceles.core.tmatrix import (
     sphere_internal_ratios,
 )
 
-from .classification import InternalPointClassification
+from .classification import InternalPointClassification, _sphere_point_pairs
 
 
 def _layered_radial_factors(
@@ -224,31 +224,7 @@ def _radial_internal_point_pairs(
             local_by_entry[entry_ids[pair_mask]].astype(np.int64, copy=False),
         )
 
-    from scipy.spatial import cKDTree
-
-    tree = cKDTree(positions)
-    candidate_lists = tree.query_ball_point(
-        field_points,
-        r=float(np.max(radii)),
-        return_sorted=True,
-    )
-    point_chunks: list[np.ndarray] = []
-    sphere_chunks: list[np.ndarray] = []
-    for point_index, candidates_raw in enumerate(candidate_lists):
-        candidates = np.asarray(candidates_raw, dtype=np.int64)
-        if candidates.size == 0:
-            continue
-        delta = field_points[point_index] - positions[candidates]
-        distance_squared = np.einsum("ij,ij->i", delta, delta)
-        candidates = candidates[distance_squared < radii[candidates] ** 2]
-        if candidates.size == 0:
-            continue
-        point_chunks.append(np.full(candidates.size, point_index, dtype=np.int64))
-        sphere_chunks.append(candidates)
-    if not point_chunks:
-        empty = np.zeros((0,), dtype=np.int64)
-        return empty, empty.copy()
-    return np.concatenate(point_chunks), np.concatenate(sphere_chunks)
+    return _sphere_point_pairs(field_points, positions, radii)
 
 
 def _sphere_internal_material_tables(

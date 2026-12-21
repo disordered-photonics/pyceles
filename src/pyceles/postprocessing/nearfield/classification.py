@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import chain
 
 import numpy as np
 
@@ -125,6 +126,83 @@ def _active_particle_mask(part: ParticleCollection, *, n_medium: complex) -> np.
     return active_archetypes[part.archetype_indices.astype(np.int64, copy=False)]
 
 
+def _sphere_point_pairs(
+    points: np.ndarray, centers: np.ndarray, radii: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strict interior pairs in sphere order, with increasing point indices per sphere."""
+    from scipy.spatial import cKDTree
+
+    if not len(points) or not len(centers):
+        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
+    # Query the smaller set to avoid a Python result list per unvisited
+    # particle for sparse probes. Dense maps can use each sphere's own radius.
+    sparse = len(points) < len(centers)
+    if sparse:
+        hits = cKDTree(centers).query_ball_point(points, radii.max(), return_sorted=False)
+    else:
+        hits = cKDTree(points).query_ball_point(centers, radii, return_sorted=True)
+    counts = np.fromiter(map(len, hits), dtype=np.intp, count=len(hits))
+    owners = np.repeat(np.arange(len(hits)), counts)
+    rows = np.fromiter(chain.from_iterable(hits), dtype=np.intp, count=len(owners))
+    if sparse:
+        rows, owners = owners, rows
+    # query_ball_point includes the boundary. Match the physical strict test.
+    delta = points[rows] - centers[owners]
+    keep = np.einsum("ij,ij->i", delta, delta) < radii[owners] ** 2
+    rows, owners = rows[keep], owners[keep]
+    if sparse:
+        order = np.argsort(owners, kind="stable")
+        return rows[order], owners[order]
+    return rows, owners
+
+
+def _physical_hits(
+    points: np.ndarray, particles: ParticleCollection, active: np.ndarray, shifts: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Filter bounding-sphere hits by the physical shape in its own cell."""
+    centers = particles.positions[active]
+    radii = particles.circumscribing_radii[active]
+    if len(shifts) == 1:
+        rows, local = _sphere_point_pairs(points, centers, radii)
+        owners = active[local]
+        offsets = np.broadcast_to(shifts, (len(rows), 3))
+    else:
+        # Cull entire images outside the query bounds before building the tree.
+        lo, hi = points.min(axis=0), points.max(axis=0)
+        visible = np.empty((len(active), len(shifts)), dtype=bool)
+        for j, shift in enumerate(shifts):
+            image = centers + shift
+            visible[:, j] = np.all(
+                (image + radii[:, None] >= lo) & (image - radii[:, None] <= hi), axis=1
+            )
+        local, image_ids = np.nonzero(visible)
+        rows, hits = _sphere_point_pairs(points, centers[local] + shifts[image_ids], radii[local])
+        owners = active[local[hits]]
+        offsets = shifts[image_ids[hits]]
+    spheroids = np.array([isinstance(p, Spheroid) for p in particles.archetypes], dtype=bool)
+    if np.any(spheroids):
+        # Images of a particle are consecutive, so one shape test covers all of them.
+        ids, starts, counts = np.unique(owners, return_index=True, return_counts=True)
+        keep = np.ones(len(rows), dtype=bool)
+        for group in np.flatnonzero(spheroids[particles.archetype_indices[ids]]):
+            batch = slice(starts[group], starts[group] + counts[group])
+            keep[batch] = particle_contains_points(
+                particles[int(ids[group])], points[rows[batch]] - offsets[batch]
+            )
+        return rows[keep], owners[keep], offsets[keep]
+    return rows, owners, offsets
+
+
+def _classification_from_pairs(
+    n_particles: int, n_points: int, rows: np.ndarray, owners: np.ndarray
+) -> InternalPointClassification:
+    """Build compact ownership from particle-sorted pairs."""
+    active, counts = np.unique(owners, return_counts=True)
+    inside = np.zeros(n_points, dtype=bool)
+    inside[rows] = True
+    return InternalPointClassification(n_particles, inside, active, np.r_[0, counts.cumsum()], rows)
+
+
 def classify_internal_points(
     field_points: np.ndarray,
     particles: Sequence[Particle],
@@ -133,59 +211,11 @@ def classify_internal_points(
 ) -> InternalPointClassification:
     """Classify near-field points against physical particle interiors."""
     pts = np.asarray(field_points, dtype=float).reshape(-1, 3)
-    n_points = pts.shape[0]
-    inside_any = np.zeros((n_points,), dtype=bool)
     part = ParticleCollection.from_particles(particles)
     _supported_particle_archetypes(part)
-
-    if not len(part) or not n_points:
-        return InternalPointClassification.from_active_points(
-            n_particles=len(part),
-            inside_any=inside_any,
-            entries=(),
-        )
-
-    active_particles = _active_particle_mask(part, n_medium=n_medium)
-
-    from scipy.spatial import cKDTree
-
-    tree = cKDTree(part.positions)
-    candidate_lists = tree.query_ball_point(
-        pts,
-        r=float(np.max(part.circumscribing_radii)),
-        return_sorted=True,
-    )
-    points_by_particle: dict[int, list[int]] = {}
-    archetype_ids = part.archetype_indices.astype(np.int64, copy=False)
-    for point_index, candidates_raw in enumerate(candidate_lists):
-        candidates = np.asarray(candidates_raw, dtype=np.int64)
-        if candidates.size == 0:
-            continue
-        candidates = candidates[active_particles[candidates]]
-        if candidates.size == 0:
-            continue
-        delta = pts[point_index] - part.positions[candidates]
-        distance_squared = np.einsum("ij,ij->i", delta, delta)
-        radii = part.circumscribing_radii[candidates]
-        candidates = candidates[distance_squared < radii * radii]
-        for particle_index in candidates:
-            index = int(particle_index)
-            archetype = part.archetypes[int(archetype_ids[index])]
-            if isinstance(archetype, Spheroid) and not bool(
-                particle_contains_points(part[index], pts[point_index])[0]
-            ):
-                continue
-            points_by_particle.setdefault(index, []).append(point_index)
-            inside_any[point_index] = True
-
-    return InternalPointClassification.from_active_points(
-        n_particles=len(part),
-        inside_any=inside_any,
-        entries=tuple(
-            (particle_index, np.asarray(indices, dtype=np.intp))
-            for particle_index, indices in sorted(points_by_particle.items())
-        ),
-    )
+    active = np.flatnonzero(_active_particle_mask(part, n_medium=n_medium))
+    rows, owners, _ = _physical_hits(pts, part, active, np.zeros((1, 3)))
+    return _classification_from_pairs(len(part), len(pts), rows, owners)
 
 
 def _wrap_points_to_nearest_rectangular_image(
@@ -321,76 +351,19 @@ def _classify_periodic_internal_points_tree(
     if x_extent >= 1.5 * ax or y_extent >= 1.5 * ay:
         return None
 
-    centers: list[np.ndarray] = []
-    owners: list[np.ndarray] = []
-    shifts: list[np.ndarray] = []
-    for ix in (-1, 0, 1):
-        for iy in (-1, 0, 1):
-            shift = np.asarray([ix * float(lattice_ax), iy * float(lattice_ay), 0.0])
-            centers.append(active_pos + shift[None, :])
-            owners.append(active_indices)
-            shifts.append(np.broadcast_to(shift, (active_indices.size, 3)).copy())
-    image_centers = np.concatenate(centers, axis=0)
-    image_owners = np.concatenate(owners, axis=0)
-    image_shifts = np.concatenate(shifts, axis=0)
-
-    from scipy.spatial import cKDTree
-
-    candidates = cKDTree(image_centers).query_ball_point(
-        pts,
-        r=max_radius,
-        return_sorted=True,
-        workers=-1,
-    )
-    wrapped_points = np.asarray(pts, dtype=float).copy()
-    bloch_phase = np.ones((n_points,), dtype=np.complex128)
-    points_by_particle: dict[int, list[int]] = {}
-    kpar = np.asarray(k_parallel, dtype=float).reshape(2)
-    radius_squared = np.square(radii)
-    archetype_ids = particles.archetype_indices.astype(np.int64, copy=False)
-
-    for point_index, candidate_indices in enumerate(candidates):
-        selected_image: int | None = None
-        selected_particle = n_particles
-        for image_index_raw in candidate_indices:
-            image_index = int(image_index_raw)
-            particle_index = int(image_owners[image_index])
-            delta = pts[point_index] - image_centers[image_index]
-            if float(delta @ delta) >= float(radius_squared[particle_index]):
-                continue
-            archetype = particles.archetypes[int(archetype_ids[particle_index])]
-            if isinstance(archetype, Spheroid):
-                wrapped_candidate = pts[point_index] - image_shifts[image_index]
-                if not bool(
-                    particle_contains_points(
-                        particles[particle_index],
-                        wrapped_candidate[None, :],
-                    )[0]
-                ):
-                    continue
-            if particle_index < selected_particle:
-                selected_particle = particle_index
-                selected_image = image_index
-        if selected_image is None:
-            continue
-        inside_any[point_index] = True
-        points_by_particle.setdefault(selected_particle, []).append(point_index)
-        shift = image_shifts[selected_image]
-        wrapped_points[point_index] = pts[point_index] - shift
-        bloch_phase[point_index] = np.exp(1j * (kpar[0] * shift[0] + kpar[1] * shift[1]))
-
-    return (
-        InternalPointClassification.from_active_points(
-            n_particles=n_particles,
-            inside_any=inside_any,
-            entries=tuple(
-                (particle_index, np.asarray(point_indices, dtype=np.intp))
-                for particle_index, point_indices in sorted(points_by_particle.items())
-            ),
-        ),
-        wrapped_points,
-        bloch_phase,
-    )
+    shifts = np.array([[x, y, 0.0] for x in (-ax, 0.0, ax) for y in (-ay, 0.0, ay)])
+    rows, owners, offsets = _physical_hits(pts, particles, active_indices, shifts)
+    # The first hit belongs to the lowest particle index, as in the
+    # nearest-image reference. Restore point order across different images.
+    rows, first = np.unique(rows, return_index=True)
+    owners, offsets = owners[first], offsets[first]
+    wrapped_points = pts.copy()
+    wrapped_points[rows] -= offsets
+    bloch_phase = np.ones(n_points, dtype=np.complex128)
+    bloch_phase[rows] = np.exp(1j * (offsets[:, :2] @ np.asarray(k_parallel, float).reshape(2)))
+    order = np.argsort(owners, kind="stable")
+    classification = _classification_from_pairs(n_particles, n_points, rows[order], owners[order])
+    return classification, wrapped_points, bloch_phase
 
 
 def classify_periodic_internal_points(
