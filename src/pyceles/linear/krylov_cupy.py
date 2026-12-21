@@ -414,26 +414,41 @@ def _block_basis_projection(
     return coefficients
 
 
-def _subtract_block_basis_projection(
-    w: Any,
-    v_blocks: Any,
-    coefficients: Any,
-    *,
-    cupy: Any,
-) -> None:
-    """Apply ``w -= V @ coefficients`` without packing the full basis."""
+@cache
+def _block_basis_update_kernel() -> Any:
+    from pyceles._optional import import_cupy
 
-    basis = cupy.asarray(v_blocks)
-    n_blocks, _, p = (int(value) for value in basis.shape)
-    coeff_blocks = cupy.asarray(coefficients, dtype=basis.dtype).reshape(n_blocks, p, p)
-    correction = cupy.einsum("knp,kpq->nq", basis, coeff_blocks, optimize=True)
-    cupy.subtract(w, correction, out=w)
+    cupy, _ = import_cupy()
+    return cupy.ElementwiseKernel(
+        "T x, raw W weights, raw T basis, int64 p, int64 blocks",
+        "T y",
+        """
+        long long coord[3] = {0, i / p, 0};
+        long long weight[2] = {0, i % p};
+        W sum(0, 0);
+        for (; coord[0] < blocks; ++coord[0]) {
+            for (coord[2] = 0; coord[2] < p; ++coord[2], ++weight[0]) {
+                const W value(basis[coord]);
+                const W coeff = weights[weight];
+                // Form each complex product before adding it to the running sum.
+                sum += value * coeff;
+            }
+        }
+        y = T(W(x) + sum);
+        """,
+        "pyceles_block_basis_update",
+    )
 
 
-def _pack_block_basis(v_blocks: Any, *, cupy: Any, dtype: np.dtype) -> Any:
-    """Pack block basis tensor `(nb, n, p)` into matrix `(n, nb*p)`."""
-    v = cupy.asarray(v_blocks, dtype=dtype)
-    return v.transpose(1, 0, 2).reshape(int(v.shape[1]), int(v.shape[0] * v.shape[2]))
+def _block_basis_update(x: Any, weights: Any, basis: Any) -> Any:
+    """Apply (blocks, n, p) basis rows to (blocks*p, p) weights without packing.
+
+    Each thread owns one output entry. Keep products and the addition to x
+    in the coefficient precision until the final store to operator precision.
+    """
+    return _block_basis_update_kernel()(
+        x, weights, basis, np.int64(x.shape[1]), np.int64(len(basis))
+    )
 
 
 def _apply_block_op(
@@ -1835,8 +1850,6 @@ def block_gmres_cupy_native(
     rhs_target_abs = np.maximum(float(atol), float(rtol) * b_norms_np)
     breakdown_tol_f = float(breakdown_tol)
     eps = float(np.finfo(op_dtype.char).eps)
-    ptol_max_factor = 1.0
-    ptol = target_abs_block
     precond_hist: list[float] = []
     true_hist: list[float] = []
     per_rhs_true_hist: list[np.ndarray] = []
@@ -1903,38 +1916,37 @@ def block_gmres_cupy_native(
         H = cupy.zeros(((cycle_steps + 1) * p, cycle_steps * p), dtype=acc_dtype)
         G = cupy.zeros(((cycle_steps + 1) * p, p), dtype=acc_dtype)
         G[:p, :] = r0
+        del q0, r0, z0
         k_used = 0
         cycle_breakdown = False
-        cycle_presid = float("nan")
         y_last = None
         y_last_k_used = -1
         cycle_converged = False
         inner_proxy_interval = 1 if (record_preconditioned_history or callback is not None) else 4
 
         for col in range(cycle_steps):
-            # Projection is performed in place. Own the action result so a
-            # legitimate operator that returns an input view cannot mutate
-            # the accumulated basis during orthogonalization.
-            w = cupy.asarray(_apply_minv(_apply(V[col])), dtype=op_dtype).copy()
+            # The update writes a fresh block even if the action aliases V.
+            w = cupy.asarray(_apply_minv(_apply(V[col])), dtype=op_dtype)
             v_prev = V[: col + 1]
             cs = slice(col * p, (col + 1) * p)
             h_block = _block_basis_projection(v_prev, w, cupy=cupy, accum_dtype=acc_dtype)
             H[: (col + 1) * p, cs] = h_block
-            _subtract_block_basis_projection(w, v_prev, h_block, cupy=cupy)
+            w = _block_basis_update(w, -h_block, v_prev)
             if reorthogonalize:
                 h_block2 = _block_basis_projection(v_prev, w, cupy=cupy, accum_dtype=acc_dtype)
                 H[: (col + 1) * p, cs] = H[: (col + 1) * p, cs] + h_block2
-                _subtract_block_basis_projection(w, v_prev, h_block2, cupy=cupy)
+                w = _block_basis_update(w, -h_block2, v_prev)
             # Deleting V at restart is insufficient while this view is live.
             del v_prev
 
             q_next, r_next = cupy.linalg.qr(cupy.asarray(w, dtype=acc_dtype), mode="reduced")
+            del w
             if float(cupy.linalg.norm(r_next)) <= max(breakdown_tol_f, eps):
+                del q_next, r_next
                 cycle_breakdown = True
                 k_used = col + 1
                 y_last = None
                 iterations += 1
-                cycle_presid = 0.0
                 if record_preconditioned_history:
                     precond_hist.append(0.0)
                 if callback is not None:
@@ -1950,6 +1962,7 @@ def block_gmres_cupy_native(
             H[(col + 1) * p : (col + 2) * p, col * p : (col + 1) * p] = cupy.asarray(
                 r_next, dtype=acc_dtype
             )
+            del q_next, r_next
 
             k_used = col + 1
             iterations += 1
@@ -1969,7 +1982,6 @@ def block_gmres_cupy_native(
                 proj = g_curr - h_curr @ y_last
                 pr_abs = float(cupy.linalg.norm(proj))
                 pr_rel = pr_abs / b_norm_frob if b_norm_frob > 0 else pr_abs
-                cycle_presid = pr_abs
                 if record_preconditioned_history:
                     precond_hist.append(pr_rel)
                 if callback is not None:
@@ -1984,12 +1996,7 @@ def block_gmres_cupy_native(
                 # per-RHS true-residual gate only when the block proxy is at or
                 # below the requested target.
                 if pr_abs <= target_abs_block:
-                    v_trial = _pack_block_basis(V[:k_used], cupy=cupy, dtype=op_dtype)
-                    y_trial = cupy.asarray(y_last[: k_used * p, :], dtype=op_dtype)
-                    x_trial = x_mat + v_trial @ y_trial
-                    # The packed basis can be as large as V. It is no longer
-                    # needed when the physical-residual operator starts.
-                    del v_trial, y_trial
+                    x_trial = _block_basis_update(x_mat, y_last[: k_used * p], V[:k_used])
                     (
                         block_trial_abs,
                         block_trial_rel,
@@ -2042,13 +2049,10 @@ def block_gmres_cupy_native(
             y_last = cupy.asarray(y_curr, dtype=acc_dtype)
             y_last_k_used = k_used
 
-        v_used = _pack_block_basis(V[:k_used], cupy=cupy, dtype=op_dtype)
-        y_used = cupy.asarray(y_last[: k_used * p, :], dtype=op_dtype)
-        dx = v_used @ y_used
-        x_mat = x_mat + dx
+        x_mat = _block_basis_update(x_mat, y_last[: k_used * p], V[:k_used])
         # Release cycle-local Krylov storage before the residual matvec and
         # before a subsequent cycle allocates another block basis.
-        del V, H, G, v_used, y_used, y_last, q0, r0, z0, dx
+        del V, H, G, y_last
 
         (
             block_residual_norm,
@@ -2076,13 +2080,6 @@ def block_gmres_cupy_native(
             info = iterations if iterations > 0 else maxiter_total
             converged_reason = "breakdown"
             break
-        if np.isfinite(cycle_presid):
-            if cycle_presid <= ptol:
-                ptol_max_factor = max(eps, 0.25 * ptol_max_factor)
-            else:
-                ptol_max_factor = min(1.0, 1.5 * ptol_max_factor)
-            if block_residual_norm > 0:
-                ptol = cycle_presid * min(ptol_max_factor, target_abs_block / block_residual_norm)
         if iterations >= maxiter_total:
             info = iterations
             converged_reason = "maxiter_reached"

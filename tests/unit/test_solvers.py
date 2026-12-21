@@ -122,6 +122,15 @@ def _numpy_krylov_reduction_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(krylov_cupy, "_norms_block", norms_block)
     device_basis_dots = krylov_cupy._basis_dots
     device_update = krylov_cupy._basis_update
+    device_block_update = krylov_cupy._block_basis_update
+
+    def block_update(x, weights, basis):
+        if isinstance(basis, np.ndarray):
+            packed = basis.transpose(1, 0, 2).reshape(len(x), len(weights))
+            return (x + packed @ weights).astype(x.dtype)
+        return device_block_update(x, weights, basis)
+
+    monkeypatch.setattr(krylov_cupy, "_block_basis_update", block_update)
 
     def basis_dots(rows, vector, *, accum_dtype):
         if isinstance(rows, np.ndarray):

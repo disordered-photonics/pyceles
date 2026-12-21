@@ -10,6 +10,7 @@ from pyceles.linear.krylov_cupy import (
     _basis_dots,
     _basis_update,
     _block_basis_projection,
+    _block_basis_update,
     _dot,
     _norm,
     _norms_block,
@@ -137,6 +138,48 @@ def test_block_projection_packs_into_owned_accumulation_workspace(
     np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=tolerance, atol=tolerance)
     np.testing.assert_array_equal(cupy.asnumpy(basis), basis_host[:, ::2, :])
     np.testing.assert_array_equal(cupy.asnumpy(values), values_host[::2, :])
+
+    updated = _block_basis_update(values, -actual, basis)
+    reference = values_host[::2] - packed.astype(accum_dtype) @ cupy.asnumpy(actual)
+    np.testing.assert_allclose(
+        cupy.asnumpy(updated), reference.astype(input_dtype), rtol=tolerance, atol=tolerance
+    )
+    np.testing.assert_array_equal(cupy.asnumpy(values), values_host[::2])
+
+
+def test_block_update_rounds_after_cancellation(cupy_runtime):
+    cupy, _ = cupy_runtime
+    basis = cupy.ones((2, 5, 2), dtype=cupy.complex64)
+    weights = cupy.zeros((4, 2), dtype=cupy.complex128)
+    weights[0, 0] = 1 + 2.0**-30
+    weights[3, 1] = 1 - 2.0**-30
+    actual = _block_basis_update(-basis[0], weights, basis)
+    assert actual.dtype == cupy.complex64
+    np.testing.assert_array_equal(cupy.asnumpy(actual), np.tile([2.0**-30, -(2.0**-30)], (5, 1)))
+
+
+@pytest.mark.parametrize(
+    "input_dtype,accum_dtype,exponent",
+    [
+        (np.complex64, np.complex64, 26),
+        (np.complex64, np.complex128, 55),
+        (np.complex128, np.complex128, 55),
+    ],
+)
+def test_block_update_preserves_sum_through_complex_product_cancellation(
+    cupy_runtime, input_dtype, accum_dtype, exponent
+):
+    cupy, _ = cupy_runtime
+    large = float(2**exponent)
+    # The second product is purely imaginary or purely real. Its two large
+    # cancelling components must not erase the first product's unit component.
+    basis = cupy.asarray(np.tile([1, 1 + 1j], (1, 5, 1)), dtype=input_dtype)
+    weights = cupy.asarray([[1, 1j], [large + 1j * large, large - 1j * large]], dtype=accum_dtype)
+    x = cupy.zeros((5, 2), dtype=input_dtype)
+    actual = _block_basis_update(x, weights, basis)
+    expected = np.tile([1 + 2j * large, 2 * large + 1j], (5, 1)).astype(input_dtype)
+    assert actual.dtype == input_dtype
+    np.testing.assert_array_equal(cupy.asnumpy(actual), expected)
 
 
 @pytest.mark.parametrize("input_dtype", (np.complex64, np.complex128))

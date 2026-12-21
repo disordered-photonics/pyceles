@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Native CuPy block GMRES retains accumulation precision through projection
+  subtraction and solution updates without packing a second block basis.
 - Gaussian SVWF projection now uses the full polar grid's trapezoidal weights
   on nonuniform grids and at the propagation hemisphere boundary.
 - Native CuPy LGMRES initializes right-preconditioned Arnoldi from the
