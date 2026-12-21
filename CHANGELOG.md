@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- General plane-wave and finite-plane projections batch particle phases,
+  mode contributions and finite-plane rotations to reduce peak memory.
 - Normal-incidence Gaussian SVWF projection shares Bessel integrals across
   signed orders and polarizations and bounds particle workspace by batching.
 - CuPy scattered near-field evaluation contracts signed SVWF orders before

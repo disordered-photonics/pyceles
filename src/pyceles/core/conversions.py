@@ -138,6 +138,36 @@ def transformation_coefficients(
     )
 
 
+# Soft target for the particle-dependent phase and mode work arrays.
+_PROJECTION_WORKSPACE_BYTES = 2 * 1024**2
+
+
+def _accumulate_spectrum_row(
+    out: np.ndarray,
+    positions: np.ndarray,
+    vectors: np.ndarray,
+    coefficients: np.ndarray,
+    azimuth_weight: np.ndarray,
+) -> None:
+    """Accumulate one azimuth, weighting the caller-owned coefficient row in place.
+
+    The particle tile does not partition the radial quadrature.
+    """
+    coefficients *= azimuth_weight[:, None]
+    # Allow for two complex phase arrays and the mode contribution.
+    row_bytes = 16 * (2 * len(vectors) + out.shape[1])
+    batch = max(1, _PROJECTION_WORKSPACE_BYTES // max(1, row_bytes))
+    for start in range(0, len(positions), batch):
+        rows = slice(start, start + batch)
+        phase = 1j * (positions[rows] @ vectors.T)
+        np.exp(phase, out=phase)
+        # A single active polar node (e.g. a Bessel ring) is an outer product.
+        if len(vectors) == 1:
+            out[rows] += phase * coefficients[:, 0]
+        else:
+            out[rows] += phase @ coefficients.T
+
+
 def pwp_to_svwf_regular(
     positions: np.ndarray,
     lmax: int,
@@ -172,33 +202,23 @@ def pwp_to_svwf_regular(
     wb = trapezoidal_weights(beta) * np.sin(beta)
 
     aI = np.zeros((Ns, Nm), dtype=ctype)
-    for ia, _alpha_a in enumerate(alpha):
+    for ia in range(len(alpha)):
         if wa[ia] == 0.0:
             continue
         gte_row = gte[ia, :]
         gtm_row = gtm[ia, :]
-        active_beta = np.flatnonzero((gte_row != 0) | (gtm_row != 0))
-        if active_beta.size == 0:
+        active = (wb != 0) & ((gte_row != 0) | (gtm_row != 0))
+        if not np.any(active):
             continue
 
-        phase = np.exp(
-            1j
-            * (
-                pos[:, 0][:, None] * kx[ia, active_beta][None, :]
-                + pos[:, 1][:, None] * ky[ia, active_beta][None, :]
-                + pos[:, 2][:, None] * kz[ia, active_beta][None, :]
-            )
-        )
+        vectors = np.column_stack((kx[ia, active], ky[ia, active], kz[ia, active]))
+        mode_beta = (
+            gte_row[active] * Bdag_pol1[:, active] + gtm_row[active] * Bdag_pol2[:, active]
+        ) * wb[active]
+        _accumulate_spectrum_row(aI, pos, vectors, mode_beta, azimuth[ia].conj() * wa[ia])
 
-        g1 = gte_row[active_beta][None, :] * Bdag_pol1[:, active_beta]
-        g2 = gtm_row[active_beta][None, :] * Bdag_pol2[:, active_beta]
-        mode_beta = (g1 + g2) * wb[active_beta][None, :]
-
-        weight_row = azimuth[ia].conj() * wa[ia]
-        contrib = phase @ mode_beta.T
-        aI += contrib * weight_row[None, :]
-
-    return np.asarray(4.0 * aI, dtype=ctype)
+    aI *= 4.0
+    return aI
 
 
 def fourier_plane_to_svwf_regular(
@@ -232,14 +252,22 @@ def fourier_plane_to_svwf_regular(
     out = np.zeros((len(pos), len(bte)), dtype=np.complex128)
     for ia, alpha in enumerate(spectrum.alpha):
         active = (weights[ia] != 0) & ((spectrum.coeff_te[ia] != 0) | (gtm[ia] != 0))
-        phase = np.exp(1j * (pos @ vectors[ia, active].T))
+        if not np.any(active):
+            continue
         coefficients = (
             bte[:, active] * spectrum.coeff_te[ia, active] + btm[:, active] * gtm[ia, active]
         ) * weights[ia, active]
-        out += (phase @ coefficients.T) * np.exp(-1j * orders * alpha)
+        _accumulate_spectrum_row(
+            out, pos, vectors[ia, active], coefficients, np.exp(-1j * orders * alpha)
+        )
     if (polar_angle, azimuthal_angle) != (0.0, 0.0):
-        out = out @ svwf_rotation_matrix(lmax, 0.0, -polar_angle, -azimuthal_angle)
-    return np.asarray(4 * out, dtype=np.dtype(dtype))
+        rotation = svwf_rotation_matrix(lmax, 0.0, -polar_angle, -azimuthal_angle)
+        batch = max(1, _PROJECTION_WORKSPACE_BYTES // max(1, out.strides[0]))
+        for start in range(0, len(out), batch):
+            rows = slice(start, start + batch)
+            out[rows] = out[rows] @ rotation
+    out *= 4
+    return np.asarray(out, dtype=np.dtype(dtype))
 
 
 def angular_spectrum_to_svwf_regular(

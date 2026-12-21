@@ -2,8 +2,12 @@ import numpy as np
 import pytest
 from _source_contract_helper import assert_source_compliance
 
+from pyceles.core.conversions import fourier_plane_to_svwf_regular, transformation_coefficients
 from pyceles.core.fourier_plane import FourierPlaneSpectrum
+from pyceles.core.indexing import iter_modes, n_modes
 from pyceles.core.sources import FinitePlaneSource, FinitePlaneSpectrumSource
+from pyceles.core.spherical import spherical_functions_trigon
+from pyceles.core.svwf_rotation import svwf_rotation_matrix
 
 
 def test_plane_source_owns_its_boundary():
@@ -50,6 +54,38 @@ def test_plane_measure_spans_full_period_on_open_closed_and_nonuniform_grids(alp
     np.testing.assert_allclose(
         np.sum(vectors * spectrum.electric_vectors(), axis=-1), 0, atol=3e-16
     )
+
+
+def test_batched_plane_projection_with_evanescent_waves_and_rotation(monkeypatch):
+    alpha = np.arange(6) * np.pi / 3
+    q = np.array([0.0, 0.6, 1.2, 1.7])
+    te = np.exp(1j * alpha[:, None] * q)
+    te[1] = 0
+    spectrum = FourierPlaneSpectrum(alpha, q, 1.0, te, 0.3j * te)
+    positions = np.random.default_rng(42).normal(size=(7, 3))
+
+    def project():
+        return fourier_plane_to_svwf_regular(
+            positions, 3, spectrum=spectrum, polar_angle=0.4, azimuthal_angle=0.3
+        )
+
+    # Direct quadrature over both spectral axes, with no row contraction,
+    # active-node filtering or particle tiling. Use the analytic complex-angle
+    # transform (not a conjugated outgoing transform) for evanescent modes.
+    pi, tau = spherical_functions_trigon(spectrum.kz / spectrum.k, q / spectrum.k, 3, xp=np)
+    phase = np.exp(1j * np.einsum("pc,abc->pab", positions, spectrum.wavevectors()))
+    gtm = spectrum.coeff_tm * spectrum.k / spectrum.kz
+    local = np.empty((len(positions), n_modes(3)), dtype=np.complex128)
+    for mode, degree, order, idx in iter_modes(3):
+        bte = transformation_coefficients(pi, tau, mode, degree, order, 1, dagger=True)
+        btm = transformation_coefficients(pi, tau, mode, degree, order, 2, dagger=True)
+        density = (spectrum.coeff_te * bte + gtm * btm) * spectrum.weights
+        density *= np.exp(-1j * order * alpha[:, None])
+        local[:, idx] = 4 * np.sum(phase * density, axis=(1, 2))
+    expected = local @ svwf_rotation_matrix(3, 0.0, -0.4, -0.3)
+    np.testing.assert_allclose(project(), expected, rtol=2e-13, atol=2e-13)
+    monkeypatch.setattr("pyceles.core.conversions._PROJECTION_WORKSPACE_BYTES", 1200)
+    np.testing.assert_allclose(project(), expected, rtol=2e-13, atol=2e-13)
 
 
 def test_plane_boundary_rejects_underdetermined_grazing_mode():
