@@ -86,8 +86,9 @@ class CuPyMLFMMHostCachePolicy:
 
     ``host_cache_retention`` retains a full upload payload, only its summary,
     or neither. ``leaf_chunk_leaves`` limits one occupancy-grouped kernel
-    launch. ``streamed_far_chunk_bytes_budget`` bounds directional chunks;
-    otherwise source/frontier budgets share guarded device headroom.
+    launch. ``streamed_far_chunk_bytes_budget`` bounds source directional
+    chunks and any per-apply outgoing leaf reservation; otherwise source and
+    frontier budgets share guarded device headroom.
     Enable ``collect_stream_stats`` only when profiling traversal work.
     """
 
@@ -2902,9 +2903,31 @@ def _build_outgoing_subset_streamed(
     if level_idx == leaf_level and cached_leaves is not None:
         # Cached rows are in global leaf order. Only irregular requests
         # materialize a gather, charged to the ordinary source chunk.
-        if isinstance(filter_ids, range):
-            return cached_leaves[filter_ids.start : filter_ids.stop]
-        return cached_leaves[filter_ids]
+        contiguous = isinstance(filter_ids, range)
+        rows = (
+            cached_leaves[filter_ids.start : filter_ids.stop]
+            if contiguous
+            else cached_leaves[filter_ids]
+        )
+        if stream_stats is not None:
+            _record_stream_size(
+                stream_stats, level_idx=level_idx, key="leaf_cache_hit_boxes", size=n_boxes_sel
+            )
+            _record_stream_size(
+                stream_stats,
+                level_idx=level_idx,
+                key=f"leaf_cache_hit_boxes_{build_reason}",
+                size=n_boxes_sel,
+            )
+            if not contiguous:
+                _record_stream_size(
+                    stream_stats,
+                    level_idx=level_idx,
+                    key="leaf_cache_gather_boxes",
+                    size=n_boxes_sel,
+                )
+                _record_stream_pool_peak(cupy, stream_stats)
+        return rows
     level = levels[int(level_idx)]
     _record_stream_size(
         stream_stats, level_idx=level_idx, key="outgoing_build_boxes", size=n_boxes_sel
@@ -3083,9 +3106,8 @@ def _build_outgoing_subset_streamed(
         n_destination_rows=level.n_boxes,
     )
     child_matches_by_shift = child_matches_by_group[0]
-    # Keep chunks aligned to this call's compact unique-id order. Global chunk
-    # ranges fight the frontier-local source subsets used by streamed far apply,
-    # so only reintroduce them if the traversal itself becomes source-centric.
+    # Keep chunks aligned to this call's compact unique-id order. Global
+    # ranges can expand frontier-local subsets and rebuild unrelated subtrees.
     for child_chunk_idx, child_chunk_ids in enumerate(
         _iter_id_chunks(child_ids_unique, chunk_size=int(child_box_cap))
     ):
@@ -3983,7 +4005,12 @@ def _device_array_nbytes(arr: Any) -> int:
 
 @dataclass(frozen=True)
 class _StreamedFarMemoryPlan:
-    """Resolved transient-memory plan for one streamed sampled action."""
+    """Resolved transient-memory plan for one streamed sampled action.
+
+    ``source_outgoing_bytes_budget`` is the remaining streaming budget after
+    reserving ``leaf_outgoing_bytes``. Both count towards the transient plan.
+    The reservation is not persistent prepared or reusable solver storage.
+    """
 
     device_limit_bytes: int
     active_used_bytes_before_far: int
@@ -4243,6 +4270,35 @@ def _resolve_streamed_far_memory_plan(
     return snapshot, plan
 
 
+def _reserve_leaf_outgoing_cache(
+    plan: _StreamedFarMemoryPlan, *, hierarchy: CuPyMLFMMSampledData, nrhs: int
+) -> _StreamedFarMemoryPlan:
+    """Reserve a complete forward leaf level within the resolved source budget."""
+    if hierarchy.leaf_level <= hierarchy.hf_start_level:
+        return plan
+    leaf = hierarchy.levels[hierarchy.leaf_level]
+    payload = int(leaf.n_boxes) * _level_group_bytes_per_box(level=leaf, nrhs=nrhs)
+    remaining = plan.source_outgoing_bytes_budget - payload
+    stack = sum(
+        _level_chunk_bytes_per_box(level=level, nrhs=nrhs) for level in hierarchy.levels.values()
+    )
+    # The remaining budget must cover both the two-array allowance for M2L
+    # and the minimum recursive stack. The reservation can shrink chunk caps.
+    if not payload or remaining < max(2 * payload, stack):
+        return plan
+    largest = _largest_streamed_directional_allocation_bytes(
+        hierarchy, nrhs=nrhs, source_outgoing_bytes_budget=remaining
+    )
+    if payload + largest > plan.guaranteed_fresh_allocation_bytes:
+        return plan
+    return replace(
+        plan,
+        leaf_outgoing_bytes=payload,
+        source_outgoing_bytes_budget=remaining,
+        largest_single_allocation_bytes=max(payload, largest),
+    )
+
+
 def _resolve_sampled_stream_plan(
     cupy: Any,
     *,
@@ -4286,27 +4342,8 @@ def _resolve_sampled_stream_plan(
         full_level_live_bytes=int(full_level_live_bytes),
         full_level_incoming_bytes=int(full_level_incoming_bytes),
     )
-    # Full forward actions revisit leaves during upward transfers and M2L.
-    # Reserve one copy only when the source budget can hold a complete
-    # three-array M2L working set and the recursive stack still fits.
-    if reuse_leaves and not adjoint and hierarchy.leaf_level > hierarchy.hf_start_level:
-        payload = int(leaf.n_boxes) * _level_group_bytes_per_box(level=leaf, nrhs=n_rhs)
-        remaining = plan.source_outgoing_bytes_budget - payload
-        stack = sum(
-            _level_chunk_bytes_per_box(level=level, nrhs=n_rhs)
-            for level in hierarchy.levels.values()
-        )
-        if payload and remaining >= max(2 * payload, stack):
-            largest = _largest_streamed_directional_allocation_bytes(
-                hierarchy, nrhs=n_rhs, source_outgoing_bytes_budget=remaining
-            )
-            if payload + largest <= plan.guaranteed_fresh_allocation_bytes:
-                plan = replace(
-                    plan,
-                    leaf_outgoing_bytes=payload,
-                    source_outgoing_bytes_budget=remaining,
-                    largest_single_allocation_bytes=max(payload, largest),
-                )
+    if reuse_leaves and not adjoint:
+        plan = _reserve_leaf_outgoing_cache(plan, hierarchy=hierarchy, nrhs=n_rhs)
     frontier_box_cap = min(
         int(hf_start_level.n_boxes),
         (

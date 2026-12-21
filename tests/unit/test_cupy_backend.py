@@ -985,7 +985,10 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
     assert largest_stream_allocation > 0
     assert guaranteed_fresh_allocation >= largest_stream_allocation
     assert fragmentation_guard >= 0
-    assert chunk_bytes_budget + frontier_bytes_budget <= transient_budget
+    assert (
+        chunk_bytes_budget + frontier_bytes_budget + memory_plan["leaf_outgoing_bytes"]
+        <= transient_budget
+    )
     assert pool_used_before_plan + transient_budget + unmodeled_temp_reserve <= device_limit
     if collect_stream_stats:
         stats = streaming.get("last_apply_stats")

@@ -531,24 +531,30 @@ def test_leaf_reuse_is_budgeted_and_scoped_to_one_forward_action(
         payload + plan.source_outgoing_bytes_budget + plan.frontier_bytes_budget
         <= plan.stream_transient_budget_bytes
     )
-    # Change values in place without changing the address or rotating the
-    # real and imaginary products in the directional contractions.
-    x *= -2
+    # Exact power-of-two scales change each RHS without moving the input
+    # or rotating real and imaginary products in the directional contractions.
+    scales = cp.asarray([-2, 0.5], dtype=x.dtype)
+    x *= scales
     updated = operator.apply(x)
-    cp.testing.assert_allclose(updated, -2 * y, rtol=2e-11, atol=2e-11)
+    cp.testing.assert_allclose(updated, y * scales, rtol=2e-11, atol=2e-11)
     assert emissions == [leaf.n_boxes, leaf.n_boxes]
-    operator.apply_adjoint(x)
+    probe = cp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    reverse = operator.apply_adjoint(probe)
+    lhs = cp.sum(updated.conj() * probe, axis=0)
+    rhs = cp.sum(x.conj() * reverse, axis=0)
+    scale = cp.linalg.norm(updated, axis=0) * cp.linalg.norm(probe, axis=0)
+    assert bool(cp.all(cp.abs(lhs - rhs) <= 2e-11 * scale))
     assert operator._last_stream_memory_plan is not None
     assert operator._last_stream_memory_plan.leaf_outgoing_bytes == 0
 
-    # A fragmented pool must fall back even with a generous total budget.
-    resolve = runtime._resolve_streamed_far_memory_plan
+    # Disable only reuse, keeping the allocator policy and source budget.
+    resolve = runtime._resolve_sampled_stream_plan
 
-    def fragmented(*args, **kwargs):
-        snapshot, plan = resolve(*args, **kwargs)
-        return snapshot, replace(plan, guaranteed_fresh_allocation_bytes=payload)
+    def without_reuse(*args, **kwargs):
+        kwargs["reuse_leaves"] = False
+        return resolve(*args, **kwargs)
 
-    monkeypatch.setattr(runtime, "_resolve_streamed_far_memory_plan", fragmented)
+    monkeypatch.setattr(runtime, "_resolve_sampled_stream_plan", without_reuse)
     cp.testing.assert_allclose(operator.apply(x), updated, rtol=2e-11, atol=2e-11)
     assert operator._last_stream_memory_plan is not None
     assert operator._last_stream_memory_plan.leaf_outgoing_bytes == 0

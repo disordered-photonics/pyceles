@@ -643,6 +643,100 @@ def test_paired_leaf_kernels_reject_odd_mode_width(receive: bool) -> None:
             mlfmm_leaf_cupy.emit_particle_directions(states, target_rows=rows, out=fields, **kwargs)
 
 
+@pytest.mark.parametrize("nrhs", [1, 3])
+@pytest.mark.parametrize("case", ["fit", "source", "fresh", "single", "stack"])
+def test_leaf_cache_reservation_respects_budget_boundaries(nrhs: int, case: str) -> None:
+    from types import SimpleNamespace
+
+    row_bytes = 8 * 2 * np.dtype(np.complex128).itemsize * nrhs
+    payload = 64 * row_bytes
+    # With a remaining budget of two leaf arrays, the ordinary three-array
+    # chunk model admits 42 of the 64 leaf rows, not a full leaf chunk.
+    largest = 42 * row_bytes
+    source = 3 * payload - int(case == "source")
+    fresh = payload + largest - int(case == "fresh")
+    leaf: Any = SimpleNamespace(
+        n_boxes=64,
+        grid=runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=2),
+        transfer_scratch_directions=0,
+    )
+    # In the stack case one parent row costs 42 leaf rows. Its single
+    # allocation still fits, but the stack requires 3 * (42 + 1) > 128.
+    parent: Any = SimpleNamespace(
+        n_boxes=8,
+        grid=runtime.DirectionalGridShape(order=1, n_alpha=168 if case == "stack" else 4, n_beta=2),
+        transfer_scratch_directions=0,
+    )
+    hierarchy: Any = SimpleNamespace(
+        leaf_level=3,
+        hf_start_level=3 if case == "single" else 2,
+        levels={3: leaf} if case == "single" else {2: parent, 3: leaf},
+    )
+    plan = runtime._StreamedFarMemoryPlan(
+        device_limit_bytes=8 * payload,
+        active_used_bytes_before_far=payload,
+        stream_transient_budget_bytes=4 * payload,
+        frontier_bytes_budget=payload,
+        source_outgoing_bytes_budget=source,
+        unmodeled_temp_reserve_bytes=3 * payload,
+        pool_limit_bytes=8 * payload,
+        pool_limit_applied=False,
+        source_outgoing_budget_clipped=False,
+        largest_single_allocation_bytes=payload,
+        guaranteed_fresh_allocation_bytes=fresh,
+    )
+    resolved = runtime._reserve_leaf_outgoing_cache(plan, hierarchy=hierarchy, nrhs=nrhs)
+    if case != "fit":
+        assert resolved is plan
+        return
+    assert resolved.leaf_outgoing_bytes == payload
+    assert resolved.source_outgoing_bytes_budget + resolved.leaf_outgoing_bytes == source
+    assert resolved.frontier_bytes_budget == plan.frontier_bytes_budget
+    assert resolved.largest_single_allocation_bytes == payload
+    assert resolved.guaranteed_fresh_allocation_bytes == fresh
+
+
+def test_leaf_cache_diagnostics_distinguish_views_and_gathers(monkeypatch) -> None:
+    cached = np.arange(36, dtype=np.complex128).reshape(6, 2, 3, 1)
+    stats: dict[str, object] = {}
+    peaks: list[bool] = []
+    monkeypatch.setattr(runtime, "_record_stream_pool_peak", lambda *_: peaks.append(True))
+    kwargs: dict[str, Any] = dict(
+        levels={},
+        transfer_by_parent={},
+        leaf_groups=(),
+        leaf_boundary=None,
+        leaf_chunk_leaves=None,
+        cached_leaves=cached,
+        streamed_far_chunk_bytes_budget=0,
+        outgoing_bytes_in_flight=0,
+        level_idx=3,
+        leaf_level=3,
+        x_states=None,
+        nrhs=1,
+        cupy=np,
+        stream_stats=stats,
+    )
+    view = runtime._build_outgoing_subset_streamed(
+        box_ids_sorted=range(1, 4), build_reason="parent_transfer", **kwargs
+    )
+    gathered = runtime._build_outgoing_subset_streamed(
+        box_ids_sorted=np.array([0, 5]), build_reason="same_level_far", **kwargs
+    )
+    assert np.shares_memory(view, cached)
+    assert not np.shares_memory(gathered, cached)
+    np.testing.assert_array_equal(view, cached[1:4])
+    np.testing.assert_array_equal(gathered, cached[[0, 5]])
+    sizes: Any = stats["work_sizes_by_level"]
+    level = sizes["3"]
+    assert level["leaf_cache_hit_boxes"]["sum"] == 5
+    assert level["leaf_cache_hit_boxes_parent_transfer"]["sum"] == 3
+    assert level["leaf_cache_hit_boxes_same_level_far"]["sum"] == 2
+    assert level["leaf_cache_gather_boxes"]["sum"] == 2
+    assert "outgoing_build_boxes" not in level
+    assert peaks == [True]
+
+
 @pytest.mark.parametrize("kind", ["phase", "phase_keys", "factor"])
 def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> None:
     from types import SimpleNamespace
