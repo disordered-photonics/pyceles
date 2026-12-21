@@ -328,6 +328,45 @@ def test_batched_layered_internal_field_matches_numpy(
     np.testing.assert_allclose(h_gpu, h_ref, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("accum_dtype", [np.complex64, np.complex128])
+def test_layered_field_at_center_and_interfaces(monkeypatch, accum_dtype):
+    from pyceles.postprocessing.nearfield import internal
+
+    monkeypatch.setattr(internal, "_cupy_svwf_pair_batch_size", lambda **kwargs: 4)
+    particles = [
+        LayeredSphere(
+            position=(0, 0, 0),
+            layer_radii=(30.0, 60.0, 100.0),
+            layer_refractive_indices=(1.7 + 0.05j, 1.35 + 0.02j, 1.5 + 0.01j),
+        )
+    ]
+    points = np.zeros((9, 3))
+    points[1:4, 0] = 30 + np.array([-1e-6, 0, 1e-6])
+    points[4:7, 2] = 60 + np.array([-1e-6, 0, 1e-6])
+    points[7] = [41, -21, 60]
+    points[8] = [0, 0, 100]
+    rng = np.random.default_rng(42)
+    coeffs = rng.normal(size=(1, n_modes(5))) + 1j * rng.normal(size=(1, n_modes(5)))
+    k = 2 * np.pi / 550
+    reference = compute_internal_field(points, coeffs, k, 5, particles=particles, backend="numpy")
+    with np.errstate(divide="raise", invalid="raise", over="raise"):
+        e, h, mask = compute_internal_field(
+            points,
+            coeffs,
+            k,
+            5,
+            particles=particles,
+            backend="cupy",
+            compute_dtype=np.complex64,
+            accum_dtype=accum_dtype,
+        )
+    np.testing.assert_array_equal(mask, reference[2])
+    assert not mask[-1]
+    for field, expected in zip((e, h), reference[:2], strict=True):
+        assert field.dtype == accum_dtype
+        np.testing.assert_allclose(field, expected, rtol=5e-5, atol=5e-6)
+
+
 def test_mixed_sphere_layered_internal_field_matches_numpy() -> None:
     """Ensure sphere and layered archetypes compose under CuPy dispatch."""
     particles = [

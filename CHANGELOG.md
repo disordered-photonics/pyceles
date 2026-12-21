@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- Layered sphere interiors share the fused CuPy angular contraction with
+  homogeneous spheres. Material-weighted radial factors are combined in
+  double precision before storage, and batching accounts for the fused layout.
 - CuPy block GMRES projects narrow contiguous blocks with a fused reduction,
   retaining accumulation precision without packing the active basis.
 - Finite and periodic near-field classification batch containment tests

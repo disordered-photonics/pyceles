@@ -157,7 +157,7 @@ def _scattered_field_raw_kernel(
             if (radial_i0 >= n_r - 1) {{ radial_i0 = n_r - 2; radial_frac = (REAL)1; }}
             const {kr_type} kr = {kr_expression};
 
-            {svwf_contraction_source(lmax, regular=False)}
+            {svwf_contraction_source(lmax, basis="outgoing")}
         }}
 
         sex[tid] = ex; sey[tid] = ey; sez[tid] = ez;

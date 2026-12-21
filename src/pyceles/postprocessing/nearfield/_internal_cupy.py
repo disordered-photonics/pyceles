@@ -1,4 +1,4 @@
-"""Pair-owned regular SVWF contraction for homogeneous sphere interiors."""
+"""Pair-owned SVWF contraction for homogeneous and layered sphere interiors."""
 
 from functools import cache
 from typing import Any
@@ -13,7 +13,7 @@ from ._svwf_cupy import svwf_contraction_source
 
 
 @cache
-def _regular_kernel(lmax: int, compute: str, accum: str) -> Any:
+def _interior_kernel(lmax: int, compute: str, accum: str, layered: bool) -> Any:
     cp, _ = import_cupy()
     real = "float" if compute == "complex64" else "double"
     wide = "float" if accum == "complex64" else "double"
@@ -37,13 +37,13 @@ def _regular_kernel(lmax: int, compute: str, accum: str) -> Any:
         const REAL etx = ct * cos_phi, ety = ct * sin_phi, etz = -st;
         const REAL epx = -sin_phi, epy = cos_phi;
         ex = ey = ez = hx = hy = hz = ACC_COMPLEX(0, 0);
-        {svwf_contraction_source(lmax, regular=True)}
+        {svwf_contraction_source(lmax, basis="layered" if layered else "regular")}
         const ACC_COMPLEX factor(material.imag(), -material.real());
         hx *= factor;
         hy *= factor;
         hz *= factor;
         """,
-        f"pyceles_regular_field_l{lmax}_{compute}_{accum}",
+        f"pyceles_interior_field_l{lmax}_{compute}_{accum}_{int(layered)}",
     )
 
 
@@ -62,7 +62,6 @@ def homogeneous_pair_fields(
     accum_dtype: np.dtype,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pack only visited spheres and evaluate one regular expansion per pair."""
-    cp, _ = import_cupy()
     compute_dtype = coeffs.dtype
     ids, first, inverse = np.unique(spheres, return_index=True, return_inverse=True)
     # Material ratios depend on degree, not on signed order or query point.
@@ -77,17 +76,35 @@ def homogeneous_pair_fields(
     for row, factors in enumerate(iter_regular_radial_factors(lmax, kr, dtype=compute_dtype)):
         samples[row] = factors
 
-    kernel = _regular_kernel(lmax, compute_dtype.name, accum_dtype.name)
+    return interior_pair_fields(
+        displacement, radii, indices, inverse, scaled, samples[None], accum_dtype
+    )
+
+
+def interior_pair_fields(
+    displacement: np.ndarray,
+    radii: np.ndarray,
+    indices: np.ndarray,
+    inverse: np.ndarray,
+    coeffs: np.ndarray,
+    samples: np.ndarray,
+    accum_dtype: np.dtype,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Contract one shared or two polarization-specific (degree, factor, pair) tables."""
+    cp, _ = import_cupy()
+    families, lmax, _, pairs = samples.shape
+    compute_dtype = coeffs.dtype
+    kernel = _interior_kernel(lmax, compute_dtype.name, accum_dtype.name, families == 2)
     # Six contiguous component rows are kernel outputs. Avoid allocating a
     # second full device field array just to stack them before the host copy.
-    fields = cp.empty((6, len(kr)), dtype=accum_dtype)
+    fields = cp.empty((6, pairs), dtype=accum_dtype)
     kernel(
         *cp.asarray(displacement.T, dtype=cp.float64),
         cp.asarray(radii, dtype=cp.float64),
         cp.asarray(inverse, dtype=cp.int32),
-        np.int64(len(ids)),
-        np.int64(len(kr)),
-        cp.asarray(scaled.reshape(len(ids), -1).T, order="C"),
+        np.int64(len(coeffs)),
+        np.int64(pairs),
+        cp.asarray(coeffs.reshape(len(coeffs), 2 * n_scalar(lmax)).T, order="C"),
         cp.asarray(samples),
         cp.asarray(indices, dtype=compute_dtype),
         *fields,

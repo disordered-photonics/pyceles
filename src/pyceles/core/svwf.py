@@ -14,7 +14,7 @@ from pyceles._arrays import expose_read_only_view
 from pyceles._cupy_memory import cupy_allocator_snapshot
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, import_cupy, is_cupy_array
-from pyceles.core.indexing import index_vswf
+from pyceles.core.indexing import index_vswf, n_modes
 from pyceles.core.radial import sph_hankel1_with_derivative
 from pyceles.core.spherical import spherical_functions_trigon
 
@@ -209,6 +209,7 @@ def _svwf_cupy_workspace_bytes_per_pair(
     *,
     lmax: int,
     compute_dtype: np.dtype,
+    interior_accum_dtype: np.dtype | None = None,
 ) -> int:
     """Conservatively estimate CuPy allocator footprint per radial pair."""
     lmax_i = max(1, int(lmax))
@@ -218,9 +219,17 @@ def _svwf_cupy_workspace_bytes_per_pair(
     ).itemsize
     complex_itemsize = complex_dtype.itemsize
 
+    if interior_accum_dtype is not None:
+        # Fused sphere interiors need at most two radial triples per degree,
+        # a material index and one distinct source per pair. Reserve a second
+        # coefficient payload for packing scratch and allocator reuse.
+        inputs = (6 * lmax_i + 1 + 2 * n_modes(lmax_i)) * complex_itemsize
+        geometry = 4 * np.dtype(np.float64).itemsize + np.dtype(np.int32).itemsize
+        return inputs + geometry + 6 * np.dtype(interior_accum_dtype).itemsize
+
     # pi/tau/P grids plus geometry/angular scratch.
     angular_real_values = 4 * (lmax_i + 1) ** 2
-    # Cover the layered path (two radial bases), mode-tensor temporaries,
+    # Cover general mode-tensor temporaries,
     # einsum inputs/outputs, and CuPy pool retention across degrees. This is
     # intentionally a safe allocator-footprint estimate, not a live tensor
     # byte count.
@@ -239,12 +248,15 @@ def _svwf_pair_batch_size_for_workspace(
     lmax: int,
     compute_dtype: np.dtype,
     workspace_bytes: int,
+    interior_accum_dtype: np.dtype | None = None,
 ) -> int:
     """Resolve a nonzero radial-pair batch within one workspace budget."""
     total = max(1, int(total_pairs))
     fast_cap = min(total, _SVWF_PAIR_BATCH_SIZE)
     bytes_per_pair = _svwf_cupy_workspace_bytes_per_pair(
-        lmax=int(lmax), compute_dtype=np.dtype(compute_dtype)
+        lmax=int(lmax),
+        compute_dtype=np.dtype(compute_dtype),
+        interior_accum_dtype=interior_accum_dtype,
     )
     memory_cap = max(1, int(workspace_bytes) // max(1, int(bytes_per_pair)))
     return max(1, min(fast_cap, memory_cap))
@@ -256,6 +268,7 @@ def _cupy_svwf_pair_batch_size(
     total_pairs: int,
     lmax: int,
     compute_dtype: np.dtype,
+    interior_accum_dtype: np.dtype | None = None,
 ) -> int:
     """Choose a scalable CuPy pair batch from current guarded headroom.
 
@@ -279,6 +292,7 @@ def _cupy_svwf_pair_batch_size(
         lmax=int(lmax),
         compute_dtype=np.dtype(compute_dtype),
         workspace_bytes=int(workspace_bytes),
+        interior_accum_dtype=interior_accum_dtype,
     )
 
 

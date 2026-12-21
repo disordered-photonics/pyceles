@@ -7,7 +7,7 @@ import numpy as np
 import numpy.typing as npt
 from tqdm.auto import tqdm
 
-from pyceles._optional import asnumpy, import_cupy
+from pyceles._optional import import_cupy
 from pyceles.core.indexing import n_modes
 from pyceles.core.particles import (
     LayeredSphere,
@@ -20,7 +20,11 @@ from pyceles.core.particles import (
     particle_contains_points,
     particle_intrinsic_t_signature,
 )
-from pyceles.core.radial import passive_wavenumber, sph_hankel1_with_derivative
+from pyceles.core.radial import (
+    iter_hankel1_with_derivative,
+    passive_wavenumber,
+    sph_hankel1_with_derivative,
+)
 from pyceles.core.spherical import spherical_functions_trigon
 from pyceles.core.svwf import (
     _SVWF_PAIR_BATCH_SIZE,
@@ -320,7 +324,11 @@ def _homogeneous_sphere_batches(
 
         cupy, _ = import_cupy()
         batch_size = _cupy_svwf_pair_batch_size(
-            cupy=cupy, total_pairs=len(pair_points), lmax=lmax, compute_dtype=compute_dtype
+            cupy=cupy,
+            total_pairs=len(pair_points),
+            lmax=lmax,
+            compute_dtype=compute_dtype,
+            interior_accum_dtype=accum_dtype,
         )
     else:
         batch_size = _SVWF_PAIR_BATCH_SIZE
@@ -436,7 +444,6 @@ def _prepare_layered_radial_plan(
     lmax: int,
     k: complex,
     n_medium: complex,
-    compute_dtype: np.dtype,
 ) -> _LayeredRadialPlan:
     """Normalize active layered archetypes into compact flat radial tables."""
     active_archetypes = np.unique(np.asarray(pair_archetypes, dtype=np.int64))
@@ -466,10 +473,10 @@ def _prepare_layered_radial_plan(
         layer_radii_by_archetype[archetype_index] = layer_radii
         layer_offsets[active_index] = offset
         refractive_chunks.append(layer_indices)
-        m_regular_chunks.append(np.asarray(ratios[1]["A"], dtype=compute_dtype))
-        m_outgoing_chunks.append(np.asarray(ratios[1]["B"], dtype=compute_dtype))
-        n_regular_chunks.append(np.asarray(ratios[2]["A"], dtype=compute_dtype))
-        n_outgoing_chunks.append(np.asarray(ratios[2]["B"], dtype=compute_dtype))
+        m_regular_chunks.append(np.asarray(ratios[1]["A"], dtype=np.complex128))
+        m_outgoing_chunks.append(np.asarray(ratios[1]["B"], dtype=np.complex128))
+        n_regular_chunks.append(np.asarray(ratios[2]["A"], dtype=np.complex128))
+        n_outgoing_chunks.append(np.asarray(ratios[2]["B"], dtype=np.complex128))
         offset += int(layer_radii.size)
 
     return _LayeredRadialPlan(
@@ -511,7 +518,41 @@ def _layered_flat_layer_ids(
     return plan.layer_offsets[plan_positions] + local_layers
 
 
-def _compute_internal_field_layered_spheres_numpy_batched(
+def _layered_samples(
+    plan: _LayeredRadialPlan,
+    layers: np.ndarray,
+    kr: np.ndarray,
+    lmax: int,
+    dtype: np.dtype,
+) -> np.ndarray:
+    """Combine the two radial solutions in complex128 before packing M and N."""
+    samples = np.empty((2, lmax, 3, len(kr)), dtype=dtype)
+    # Only shells with nonzero outgoing coefficients need Hankel functions.
+    # In particular, never evaluate a singular outgoing wave at the centre.
+    active = np.any((plan.m_outgoing[:, 1:] != 0) | (plan.n_outgoing[:, 1:] != 0), axis=1)[layers]
+    argument = kr[active]
+    outgoing = iter_hankel1_with_derivative(lmax, argument)
+    hankel = np.zeros((3, len(kr)), dtype=np.complex128)
+    regular = iter_regular_radial_factors(lmax, kr, dtype=np.complex128)
+    for l, factors in enumerate(regular, 1):
+        bessel = np.asarray(factors)
+        if argument.size:
+            h, derivative = next(outgoing)
+            hankel[:, active] = (h, h / argument, derivative / argument)
+        for pol, (a, b) in enumerate(
+            (
+                (plan.m_regular, plan.m_outgoing),
+                (plan.n_regular, plan.n_outgoing),
+            )
+        ):
+            combined = a[layers, l] * bessel
+            if argument.size:
+                combined += b[layers, l] * hankel
+            samples[pol, l - 1] = combined
+    return samples
+
+
+def _layered_sphere_batches(
     field_points: np.ndarray,
     particles: ParticleCollection,
     coeffs: np.ndarray,
@@ -519,13 +560,14 @@ def _compute_internal_field_layered_spheres_numpy_batched(
     *,
     k: complex,
     lmax: int,
+    use_cupy: bool,
     classification: InternalPointClassification | None,
     n_medium: complex,
     show_progress: bool,
     compute_dtype: np.dtype,
     accum_dtype: np.dtype,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute layered-sphere internal fields with batched NumPy work."""
+    """Compute layered-sphere internal fields in bounded point-sphere batches."""
     real_dtype = np.dtype(np.float32 if compute_dtype == np.dtype(np.complex64) else np.float64)
     n_points = int(field_points.shape[0])
     selected = np.asarray(layered_indices, dtype=np.int64).reshape(-1)
@@ -553,22 +595,34 @@ def _compute_internal_field_layered_spheres_numpy_batched(
         lmax=lmax,
         k=k,
         n_medium=n_medium,
-        compute_dtype=compute_dtype,
     )
 
     coeffs_host = np.asarray(coeffs, dtype=compute_dtype)
     e = np.zeros((n_points, 3), dtype=accum_dtype)
     h = np.zeros_like(e)
     has_overlap = unique_pair_points.size != pair_points.size
-    mode_by_l = mode_indices_by_l(lmax)
+    if use_cupy:
+        from ._internal_cupy import interior_pair_fields
+
+        cupy, _ = import_cupy()
+        batch_size = _cupy_svwf_pair_batch_size(
+            cupy=cupy,
+            total_pairs=len(pair_points),
+            lmax=lmax,
+            compute_dtype=compute_dtype,
+            interior_accum_dtype=accum_dtype,
+        )
+    else:
+        batch_size = _SVWF_PAIR_BATCH_SIZE
+        mode_by_l = mode_indices_by_l(lmax)
     progress = (
         tqdm(total=pair_points.size, desc="Internal field (layered pairs)", unit="pair")
         if show_progress
         else None
     )
 
-    for start in range(0, pair_points.size, _SVWF_PAIR_BATCH_SIZE):
-        stop = min(pair_points.size, start + _SVWF_PAIR_BATCH_SIZE)
+    for start in range(0, pair_points.size, batch_size):
+        stop = min(pair_points.size, start + batch_size)
         point_batch = pair_points[start:stop]
         global_particle_batch = global_particles[start:stop]
         archetype_batch = pair_archetypes[start:stop]
@@ -577,73 +631,83 @@ def _compute_internal_field_layered_spheres_numpy_batched(
         flat_layer_ids = _layered_flat_layer_ids(archetype_batch, r, radial_plan)
         n_layer = radial_plan.refractive_indices[flat_layer_ids]
         kr = k * (n_layer / n_medium) * r
-        ct, st, phi, e_r, e_theta, e_phi = spherical_frame(
-            rvec_full,
-            r,
-            xp=np,
-            dtype=real_dtype,
-        )
-        pi_all, tau_all, p_all = spherical_functions_trigon(ct, st, lmax, xp=np, return_plm=True)
-        e_batch = np.zeros((stop - start, 3), dtype=accum_dtype)
-        h_batch = np.zeros_like(e_batch)
-        h_factor = np.asarray(-1j * n_layer, dtype=compute_dtype)
+        if use_cupy:
+            ids, inverse = np.unique(global_particle_batch, return_inverse=True)
+            samples = _layered_samples(radial_plan, flat_layer_ids, kr, lmax, compute_dtype)
+            e_batch, h_batch = interior_pair_fields(
+                rvec_full, r, n_layer, inverse, coeffs_host[ids], samples, accum_dtype
+            )
+            del samples
+        else:
+            ct, st, phi, e_r, e_theta, e_phi = spherical_frame(
+                rvec_full,
+                r,
+                xp=np,
+                dtype=real_dtype,
+            )
+            pi_all, tau_all, p_all = spherical_functions_trigon(
+                ct, st, lmax, xp=np, return_plm=True
+            )
+            e_batch = np.zeros((stop - start, 3), dtype=accum_dtype)
+            h_batch = np.zeros_like(e_batch)
+            h_factor = np.asarray(-1j * n_layer, dtype=compute_dtype)
 
-        for l in range(1, lmax + 1):
-            a_m = radial_plan.m_regular[flat_layer_ids, l]
-            b_m = radial_plan.m_outgoing[flat_layer_ids, l]
-            a_n = radial_plan.n_regular[flat_layer_ids, l]
-            b_n = radial_plan.n_outgoing[flat_layer_ids, l]
+            for l in range(1, lmax + 1):
+                a_m = radial_plan.m_regular[flat_layer_ids, l]
+                b_m = radial_plan.m_outgoing[flat_layer_ids, l]
+                a_n = radial_plan.n_regular[flat_layer_ids, l]
+                b_n = radial_plan.n_outgoing[flat_layer_ids, l]
 
-            (z_m, z_m_over_kr, dxxz_m_over_kr), (z_n, z_n_over_kr, dxxz_n_over_kr) = (
-                _layered_radial_factors(
-                    l,
-                    kr,
-                    a_m=a_m,
-                    b_m=b_m,
-                    a_n=a_n,
-                    b_n=b_n,
-                    dtype=compute_dtype,
+                (z_m, z_m_over_kr, dxxz_m_over_kr), (z_n, z_n_over_kr, dxxz_n_over_kr) = (
+                    _layered_radial_factors(
+                        l,
+                        kr,
+                        a_m=a_m,
+                        b_m=b_m,
+                        a_n=a_n,
+                        b_n=b_n,
+                        dtype=compute_dtype,
+                    )
                 )
-            )
-            m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
-            m_m, n_m = build_mode_tensors(
-                l=l,
-                m_vals=m_vals,
-                abs_m=abs_m,
-                phi=phi,
-                e_r=e_r,
-                e_theta=e_theta,
-                e_phi=e_phi,
-                pi_all=pi_all,
-                tau_all=tau_all,
-                p_all=p_all,
-                z_l=z_m,
-                z_over_kr=z_m_over_kr,
-                dxxz_over_kr=dxxz_m_over_kr,
-                compute_dtype=compute_dtype,
-            )
-            m_n, n_n = build_mode_tensors(
-                l=l,
-                m_vals=m_vals,
-                abs_m=abs_m,
-                phi=phi,
-                e_r=e_r,
-                e_theta=e_theta,
-                e_phi=e_phi,
-                pi_all=pi_all,
-                tau_all=tau_all,
-                p_all=p_all,
-                z_l=z_n,
-                z_over_kr=z_n_over_kr,
-                dxxz_over_kr=dxxz_n_over_kr,
-                compute_dtype=compute_dtype,
-            )
-            a_out = coeffs_host[global_particle_batch[:, None], n1_idx]
-            b_out = coeffs_host[global_particle_batch[:, None], n2_idx]
-            e_batch += np.einsum("bm,bmc->bc", a_out, m_m)
-            e_batch += np.einsum("bm,bmc->bc", b_out, n_n)
-            h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", a_out, n_m)
-            h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", b_out, m_n)
+                m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
+                m_m, n_m = build_mode_tensors(
+                    l=l,
+                    m_vals=m_vals,
+                    abs_m=abs_m,
+                    phi=phi,
+                    e_r=e_r,
+                    e_theta=e_theta,
+                    e_phi=e_phi,
+                    pi_all=pi_all,
+                    tau_all=tau_all,
+                    p_all=p_all,
+                    z_l=z_m,
+                    z_over_kr=z_m_over_kr,
+                    dxxz_over_kr=dxxz_m_over_kr,
+                    compute_dtype=compute_dtype,
+                )
+                m_n, n_n = build_mode_tensors(
+                    l=l,
+                    m_vals=m_vals,
+                    abs_m=abs_m,
+                    phi=phi,
+                    e_r=e_r,
+                    e_theta=e_theta,
+                    e_phi=e_phi,
+                    pi_all=pi_all,
+                    tau_all=tau_all,
+                    p_all=p_all,
+                    z_l=z_n,
+                    z_over_kr=z_n_over_kr,
+                    dxxz_over_kr=dxxz_n_over_kr,
+                    compute_dtype=compute_dtype,
+                )
+                a_out = coeffs_host[global_particle_batch[:, None], n1_idx]
+                b_out = coeffs_host[global_particle_batch[:, None], n2_idx]
+                e_batch += np.einsum("bm,bmc->bc", a_out, m_m)
+                e_batch += np.einsum("bm,bmc->bc", b_out, n_n)
+                h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", a_out, n_m)
+                h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", b_out, m_n)
 
         if has_overlap:
             np.add.at(e, point_batch, e_batch)
@@ -651,182 +715,6 @@ def _compute_internal_field_layered_spheres_numpy_batched(
         else:
             e[point_batch] = e_batch
             h[point_batch] = h_batch
-        if progress is not None:
-            progress.update(stop - start)
-
-    if progress is not None:
-        progress.close()
-    return e, h, inside
-
-
-def _compute_internal_field_layered_spheres_cupy(
-    field_points: np.ndarray,
-    particles: ParticleCollection,
-    coeffs: np.ndarray,
-    layered_indices: np.ndarray,
-    *,
-    k: complex,
-    lmax: int,
-    classification: InternalPointClassification | None,
-    n_medium: complex,
-    show_progress: bool,
-    compute_dtype: np.dtype,
-    accum_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute layered-sphere internal fields with batched CuPy contractions."""
-    cupy, _ = import_cupy()
-    compute_dtype_cp = (
-        cupy.complex64 if compute_dtype == np.dtype(np.complex64) else cupy.complex128
-    )
-    accum_dtype_cp = cupy.complex64 if accum_dtype == np.dtype(np.complex64) else cupy.complex128
-    real_dtype = np.dtype(np.float32 if compute_dtype == np.dtype(np.complex64) else np.float64)
-
-    n_points = int(field_points.shape[0])
-    selected = np.asarray(layered_indices, dtype=np.int64).reshape(-1)
-    positions = particles.positions[selected]
-    outer_radii = particles.circumscribing_radii[selected]
-    pair_points, pair_spheres = _radial_internal_point_pairs(
-        field_points,
-        positions,
-        outer_radii,
-        classification=classification,
-        particle_indices=selected,
-    )
-    inside = np.zeros((n_points,), dtype=bool)
-    if pair_points.size == 0:
-        empty = np.zeros((n_points, 3), dtype=accum_dtype)
-        return empty, empty.copy(), inside
-
-    unique_pair_points = np.unique(pair_points)
-    inside[unique_pair_points] = True
-    global_particles = selected[pair_spheres]
-    pair_archetypes = particles.archetype_indices[global_particles].astype(np.int64, copy=False)
-    radial_plan = _prepare_layered_radial_plan(
-        particles,
-        pair_archetypes,
-        lmax=lmax,
-        k=k,
-        n_medium=n_medium,
-        compute_dtype=compute_dtype,
-    )
-
-    coeffs_host = np.asarray(coeffs, dtype=compute_dtype)
-    e = np.zeros((n_points, 3), dtype=accum_dtype)
-    h = np.zeros_like(e)
-    has_overlap = unique_pair_points.size != pair_points.size
-    mode_by_l = mode_indices_by_l(lmax)
-    pair_batch_size = _cupy_svwf_pair_batch_size(
-        cupy=cupy,
-        total_pairs=int(pair_points.size),
-        lmax=lmax,
-        compute_dtype=compute_dtype,
-    )
-    progress = (
-        tqdm(total=pair_points.size, desc="Internal field (layered pairs)", unit="pair")
-        if show_progress
-        else None
-    )
-
-    for start in range(0, pair_points.size, pair_batch_size):
-        stop = min(pair_points.size, start + pair_batch_size)
-        point_batch = pair_points[start:stop]
-        global_particle_batch = global_particles[start:stop]
-        archetype_batch = pair_archetypes[start:stop]
-        rvec_full = field_points[point_batch] - particles.positions[global_particle_batch]
-        r_host = np.linalg.norm(rvec_full, axis=1)
-        flat_layer_ids = _layered_flat_layer_ids(archetype_batch, r_host, radial_plan)
-        n_layer_host = radial_plan.refractive_indices[flat_layer_ids]
-        kr_host = k * (n_layer_host / n_medium) * r_host
-        ct, st, phi, e_r, e_theta, e_phi = spherical_frame(
-            rvec_full,
-            r_host,
-            xp=cupy,
-            dtype=real_dtype,
-        )
-        pi_all, tau_all, p_all = spherical_functions_trigon(ct, st, lmax, xp=cupy, return_plm=True)
-        e_batch = cupy.zeros((stop - start, 3), dtype=accum_dtype_cp)
-        h_batch = cupy.zeros_like(e_batch)
-        n_layer = cupy.asarray(n_layer_host, dtype=compute_dtype_cp)
-        minus_i = cupy.asarray(-1j, dtype=compute_dtype_cp)
-        h_factor = minus_i * n_layer
-
-        for l in range(1, lmax + 1):
-            a_m_host = radial_plan.m_regular[flat_layer_ids, l]
-            b_m_host = radial_plan.m_outgoing[flat_layer_ids, l]
-            a_n_host = radial_plan.n_regular[flat_layer_ids, l]
-            b_n_host = radial_plan.n_outgoing[flat_layer_ids, l]
-
-            m_radial, n_radial = _layered_radial_factors(
-                l,
-                kr_host,
-                a_m=a_m_host,
-                b_m=b_m_host,
-                a_n=a_n_host,
-                b_n=b_n_host,
-                dtype=compute_dtype,
-            )
-            m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
-            m_m, n_m = build_mode_tensors(
-                l=l,
-                m_vals=m_vals,
-                abs_m=abs_m,
-                phi=phi,
-                e_r=e_r,
-                e_theta=e_theta,
-                e_phi=e_phi,
-                pi_all=pi_all,
-                tau_all=tau_all,
-                p_all=p_all,
-                z_l=cupy.asarray(m_radial[0]),
-                z_over_kr=cupy.asarray(m_radial[1]),
-                dxxz_over_kr=cupy.asarray(m_radial[2]),
-                compute_dtype=compute_dtype,
-            )
-            m_n, n_n = build_mode_tensors(
-                l=l,
-                m_vals=m_vals,
-                abs_m=abs_m,
-                phi=phi,
-                e_r=e_r,
-                e_theta=e_theta,
-                e_phi=e_phi,
-                pi_all=pi_all,
-                tau_all=tau_all,
-                p_all=p_all,
-                z_l=cupy.asarray(n_radial[0]),
-                z_over_kr=cupy.asarray(n_radial[1]),
-                dxxz_over_kr=cupy.asarray(n_radial[2]),
-                compute_dtype=compute_dtype,
-            )
-            m_m = m_m.astype(compute_dtype_cp, copy=False)
-            n_m = n_m.astype(compute_dtype_cp, copy=False)
-            m_n = m_n.astype(compute_dtype_cp, copy=False)
-            n_n = n_n.astype(compute_dtype_cp, copy=False)
-            a_out = cupy.asarray(
-                coeffs_host[global_particle_batch[:, None], n1_idx],
-                dtype=compute_dtype_cp,
-            )
-            b_out = cupy.asarray(
-                coeffs_host[global_particle_batch[:, None], n2_idx],
-                dtype=compute_dtype_cp,
-            )
-            e_batch += cupy.einsum("bm,bmc->bc", a_out, m_m).astype(accum_dtype_cp, copy=False)
-            e_batch += cupy.einsum("bm,bmc->bc", b_out, n_n).astype(accum_dtype_cp, copy=False)
-            h_batch += (h_factor[:, None] * cupy.einsum("bm,bmc->bc", a_out, n_m)).astype(
-                accum_dtype_cp, copy=False
-            )
-            h_batch += (h_factor[:, None] * cupy.einsum("bm,bmc->bc", b_out, m_n)).astype(
-                accum_dtype_cp, copy=False
-            )
-
-        e_batch_host = asnumpy(e_batch).astype(accum_dtype, copy=False)
-        h_batch_host = asnumpy(h_batch).astype(accum_dtype, copy=False)
-        if has_overlap:
-            np.add.at(e, point_batch, e_batch_host)
-            np.add.at(h, point_batch, h_batch_host)
-        else:
-            e[point_batch] = e_batch_host
-            h[point_batch] = h_batch_host
         if progress is not None:
             progress.update(stop - start)
 
@@ -1091,15 +979,12 @@ def _compute_internal_field_particles(
                 h[idx] += (-1j * n_s) * contract_modes(b_int, m_reg)
 
     if layered_idx.size:
-        if str(backend).lower() == "cupy":
-            layered_compute = _compute_internal_field_layered_spheres_cupy
-        else:
-            layered_compute = _compute_internal_field_layered_spheres_numpy_batched
-        e_layered, h_layered, inside_layered = layered_compute(
+        e_layered, h_layered, inside_layered = _layered_sphere_batches(
             pts,
             part,
             c,
             layered_idx,
+            use_cupy=str(backend).lower() == "cupy",
             k=k,
             lmax=lmax,
             classification=classification,

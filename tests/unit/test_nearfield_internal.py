@@ -146,7 +146,29 @@ def test_streamed_regular_factors_match_direct_scipy_derivative():
         assert derivative[0] == (2 / 3 if l == 1 else 0)
 
 
-def test_internal_cupy_pair_workspace_planner_scales_with_order_and_dtype() -> None:
+def test_fused_interior_budget_covers_distinct_sources_and_both_radial_triples():
+    single, double = np.dtype(np.complex64), np.dtype(np.complex128)
+    lmax = 10
+    inputs = (6 * lmax + 1 + n_modes(lmax)) * single.itemsize
+    geometry = 4 * np.dtype(np.float64).itemsize + np.dtype(np.int32).itemsize
+    mixed = _svwf_cupy_workspace_bytes_per_pair(
+        lmax=lmax, compute_dtype=single, interior_accum_dtype=double
+    )
+    assert inputs + geometry + 6 * double.itemsize <= mixed
+    assert mixed < _svwf_cupy_workspace_bytes_per_pair(lmax=lmax, compute_dtype=single)
+    assert (
+        _svwf_pair_batch_size_for_workspace(
+            total_pairs=100_000,
+            lmax=lmax,
+            compute_dtype=single,
+            interior_accum_dtype=double,
+            workspace_bytes=123 * mixed,
+        )
+        == 123
+    )
+
+
+def test_general_cupy_pair_workspace_planner_scales_with_order_and_dtype() -> None:
     low_order = _svwf_cupy_workspace_bytes_per_pair(lmax=2, compute_dtype=np.dtype(np.complex128))
     high_order_64 = _svwf_cupy_workspace_bytes_per_pair(
         lmax=20, compute_dtype=np.dtype(np.complex64)

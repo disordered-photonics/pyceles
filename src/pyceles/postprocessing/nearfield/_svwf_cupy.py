@@ -1,9 +1,13 @@
 """Shared CUDA source for regular and outgoing spherical vector waves."""
 
+from typing import Literal
+
 import numpy as np
 
 from pyceles.core.indexing import index_vswf
 from pyceles.core.spherical import _legendre_scalar_tables
+
+RadialBasis = Literal["outgoing", "regular", "layered"]
 
 
 def _real_literal(value: float) -> str:
@@ -72,7 +76,7 @@ def _angular_recurrence_source(lmax: int) -> str:
     return "\n                ".join(lines)
 
 
-def _mode_accumulation_source(lmax: int, regular: bool) -> str:
+def _mode_accumulation_source(lmax: int, basis: RadialBasis) -> str:
     """Contract signed orders, then apply radial factors once per degree."""
     degrees = []
     for l in range(1, lmax + 1):
@@ -80,7 +84,7 @@ def _mode_accumulation_source(lmax: int, regular: bool) -> str:
         b0 = index_vswf(l, 0, 2, lmax)
         idx = l * (lmax + 1)
         pref = _real_literal(1 / np.sqrt(2 * l * (l + 1)))
-        if regular:
+        if basis != "outgoing":
             # Regular factors already include the analytic limits at kr = 0.
             factors = f"""
                 const long long i = (long long){3 * (l - 1)} * n_pairs + pair;
@@ -103,6 +107,17 @@ def _mode_accumulation_source(lmax: int, regular: bool) -> str:
                 const ACC_COMPLEX d = (d_l / kr) * (ACC_REAL){pref};
                 const ACC_COMPLEX radial = (h_l / kr) * (ACC_REAL){pref} * (ACC_REAL){l * (l + 1)};
             """
+        # Only a layered sphere needs independent M and N radial triples.
+        if basis == "layered":
+            factors += f"""
+                const long long j = i + {3 * lmax}LL * n_pairs;
+                const ACC_COMPLEX h_n = ACC_COMPLEX(samples[j]) * (ACC_REAL){pref};
+                const ACC_COMPLEX radial_n = ACC_COMPLEX(samples[j + n_pairs]) *
+                    (ACC_REAL){pref} * (ACC_REAL){l * (l + 1)};
+                const ACC_COMPLEX d_n = ACC_COMPLEX(samples[j + 2 * n_pairs]) * (ACC_REAL){pref};
+            """
+        else:
+            factors += "const ACC_COMPLEX h_n = h, radial_n = radial, d_n = d;"
         degrees.append(f"""
             {{
                 const long long ia = (long long){a0} * n_sources + source_idx;
@@ -134,19 +149,19 @@ def _mode_accumulation_source(lmax: int, regular: bool) -> str:
                     bi += (b_plus - b_minus) * impi;
                 }}
                 {factors}
-                e_r += radial * bp;
-                e_theta += h * ai + d * bt;
-                e_phi += d * bi - h * at;
+                e_r += radial_n * bp;
+                e_theta += h * ai + d_n * bt;
+                e_phi += d_n * bi - h * at;
                 if (magnetic) {{
                     h_r += radial * ap;
-                    h_theta += h * bi + d * at;
-                    h_phi += d * ai - h * bt;
+                    h_theta += h_n * bi + d * at;
+                    h_phi += d * ai - h_n * bt;
                 }}
             }}""")
     return "".join(degrees)
 
 
-def svwf_contraction_source(lmax: int, *, regular: bool) -> str:
+def svwf_contraction_source(lmax: int, *, basis: RadialBasis) -> str:
     """Emit the signed-order contraction and one Cartesian rotation per pair."""
     return f"""
             {_angular_recurrence_source(int(lmax))}
@@ -160,7 +175,7 @@ def svwf_contraction_source(lmax: int, *, regular: bool) -> str:
             }}
             ACC_COMPLEX e_r(0, 0), e_theta(0, 0), e_phi(0, 0);
             ACC_COMPLEX h_r(0, 0), h_theta(0, 0), h_phi(0, 0);
-            {_mode_accumulation_source(lmax, regular)}
+            {_mode_accumulation_source(lmax, basis)}
 
             // All degrees of this source share a single spherical frame.
             ex += e_r * (ACC_REAL)erx + e_theta * (ACC_REAL)etx + e_phi * (ACC_REAL)epx;
