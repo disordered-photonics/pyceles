@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from scipy.special import spherical_jn
 
 from pyceles.core.indexing import index_vswf, n_modes
 from pyceles.core.particles import (
@@ -18,6 +19,7 @@ from pyceles.core.svwf import (
     _cupy_svwf_pair_batch_size,
     _svwf_cupy_workspace_bytes_per_pair,
     _svwf_pair_batch_size_for_workspace,
+    iter_regular_radial_factors,
     regular_radial_factors,
 )
 from pyceles.postprocessing.nearfield.classification import (
@@ -129,6 +131,19 @@ def test_regular_factors_are_normalized_before_single_precision_underflow(l, z):
     np.testing.assert_array_equal(jl, 0)
     np.testing.assert_allclose(jl_over_z, leading, rtol=2e-7, atol=0)
     np.testing.assert_allclose(derivative_over_z, (l + 1) * leading, rtol=2e-7, atol=0)
+
+
+def test_streamed_regular_factors_match_direct_scipy_derivative():
+    z = np.array([0, 1e-14j, 0.1, 2.4 + 0.6j, 10.1, 45 - 1j])
+    for l, (j, ratio, derivative) in enumerate(
+        iter_regular_radial_factors(12, z, dtype=np.complex128), 1
+    ):
+        np.testing.assert_array_equal(j, spherical_jn(l, z))
+        np.testing.assert_allclose(ratio[1:], j[1:] / z[1:], rtol=2e-15)
+        np.testing.assert_allclose(
+            derivative, ratio + spherical_jn(l, z, derivative=True), rtol=2e-12, atol=1e-15
+        )
+        assert derivative[0] == (2 / 3 if l == 1 else 0)
 
 
 def test_internal_cupy_pair_workspace_planner_scales_with_order_and_dtype() -> None:

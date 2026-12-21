@@ -118,18 +118,23 @@ def test_fused_scattered_near_field_matches_numpy(
     np.testing.assert_allclose(e_only, e_ref, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("lmax", [1, 2])
 @pytest.mark.parametrize(
-    ("compute_dtype", "rtol", "atol"),
+    ("lmax", "compute_dtype", "accum_dtype", "rtol", "atol"),
     [
-        (np.complex64, 5e-5, 5e-6),
-        (np.complex128, 2e-11, 2e-12),
+        (1, np.complex64, np.complex128, 5e-5, 5e-6),
+        (1, np.complex128, np.complex128, 2e-11, 2e-12),
+        (2, np.complex64, np.complex128, 5e-5, 5e-6),
+        (2, np.complex128, np.complex128, 2e-11, 2e-12),
+        (5, np.complex64, np.complex64, 5e-5, 5e-6),
+        (5, np.complex64, np.complex128, 5e-5, 5e-6),
+        (5, np.complex128, np.complex128, 2e-11, 2e-12),
     ],
 )
 @pytest.mark.parametrize("host", [1.0, 1.33 + 0.5j])
 def test_batched_sphere_internal_field_matches_numpy(
     lmax: int,
     compute_dtype: Any,
+    accum_dtype: Any,
     rtol: float,
     atol: float,
     host: complex,
@@ -166,7 +171,7 @@ def test_batched_sphere_internal_field_matches_numpy(
         n_medium=host,
         show_progress=False,
         compute_dtype=compute_dtype,
-        accum_dtype=np.complex128,
+        accum_dtype=accum_dtype,
     )
     e_gpu, h_gpu, inside_gpu = compute_internal_field(
         points,
@@ -178,9 +183,10 @@ def test_batched_sphere_internal_field_matches_numpy(
         n_medium=host,
         show_progress=False,
         compute_dtype=compute_dtype,
-        accum_dtype=np.complex128,
+        accum_dtype=accum_dtype,
     )
 
+    assert e_gpu.dtype == h_gpu.dtype == np.dtype(accum_dtype)
     np.testing.assert_array_equal(inside_gpu, inside_ref)
     np.testing.assert_allclose(e_gpu, e_ref, rtol=rtol, atol=atol)
     np.testing.assert_allclose(h_gpu, h_ref, rtol=rtol, atol=atol)

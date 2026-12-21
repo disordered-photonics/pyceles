@@ -142,15 +142,41 @@ def regular_radial_factors(
     No nonzero radial argument is replaced by a length-dependent floor.
     """
     argument = np.asarray(kr, dtype=np.complex128)
-    jl = np.asarray(spherical_jn(l, argument))
+    return _regular_factors_from_neighbors(
+        l, argument, spherical_jn(l, argument), spherical_jn(l + 1, argument), dtype
+    )
+
+
+def iter_regular_radial_factors(
+    lmax: int, kr: np.ndarray, *, dtype: npt.DTypeLike
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Stream regular factors for degrees 1 through lmax with one new sample per degree."""
+    argument = np.asarray(kr, dtype=np.complex128)
+    jl = spherical_jn(1, argument)
+    for l in range(1, lmax + 1):
+        following = spherical_jn(l + 1, argument)
+        yield _regular_factors_from_neighbors(l, argument, jl, following, dtype)
+        jl = following
+
+
+def _regular_factors_from_neighbors(
+    l: int, argument: np.ndarray, jl: np.ndarray, following: np.ndarray, dtype: npt.DTypeLike
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    jl = np.asarray(jl)
     jl_over_z = np.divide(
         jl,
         argument,
         out=np.full_like(jl, 1 / 3 if l == 1 else 0),
         where=argument != 0,
     )
-    derivative_over_z = jl_over_z + spherical_jn(l, argument, derivative=True)
-    return jl.astype(dtype), jl_over_z.astype(dtype), np.asarray(derivative_over_z, dtype=dtype)
+    # (z*j_l)'/z = (l+1)*j_l/z - j_{l+1}. The second term vanishes
+    # two powers faster at the origin, leaving the l=1 limit of 2/3.
+    derivative_over_z = (l + 1) * jl_over_z - following
+    return (
+        jl.astype(dtype, copy=False),
+        jl_over_z.astype(dtype, copy=False),
+        np.asarray(derivative_over_z, dtype=dtype),
+    )
 
 
 def spherical_frame(

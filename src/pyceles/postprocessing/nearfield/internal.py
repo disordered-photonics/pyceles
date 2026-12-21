@@ -27,6 +27,7 @@ from pyceles.core.svwf import (
     _cupy_svwf_pair_batch_size,
     build_mode_tensors,
     contract_modes,
+    iter_regular_radial_factors,
     mode_indices_by_l,
     regular_radial_factors,
     spherical_frame,
@@ -145,24 +146,7 @@ def _compute_internal_field_homogeneous_spheres(
             )
 
     n_medium_c = complex(n_medium)
-    if str(backend).lower() == "cupy":
-        return _compute_internal_field_homogeneous_spheres_cupy(
-            pts,
-            pos,
-            rad,
-            np.asarray(coeffs, dtype=compute_dtype),
-            k=k,
-            lmax=lmax,
-            n_particle=n_particle_arr,
-            classification=classification,
-            particle_indices=particle_indices,
-            n_medium=n_medium_c,
-            show_progress=show_progress,
-            compute_dtype=compute_dtype,
-            accum_dtype=accum_dtype,
-        )
-
-    return _compute_internal_field_homogeneous_spheres_numpy_batched(
+    return _homogeneous_sphere_batches(
         pts,
         pos,
         rad,
@@ -170,6 +154,7 @@ def _compute_internal_field_homogeneous_spheres(
         k=k,
         lmax=lmax,
         n_particle=n_particle_arr,
+        use_cupy=str(backend).lower() == "cupy",
         classification=classification,
         particle_indices=particle_indices,
         n_medium=n_medium_c,
@@ -302,7 +287,7 @@ def _sphere_internal_material_tables(
     return pair_groups, ratio_m, ratio_n, group_refractive_indices
 
 
-def _compute_internal_field_homogeneous_spheres_numpy_batched(
+def _homogeneous_sphere_batches(
     field_points: np.ndarray,
     positions: np.ndarray,
     radii: np.ndarray,
@@ -311,6 +296,7 @@ def _compute_internal_field_homogeneous_spheres_numpy_batched(
     k: complex,
     lmax: int,
     n_particle: np.ndarray,
+    use_cupy: bool,
     classification: InternalPointClassification | None,
     particle_indices: np.ndarray | None,
     n_medium: complex,
@@ -318,7 +304,7 @@ def _compute_internal_field_homogeneous_spheres_numpy_batched(
     compute_dtype: np.dtype,
     accum_dtype: np.dtype,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute homogeneous-sphere internal fields with batched NumPy work."""
+    """Compute homogeneous-sphere internal fields in bounded point-sphere batches."""
     real_dtype = np.dtype(np.float32 if compute_dtype == np.dtype(np.complex64) else np.float64)
     n_points = int(field_points.shape[0])
     pair_points, pair_spheres = _radial_internal_point_pairs(
@@ -353,15 +339,24 @@ def _compute_internal_field_homogeneous_spheres_numpy_batched(
     e = np.zeros((n_points, 3), dtype=accum_dtype)
     h = np.zeros_like(e)
     has_overlap = unique_pair_points.size != pair_points.size
-    mode_by_l = mode_indices_by_l(lmax)
+    if use_cupy:
+        from ._internal_cupy import homogeneous_pair_fields
+
+        cupy, _ = import_cupy()
+        batch_size = _cupy_svwf_pair_batch_size(
+            cupy=cupy, total_pairs=len(pair_points), lmax=lmax, compute_dtype=compute_dtype
+        )
+    else:
+        batch_size = _SVWF_PAIR_BATCH_SIZE
+        mode_by_l = mode_indices_by_l(lmax)
     progress = (
         tqdm(total=pair_points.size, desc="Internal field (sphere-point pairs)", unit="pair")
         if show_progress
         else None
     )
 
-    for start in range(0, pair_points.size, _SVWF_PAIR_BATCH_SIZE):
-        stop = min(pair_points.size, start + _SVWF_PAIR_BATCH_SIZE)
+    for start in range(0, pair_points.size, batch_size):
+        stop = min(pair_points.size, start + batch_size)
         point_batch = pair_points[start:stop]
         sphere_batch = pair_spheres[start:stop]
         group_batch = pair_groups[start:stop]
@@ -370,46 +365,65 @@ def _compute_internal_field_homogeneous_spheres_numpy_batched(
         r = np.linalg.norm(rvec_full, axis=1)
         k_group = k * (group_refractive_indices[group_batch] / n_medium)
         kr = k_group * r
-        ct, st, phi, e_r, e_theta, e_phi = spherical_frame(
-            rvec_full,
-            r,
-            xp=np,
-            dtype=real_dtype,
-        )
-        pi_all, tau_all, p_all = spherical_functions_trigon(ct, st, lmax, xp=np, return_plm=True)
-        e_batch = np.zeros((stop - start, 3), dtype=accum_dtype)
-        h_batch = np.zeros_like(e_batch)
-        h_factor = np.asarray(-1j * group_refractive_indices[group_batch], dtype=compute_dtype)
+        if use_cupy:
+            e_batch, h_batch = homogeneous_pair_fields(
+                rvec_full,
+                r,
+                kr,
+                lmax=lmax,
+                spheres=sphere_batch,
+                groups=group_batch,
+                indices=group_refractive_indices[group_batch],
+                coeffs=coeffs_host,
+                ratio_m=ratio_m_host,
+                ratio_n=ratio_n_host,
+                accum_dtype=accum_dtype,
+            )
+        else:
+            ct, st, phi, e_r, e_theta, e_phi = spherical_frame(
+                rvec_full,
+                r,
+                xp=np,
+                dtype=real_dtype,
+            )
+            pi_all, tau_all, p_all = spherical_functions_trigon(
+                ct, st, lmax, xp=np, return_plm=True
+            )
+            e_batch = np.zeros((stop - start, 3), dtype=accum_dtype)
+            h_batch = np.zeros_like(e_batch)
+            h_factor = np.asarray(-1j * group_refractive_indices[group_batch], dtype=compute_dtype)
 
-        for l in range(1, lmax + 1):
-            z_l, z_over_kr, dxxz_over_kr = regular_radial_factors(l, kr, dtype=compute_dtype)
-            m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
-            m_all, n_all = build_mode_tensors(
-                l=l,
-                m_vals=m_vals,
-                abs_m=abs_m,
-                phi=phi,
-                e_r=e_r,
-                e_theta=e_theta,
-                e_phi=e_phi,
-                pi_all=pi_all,
-                tau_all=tau_all,
-                p_all=p_all,
-                z_l=z_l,
-                z_over_kr=z_over_kr,
-                dxxz_over_kr=dxxz_over_kr,
-                compute_dtype=compute_dtype,
-            )
-            a_int = (
-                coeffs_host[sphere_batch[:, None], n1_idx] * ratio_m_host[group_batch, l][:, None]
-            )
-            b_int = (
-                coeffs_host[sphere_batch[:, None], n2_idx] * ratio_n_host[group_batch, l][:, None]
-            )
-            e_batch += np.einsum("bm,bmc->bc", a_int, m_all)
-            e_batch += np.einsum("bm,bmc->bc", b_int, n_all)
-            h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", a_int, n_all)
-            h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", b_int, m_all)
+            radial = iter_regular_radial_factors(lmax, kr, dtype=compute_dtype)
+            for l, (z_l, z_over_kr, dxxz_over_kr) in enumerate(radial, 1):
+                m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
+                m_all, n_all = build_mode_tensors(
+                    l=l,
+                    m_vals=m_vals,
+                    abs_m=abs_m,
+                    phi=phi,
+                    e_r=e_r,
+                    e_theta=e_theta,
+                    e_phi=e_phi,
+                    pi_all=pi_all,
+                    tau_all=tau_all,
+                    p_all=p_all,
+                    z_l=z_l,
+                    z_over_kr=z_over_kr,
+                    dxxz_over_kr=dxxz_over_kr,
+                    compute_dtype=compute_dtype,
+                )
+                a_int = (
+                    coeffs_host[sphere_batch[:, None], n1_idx]
+                    * ratio_m_host[group_batch, l][:, None]
+                )
+                b_int = (
+                    coeffs_host[sphere_batch[:, None], n2_idx]
+                    * ratio_n_host[group_batch, l][:, None]
+                )
+                e_batch += np.einsum("bm,bmc->bc", a_int, m_all)
+                e_batch += np.einsum("bm,bmc->bc", b_int, n_all)
+                h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", a_int, n_all)
+                h_batch += h_factor[:, None] * np.einsum("bm,bmc->bc", b_int, m_all)
 
         if has_overlap:
             np.add.at(e, point_batch, e_batch)
@@ -417,161 +431,6 @@ def _compute_internal_field_homogeneous_spheres_numpy_batched(
         else:
             e[point_batch] = e_batch
             h[point_batch] = h_batch
-        if progress is not None:
-            progress.update(stop - start)
-
-    if progress is not None:
-        progress.close()
-    return e, h, inside
-
-
-def _compute_internal_field_homogeneous_spheres_cupy(
-    field_points: np.ndarray,
-    positions: np.ndarray,
-    radii: np.ndarray,
-    coeffs: np.ndarray,
-    *,
-    k: complex,
-    lmax: int,
-    n_particle: np.ndarray,
-    classification: InternalPointClassification | None,
-    particle_indices: np.ndarray | None,
-    n_medium: complex,
-    show_progress: bool,
-    compute_dtype: np.dtype,
-    accum_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute homogeneous-sphere internal fields with batched CuPy work."""
-    cupy, _ = import_cupy()
-    compute_dtype_cp = (
-        cupy.complex64 if compute_dtype == np.dtype(np.complex64) else cupy.complex128
-    )
-    accum_dtype_cp = cupy.complex64 if accum_dtype == np.dtype(np.complex64) else cupy.complex128
-    real_dtype = np.dtype(np.float32 if compute_dtype == np.dtype(np.complex64) else np.float64)
-
-    n_points = int(field_points.shape[0])
-    pair_points, pair_spheres = _radial_internal_point_pairs(
-        field_points,
-        positions,
-        radii,
-        classification=classification,
-        particle_indices=particle_indices,
-    )
-    inside = np.zeros((n_points,), dtype=bool)
-    if pair_points.size == 0:
-        empty = np.zeros((n_points, 3), dtype=accum_dtype)
-        return empty, empty.copy(), inside
-    unique_pair_points = np.unique(pair_points)
-    inside[unique_pair_points] = True
-
-    (
-        pair_groups,
-        ratio_m_host,
-        ratio_n_host,
-        group_refractive_indices,
-    ) = _sphere_internal_material_tables(
-        pair_spheres=pair_spheres,
-        radii=radii,
-        n_particle=n_particle,
-        lmax=lmax,
-        k=k,
-        n_medium=n_medium,
-        compute_dtype=compute_dtype,
-    )
-    coeffs_host = np.asarray(coeffs, dtype=compute_dtype)
-    e = np.zeros((n_points, 3), dtype=accum_dtype)
-    h = np.zeros_like(e)
-    has_overlap = unique_pair_points.size != pair_points.size
-    mode_by_l = mode_indices_by_l(lmax)
-    pair_batch_size = _cupy_svwf_pair_batch_size(
-        cupy=cupy,
-        total_pairs=int(pair_points.size),
-        lmax=lmax,
-        compute_dtype=compute_dtype,
-    )
-    progress = (
-        tqdm(total=pair_points.size, desc="Internal field (sphere-point pairs)", unit="pair")
-        if show_progress
-        else None
-    )
-
-    for start in range(0, pair_points.size, pair_batch_size):
-        stop = min(pair_points.size, start + pair_batch_size)
-        point_batch = pair_points[start:stop]
-        sphere_batch = pair_spheres[start:stop]
-        group_batch = pair_groups[start:stop]
-
-        rvec_full = field_points[point_batch] - positions[sphere_batch]
-        r_host = np.linalg.norm(rvec_full, axis=1)
-        k_group = k * (group_refractive_indices[group_batch] / n_medium)
-        kr_host = k_group * r_host
-        ct, st, phi, e_r, e_theta, e_phi = spherical_frame(
-            rvec_full,
-            r_host,
-            xp=cupy,
-            dtype=real_dtype,
-        )
-        pi_all, tau_all, p_all = spherical_functions_trigon(ct, st, lmax, xp=cupy, return_plm=True)
-
-        e_batch = cupy.zeros((stop - start, 3), dtype=accum_dtype_cp)
-        h_batch = cupy.zeros_like(e_batch)
-        n_s_batch = cupy.asarray(group_refractive_indices[group_batch], dtype=compute_dtype_cp)
-        minus_i = cupy.asarray(-1j, dtype=compute_dtype_cp)
-        h_factor = minus_i * n_s_batch
-        for l in range(1, lmax + 1):
-            z_l, z_over_kr, dxxz_over_kr = (
-                cupy.asarray(value)
-                for value in regular_radial_factors(l, kr_host, dtype=compute_dtype)
-            )
-            m_vals, abs_m, n1_idx, n2_idx = mode_by_l[l - 1]
-            m_all, n_all = build_mode_tensors(
-                l=l,
-                m_vals=m_vals,
-                abs_m=abs_m,
-                phi=phi,
-                e_r=e_r,
-                e_theta=e_theta,
-                e_phi=e_phi,
-                pi_all=pi_all,
-                tau_all=tau_all,
-                p_all=p_all,
-                z_l=z_l,
-                z_over_kr=z_over_kr,
-                dxxz_over_kr=dxxz_over_kr,
-                compute_dtype=compute_dtype,
-            )
-            m_all = m_all.astype(compute_dtype_cp, copy=False)
-            n_all = n_all.astype(compute_dtype_cp, copy=False)
-
-            # Keep sparse coefficient/material gathers on the host. Some CuPy
-            # stacks can stall on the corresponding tiny advanced-index
-            # kernels; the dense mode algebra and einsum contractions are the
-            # GPU work.
-            a_int = cupy.asarray(
-                coeffs_host[sphere_batch[:, None], n1_idx] * ratio_m_host[group_batch, l][:, None],
-                dtype=compute_dtype_cp,
-            )
-            b_int = cupy.asarray(
-                coeffs_host[sphere_batch[:, None], n2_idx] * ratio_n_host[group_batch, l][:, None],
-                dtype=compute_dtype_cp,
-            )
-            am = cupy.einsum("bm,bmc->bc", a_int, m_all)
-            bn = cupy.einsum("bm,bmc->bc", b_int, n_all)
-            an = cupy.einsum("bm,bmc->bc", a_int, n_all)
-            bm = cupy.einsum("bm,bmc->bc", b_int, m_all)
-            e_batch += am.astype(accum_dtype_cp, copy=False)
-            e_batch += bn.astype(accum_dtype_cp, copy=False)
-            h_batch += (h_factor[:, None] * an).astype(accum_dtype_cp, copy=False)
-            h_batch += (h_factor[:, None] * bm).astype(accum_dtype_cp, copy=False)
-
-        e_batch_host = asnumpy(e_batch).astype(accum_dtype, copy=False)
-        h_batch_host = asnumpy(h_batch).astype(accum_dtype, copy=False)
-        if has_overlap:
-            np.add.at(e, point_batch, e_batch_host)
-            np.add.at(h, point_batch, h_batch_host)
-        else:
-            e[point_batch] = e_batch_host
-            h[point_batch] = h_batch_host
         if progress is not None:
             progress.update(stop - start)
 

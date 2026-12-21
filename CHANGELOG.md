@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- Homogeneous sphere interiors reuse adjacent SciPy radial samples and share
+  the scattered-field signed-order CUDA contraction, including regular
+  limits at sphere centers.
 - General spectral and periodic exterior fields share batched Cartesian E/H
   synthesis. Periodic orders use the configured postprocessing backend.
 - Rectangular CuPy MLFMM reception shares the pairwise azimuthal recurrence
