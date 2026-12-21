@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from pyceles._cuda_constants import CUDA_MATH_CONSTANTS
 from pyceles._cupy_memory import cupy_allocator_snapshot
 from pyceles._optional import import_cupy
 from pyceles.core.lattice import RectangularLattice2D
@@ -325,19 +326,6 @@ class CupyEwaldShellWorkspace:
         return out
 
 
-# ``complex.cuh`` supplies thrust complex math but no pi constants.  Keep
-# pyceles-scoped, guarded constants local instead of relying on unrelated
-# headers or generic ``M_PI`` / ``NPY_*`` macro names.
-_EWALD_DEVICE_CONSTANTS = r"""
-#ifndef PYCELES_PI
-#define PYCELES_PI 3.141592653589793238462643383279502884
-#endif
-#ifndef PYCELES_SQRT1_2
-#define PYCELES_SQRT1_2 0.707106781186547524400844362104849039
-#endif
-"""
-
-
 _LEGENDRE_DEVICE_CUDA_SOURCE = r"""
 
 __device__ void _pyceles_legendre_table(
@@ -350,7 +338,7 @@ __device__ void _pyceles_legendre_table(
     for (int idx = 0; idx < width * width; ++idx) {
         plm[idx] = 0.0;
     }
-    plm[0] = PYCELES_SQRT1_2;
+    plm[0] = pyceles_math::inv_sqrt_two;
     if (order == 0) {
         return;
     }
@@ -363,7 +351,7 @@ __device__ void _pyceles_legendre_table(
         plm[(l + 1) * width + 0] = a0 * ct * plm[l * width + 0] - b0 * plm[(l - 1) * width + 0];
     }
 
-    double cmm = PYCELES_SQRT1_2;
+    double cmm = pyceles_math::inv_sqrt_two;
     double st_pow = st;
     for (int m = 1; m <= order; ++m) {
         cmm *= sqrt((2.0 * m + 1.0) / (2.0 * m));
@@ -410,8 +398,8 @@ __device__ void _pyceles_real_integrals(
     for (int idx = 0; idx < PYCELES_REAL_MAX_ORDER + 2; ++idx) {
         vals[idx] = 0.0;
     }
-    vals[0] = sqrt(PYCELES_PI) * exp_term * w.imag();
-    vals[1] = sqrt(PYCELES_PI) * 2.0 / kr * exp_term * w.real();
+    vals[0] = sqrt(pyceles_math::pi) * exp_term * w.imag();
+    vals[1] = sqrt(pyceles_math::pi) * 2.0 / kr * exp_term * w.real();
     const double inv = 2.0 / kr;
     const double inv2 = inv * inv;
     double alpha_power = 1.0 / root_alpha;
@@ -423,7 +411,7 @@ __device__ void _pyceles_real_integrals(
         );
         alpha_power /= alpha;
     }
-    double half_power = 0.5 * PYCELES_SQRT1_2;
+    double half_power = 0.5 * pyceles_math::inv_sqrt_two;
     for (int l = 0; l <= order; ++l) {
         integral[l] = half_power * vals[l + 1];
         half_power *= 0.5;
@@ -493,7 +481,7 @@ extern "C" __global__ void pyceles_ewald_real_space_structural_c128(
         const int table_width = PYCELES_REAL_MAX_ORDER + 1;
         for (int l = 0; l <= order; ++l) {
             const complex<double> radial = phase * (kr_pow[l] * integrals[l]);
-            const complex<double> base = complex<double>(0.0, -sqrt(2.0 / PYCELES_PI)) * radial;
+            const complex<double> base = complex<double>(0.0, -sqrt(2.0 / pyceles_math::pi)) * radial;
             for (int m = -l; m <= l; ++m) {
                 const int abs_m = m < 0 ? -m : m;
                 if (is_same_plane && (((l - abs_m) & 1) != 0)) {
@@ -531,7 +519,7 @@ def _real_space_structural_raw_kernel(max_order: int) -> Any:
     order = int(max_order)
     source = (
         _WTRAP_DEVICE_CUDA_SOURCE
-        + _EWALD_DEVICE_CONSTANTS
+        + CUDA_MATH_CONSTANTS
         + f"\n#define PYCELES_REAL_MAX_ORDER {order}\n"
         + _LEGENDRE_DEVICE_CUDA_SOURCE
         + _REAL_SPACE_STRUCTURAL_CUDA_SOURCE
@@ -588,7 +576,7 @@ extern "C" __global__ void pyceles_ewald_complex_real_space_structural_c128(
         const long long integral_base = (pair * n_shifts + shift_idx) * (order + 1);
         for (int l = 0; l <= order; ++l) {
             const complex<double> radial = phase * radial_integrals[integral_base + l];
-            const complex<double> base = complex<double>(0.0, -sqrt(2.0 / PYCELES_PI)) * radial;
+            const complex<double> base = complex<double>(0.0, -sqrt(2.0 / pyceles_math::pi)) * radial;
             for (int m = -l; m <= l; ++m) {
                 const int abs_m = m < 0 ? -m : m;
                 if (is_same_plane && (((l - abs_m) & 1) != 0)) {
@@ -625,7 +613,7 @@ def _complex_real_space_structural_raw_kernel(max_order: int) -> Any:
     order = int(max_order)
     source = (
         "#include <cupy/complex.cuh>\n"
-        + _EWALD_DEVICE_CONSTANTS
+        + CUDA_MATH_CONSTANTS
         + f"\n#define PYCELES_REAL_MAX_ORDER {order}\n"
         + _LEGENDRE_DEVICE_CUDA_SOURCE
         + _COMPLEX_REAL_SPACE_STRUCTURAL_CUDA_SOURCE
@@ -870,9 +858,9 @@ __device__ void _pyceles_shifted_delta_sequence(
             h,
             H
         );
-        delta[0] = 0.5 * sqrt(PYCELES_PI) * (plus + minus);
+        delta[0] = 0.5 * sqrt(pyceles_math::pi) * (plus + minus);
         if (order >= 1) {
-            delta[1] = complex<double>(0.0, sqrt(PYCELES_PI)) / scaled * (plus - minus);
+            delta[1] = complex<double>(0.0, sqrt(pyceles_math::pi)) / scaled * (plus - minus);
         }
     } else if (x.real() < 0.0) {
         // The two Faddeeva arguments are conjugates.  Reflect the lower
@@ -886,11 +874,11 @@ __device__ void _pyceles_shifted_delta_sequence(
         );
         const double prop_exp = exp(a * a - b * b);
         const complex<double> phase(cos(scaled_abs), sin(scaled_abs));
-        delta[0] = sqrt(PYCELES_PI) * (
+        delta[0] = sqrt(pyceles_math::pi) * (
             phase + complex<double>(0.0, prop_exp * upper_w.imag())
         );
         if (order >= 1) {
-            delta[1] = complex<double>(0.0, 2.0 * sqrt(PYCELES_PI) / scaled_abs) * (
+            delta[1] = complex<double>(0.0, 2.0 * sqrt(pyceles_math::pi) / scaled_abs) * (
                 phase - complex<double>(prop_exp * upper_w.real(), 0.0)
             );
         }
@@ -923,9 +911,9 @@ __device__ void _pyceles_shifted_delta_sequence(
             product_sum = near_product + plus_product;
             product_diff = near_product - plus_product;
         }
-        delta[0] = 0.5 * sqrt(PYCELES_PI) * product_sum;
+        delta[0] = 0.5 * sqrt(pyceles_math::pi) * product_sum;
         if (order >= 1) {
-            delta[1] = sqrt(PYCELES_PI) / scaled_abs * product_diff;
+            delta[1] = sqrt(pyceles_math::pi) / scaled_abs * product_diff;
         }
     } else {
         const complex<double> z_arg = scaled;
@@ -943,9 +931,9 @@ __device__ void _pyceles_shifted_delta_sequence(
             h,
             H
         );
-        delta[0] = 0.5 * sqrt(PYCELES_PI) * exp_term * (w_minus + w_plus);
+        delta[0] = 0.5 * sqrt(pyceles_math::pi) * exp_term * (w_minus + w_plus);
         if (order >= 1) {
-            delta[1] = complex<double>(0.0, sqrt(PYCELES_PI)) / z_arg * exp_term * (w_minus - w_plus);
+            delta[1] = complex<double>(0.0, sqrt(pyceles_math::pi)) / z_arg * exp_term * (w_minus - w_plus);
         }
     }
     if (order == 0) {
@@ -1235,7 +1223,7 @@ def _shifted_reciprocal_raw_kernel(
     order = int(max_order)
     source = (
         _WTRAP_DEVICE_CUDA_SOURCE
-        + _EWALD_DEVICE_CONSTANTS
+        + CUDA_MATH_CONSTANTS
         + f"#define PYCELES_COMPLEX_HOST {int(bool(complex_host))}\n"
         + f"\n#define PYCELES_SHIFTED_MAX_ORDER {order}\n"
         + f"#define PYCELES_SHIFTED_SERIES_TERMS {_SHIFTED_DELTA_SERIES_TERMS}\n"

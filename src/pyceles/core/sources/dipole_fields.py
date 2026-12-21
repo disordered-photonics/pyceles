@@ -6,6 +6,7 @@ from functools import cache
 
 import numpy as np
 
+from pyceles._cuda_constants import CUDA_MATH_CONSTANTS
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import import_cupy
 from pyceles.core.geometry_bounds import coincident_point_mask
@@ -59,18 +60,19 @@ def _dipole_fields_numpy(points, positions, moments, k, k0, accum, batch_size):
 
 
 @cache
-def _dipole_kernel(compute, accum):
+def _dipole_kernel(compute: str, accum: str):
     cupy, _ = import_cupy()
-    real = "float" if compute == np.complex64 else "double"
-    wide = "float" if accum == np.complex64 else "double"
+    real = "float" if compute == "complex64" else "double"
+    wide = "float" if accum == "complex64" else "double"
     source = (
         f"""
     #include <cupy/complex.cuh>
+    {CUDA_MATH_CONSTANTS}
     using Real = {real};
     using Value = complex<Real>;
     using Wide = {wide};
     using Sum = complex<Wide>;
-    constexpr Real four_pi = Real({4 * np.pi});
+    constexpr Real four_pi = Real(4.0 * pyceles_math::pi);
     """
         + r"""
     extern "C" __global__ void dipole_fields(
@@ -80,6 +82,8 @@ def _dipole_kernel(compute, accum):
         // Each power-of-two group reduces one source partition for one target.
         const int tid = blockIdx.x * blockDim.x + threadIdx.x;
         const int point = tid / width;
+        // width divides the warp: the tail drops whole lane groups, never
+        // a subset of the lanes named by their shuffle mask.
         if (point >= n) return;
         const int lane = threadIdx.x % width;
         const int base = 3 * point;
@@ -128,7 +132,7 @@ def _dipole_kernel(compute, accum):
 
 def _dipole_fields_cupy(points, positions, moments, k, k0, accum, batch_size):
     cupy, _ = import_cupy()
-    kernel = _dipole_kernel(moments.dtype, accum)
+    kernel = _dipole_kernel(moments.dtype.name, accum.name)
     width = min(32, 1 << (len(positions) - 1).bit_length())
     pts = cupy.asarray(points, order="C")
     pos = cupy.asarray(positions, order="C")
@@ -139,17 +143,17 @@ def _dipole_fields_cupy(points, positions, moments, k, k0, accum, batch_size):
         n = min(batch_size, len(points) - start)
         # Sparse probes need parallelism across sources. Limit temporary
         # storage to at most 256 target partials, independent of source count.
-        splits = min((len(pos) + 31) // 32, max(1, 256 // n))
+        splits = min((len(pos) + width - 1) // width, max(1, 256 // n))
         if splits > 1:
             out_e = cupy.empty((splits, n, 3), dtype=accum)
             out_h = cupy.empty_like(out_e)
         else:
-            out_e, out_h = e[start:], h[start:]
+            out_e, out_h = e[start : start + n], h[start : start + n]
         kernel(
             ((n * width + 31) // 32, splits),
             (32,),
             (
-                pts[start:],
+                pts[start : start + n],
                 pos,
                 p,
                 np.int32(n),

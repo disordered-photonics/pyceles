@@ -124,17 +124,23 @@ def test_zero_emitters_do_not_set_singularities_or_translation_extent():
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
-def test_native_dipole_field_batches_preserve_compute_and_accumulation(backend):
+@pytest.mark.parametrize("n_sources", [2, 3, 9, 33])
+def test_native_dipole_field_batches_preserve_compute_and_accumulation(backend, n_sources):
+    rng = np.random.default_rng(13)
     source = DipoleCollection(
         550,
         medium_n=1.33 + 0.1j,
-        positions=np.array([[1, 2, 3], [3, 0, -5]]),
-        dipole_moments=np.array([[1, 0.3j, 0.2], [-0.2j, 0.4, 0.1]]),
+        positions=rng.uniform(-5, 5, (n_sources, 3)),
+        dipole_moments=rng.normal(size=(n_sources, 3)) + 1j * rng.normal(size=(n_sources, 3)),
     )
-    points = np.random.default_rng(13).uniform(40, 200, (9, 3))
+    points = rng.uniform(40, 200, (9, 3))
     original = points.copy()
     expected = _green_fields(points, source)
-    for accum in (np.complex64, np.complex128):
+    for compute, accum in (
+        (np.complex64, np.complex64),
+        (np.complex64, np.complex128),
+        (np.complex128, np.complex128),
+    ):
         actual = compute_initial_field(
             points,
             k=2 * np.pi / 550 * source.medium_n,
@@ -142,15 +148,16 @@ def test_native_dipole_field_batches_preserve_compute_and_accumulation(backend):
             beam=source,
             polar_angles=np.empty(0),
             azimuthal_angles=np.empty(0),
-            batch_size=2,
+            batch_size=7,
             backend=backend,
-            compute_dtype=np.complex64,
+            compute_dtype=compute,
             accum_dtype=accum,
             show_progress=False,
         )
         for value, reference in zip(actual, expected, strict=True):
             assert value.dtype == accum
-            assert np.linalg.norm(value - reference) / np.linalg.norm(reference) < 2e-6
+            tol = 2e-6 if compute == np.complex64 else 2e-13
+            assert np.linalg.norm(value - reference) / np.linalg.norm(reference) < tol
     np.testing.assert_array_equal(points, original)
 
 
