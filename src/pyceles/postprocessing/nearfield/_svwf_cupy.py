@@ -24,7 +24,7 @@ def _angular_recurrence_source(lmax: int) -> str:
         f"REAL pi_lm[{stride * stride}] = {{(REAL)0}};",
         f"REAL tau_lm[{stride * stride}] = {{(REAL)0}};",
         f"REAL pprime0[{stride}] = {{(REAL)0}};",
-        f"zonal[0] = (REAL){_real_literal(np.sqrt(2.0) / 2.0)};",
+        f"zonal[0] = (REAL){_real_literal(c_mm[0])};",
     ]
     if lmax >= 1:
         lines.extend(

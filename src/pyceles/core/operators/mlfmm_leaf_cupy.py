@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 
+from pyceles.core.indexing import n_modes
+
 from .mlfmm_directional import DirectionalGridShape
 
 
@@ -174,6 +176,22 @@ class CuPyLeafBoundaryData:
     k: complex
 
 
+def _upload_particle_basis(
+    basis: np.ndarray, *, grid: DirectionalGridShape, source_order: int, cupy: Any
+) -> Any:
+    """Validate the common circular-basis contract before native upload."""
+    nm = n_modes(source_order)
+    if np.shape(basis) != (2, grid.n_directions, nm):
+        raise ValueError("MLFMM leaf basis must match the angular grid and source order.")
+    half = nm // 2
+    if not (
+        np.array_equal(basis[0, :, :half], basis[0, :, half:])
+        and np.array_equal(basis[1, :, :half], -basis[1, :, half:])
+    ):
+        raise ValueError("MLFMM leaf basis must preserve circular polarization symmetry.")
+    return cupy.asarray(basis, dtype=cupy.complex128, order="C")
+
+
 def _strides(array: Any) -> tuple[np.int64, ...]:
     return tuple(np.int64(stride // array.dtype.itemsize) for stride in array.strides)
 
@@ -204,7 +222,7 @@ def emit_particle_directions(
         raise ValueError("Direct angular boundary storage must be complex128.")
     nm, nrhs = int(coefficients.shape[1]), int(coefficients.shape[2])
     ndir = int(directions.shape[0])
-    if basis.shape != (2, ndir, nm) or out.shape[1:] != (2, ndir, nrhs):
+    if nm % 2 or basis.shape != (2, ndir, nm) or out.shape[1:] != (2, ndir, nrhs):
         raise ValueError("Direct emission basis/output shape mismatch.")
     count = int(group_rows.size)
     total = count * ndir * nrhs
@@ -260,7 +278,7 @@ def receive_particle_directions(
         raise ValueError("Direct reception requires complex128 incoming, basis and output storage.")
     nm, nrhs = int(out.shape[1]), int(out.shape[2])
     ndir = int(directions.shape[0])
-    if basis.shape != (2, ndir, nm) or incoming.shape[1:] != (2, ndir, nrhs):
+    if nm % 2 or basis.shape != (2, ndir, nm) or incoming.shape[1:] != (2, ndir, nrhs):
         raise ValueError("Direct reception basis/incoming shape mismatch.")
     count = int(group_rows.size)
     outputs = nm // 2 * nrhs

@@ -1,4 +1,9 @@
-"""Portable mathematical constants for generated CUDA source."""
+"""Portable named mathematical constants for generated CUDA source.
+
+Include this fragment once in a translation unit that needs these names.
+Keep recurrence coefficients in their host tables and execution parameters
+with their kernels.
+"""
 
 import math
 

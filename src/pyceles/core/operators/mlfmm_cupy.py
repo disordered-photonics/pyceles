@@ -41,6 +41,7 @@ from .mlfmm_directional import (
 )
 from .mlfmm_leaf_cupy import (
     CuPyLeafBoundaryData,
+    _upload_particle_basis,
     emit_particle_directions,
     receive_particle_directions,
 )
@@ -720,17 +721,9 @@ def _upload_leaf_boundary(
     """Validate the packed angular boundary before native kernels read it."""
     if np.shape(directions) != (grid.n_directions, 3):
         raise ValueError("MLFMM leaf directions must match the angular grid and Cartesian axes.")
-    if np.shape(basis) != (2, grid.n_directions, n_modes(source_order)):
-        raise ValueError("MLFMM leaf basis must match the angular grid and source order.")
-    half = n_modes(source_order) // 2
-    if not (
-        np.array_equal(basis[0, :, :half], basis[0, :, half:])
-        and np.array_equal(basis[1, :, :half], -basis[1, :, half:])
-    ):
-        raise ValueError("MLFMM leaf basis must preserve circular polarization symmetry.")
     return CuPyLeafBoundaryData(
         grid=grid,
-        basis=cupy.asarray(basis, dtype=cupy.complex128, order="C"),
+        basis=_upload_particle_basis(basis, grid=grid, source_order=source_order, cupy=cupy),
         directions=cupy.asarray(directions, dtype=cupy.float64, order="C"),
         k=complex(k),
     )

@@ -615,6 +615,34 @@ def test_leaf_boundary_rejects_noncanonical_circular_basis() -> None:
         )
 
 
+@pytest.mark.parametrize("receive", [False, True])
+def test_paired_leaf_kernels_reject_odd_mode_width(receive: bool) -> None:
+    from pyceles.core.operators import mlfmm_leaf_cupy
+
+    # Shape-consistent but not two complete polarization blocks. Reject on
+    # host metadata before an empty launch or the native half-mode loop.
+    states = np.empty((1, 5, 1), dtype=np.complex128)
+    fields = np.empty((1, 2, 8, 1), dtype=np.complex128)
+    rows = np.zeros(0, dtype=np.int32)
+    kwargs: dict[str, Any] = dict(
+        group_rows=rows,
+        indices=rows[:, None],
+        deltas=np.empty((0, 3)),
+        occupancy=1,
+        basis=np.empty((2, 8, 5), dtype=np.complex128),
+        directions=np.empty((8, 3)),
+        k=1,
+        cupy=np,
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        if receive:
+            mlfmm_leaf_cupy.receive_particle_directions(
+                fields, incoming_rows=rows, out=states, **kwargs
+            )
+        else:
+            mlfmm_leaf_cupy.emit_particle_directions(states, target_rows=rows, out=fields, **kwargs)
+
+
 @pytest.mark.parametrize("kind", ["phase", "phase_keys", "factor"])
 def test_transfer_upload_checks_parent_phase_and_both_grid_axes(kind: str) -> None:
     from types import SimpleNamespace

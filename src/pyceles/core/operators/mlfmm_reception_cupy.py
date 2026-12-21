@@ -25,7 +25,7 @@ from .mlfmm_cupy import (
     prepare_mlfmm_cupy_hierarchy,
 )
 from .mlfmm_directional import sampled_particle_basis
-from .mlfmm_leaf_cupy import receive_particle_directions
+from .mlfmm_leaf_cupy import _upload_particle_basis, receive_particle_directions
 from .mlfmm_reception import _MLFMMReceptionGeometry
 from .mode_metadata import compact_translation_data
 from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
@@ -297,7 +297,7 @@ class CuPyMLFMMRegularReception:
         # Validate output bandwidth before preparing a device hierarchy. The
         # caller's plan owns any required sampling-order increase.
         basis = (
-            hierarchy.particle_basis
+            None
             if self.lmax_out == self.lmax_in
             else sampled_particle_basis(self.lmax_out, grid.order)[1]
         )
@@ -306,8 +306,10 @@ class CuPyMLFMMRegularReception:
         boundary = self._hierarchy.boundary
         self._particle_basis = (
             boundary.basis
-            if self.lmax_out == self.lmax_in
-            else self._cupy.asarray(basis, order="C")
+            if basis is None
+            else _upload_particle_basis(
+                basis, grid=boundary.grid, source_order=self.lmax_out, cupy=self._cupy
+            )
         )
 
     @cached_property
