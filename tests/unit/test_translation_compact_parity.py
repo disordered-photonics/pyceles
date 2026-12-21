@@ -36,6 +36,17 @@ def test_compact_tables_reconstruct_dense_reference(orders, dtype) -> None:
             cursor += count
     assert cursor == packed.size
     np.testing.assert_array_equal(actual, reference)
+    # The native square and rectangular pairwise kernels share A and B
+    # across the two polarizations; the cooperative exact-near kernel now
+    # depends on the same identity. Check the packed payload, including
+    # empty radial ranges, independently of any CUDA contraction.
+    half_out, half_in = n_modes(out) // 2, n_modes(inc) // 2
+    a = actual[:half_out, :half_in]
+    b = actual[:half_out, half_in:]
+    np.testing.assert_array_equal(actual[half_out:, half_in:], a)
+    np.testing.assert_array_equal(actual[half_out:, :half_in], b)
+    np.testing.assert_array_equal(a.imag, 0)
+    np.testing.assert_array_equal(b.real, 0)
     np.testing.assert_array_equal(mout, [m for _, _, m, _ in iter_modes(out)])
     np.testing.assert_array_equal(min_, [m for _, _, m, _ in iter_modes(inc)])
     left = index_vswf(out, -out, 1, out)

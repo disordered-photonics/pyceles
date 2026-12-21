@@ -1,4 +1,4 @@
-"""Shared normalized Legendre and azimuthal recurrences for CUDA translations."""
+"""Shared CUDA angular recurrences and radial contractions for translations."""
 
 from __future__ import annotations
 

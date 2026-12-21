@@ -56,6 +56,9 @@ def compact_translation_data(
     Square coupling and rectangular reception use the same compact layout.
     No enclosing dense angular table is needed. Each pair visits its
     parity-admissible orders p = pmin + 2 * ip, including empty ranges.
+    The polarization blocks are [[A, B], [B, A]] with real A and imaginary
+    B before multiplication by the complex radial and azimuthal factors.
+    Native pairwise and exact-near kernels rely on this symmetry.
     """
     n_out, n_in = n_modes(lmax_out), n_modes(lmax_in)
     if out_dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
