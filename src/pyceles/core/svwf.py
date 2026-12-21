@@ -11,7 +11,7 @@ import numpy.typing as npt
 from scipy.special import spherical_jn
 
 from pyceles._arrays import expose_read_only_view
-from pyceles._cupy_memory import cupy_allocator_snapshot
+from pyceles._cupy_memory import cupy_allocator_snapshot, cupy_guarded_available_bytes
 from pyceles._dtypes import resolve_compute_accum_dtypes
 from pyceles._optional import asnumpy, import_cupy, is_cupy_array
 from pyceles.core.indexing import index_vswf, n_modes
@@ -278,11 +278,7 @@ def _cupy_svwf_pair_batch_size(
     whenever the estimated workspace fits.
     """
     snapshot = cupy_allocator_snapshot(cupy, apply_pool_limit=False)
-    reusable_or_fresh = int(snapshot.raw_free_bytes) + int(snapshot.pool_free_bytes)
-    usable_headroom = max(
-        1,
-        min(int(snapshot.active_headroom_bytes), int(reusable_or_fresh)),
-    )
+    usable_headroom = max(1, cupy_guarded_available_bytes(snapshot))
     workspace_bytes = max(
         1,
         int(float(usable_headroom) * _SVWF_CUPY_WORKSPACE_HEADROOM_FRACTION),

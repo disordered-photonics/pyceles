@@ -435,6 +435,7 @@ class _LayeredRadialPlan:
     m_outgoing: np.ndarray
     n_regular: np.ndarray
     n_outgoing: np.ndarray
+    has_outgoing: np.ndarray
 
 
 def _prepare_layered_radial_plan(
@@ -479,15 +480,18 @@ def _prepare_layered_radial_plan(
         n_outgoing_chunks.append(np.asarray(ratios[2]["B"], dtype=np.complex128))
         offset += int(layer_radii.size)
 
+    m_outgoing = np.concatenate(m_outgoing_chunks, axis=0)
+    n_outgoing = np.concatenate(n_outgoing_chunks, axis=0)
     return _LayeredRadialPlan(
         archetype_ids=active_archetypes,
         layer_radii_by_archetype=layer_radii_by_archetype,
         layer_offsets=layer_offsets,
         refractive_indices=np.concatenate(refractive_chunks),
         m_regular=np.concatenate(m_regular_chunks, axis=0),
-        m_outgoing=np.concatenate(m_outgoing_chunks, axis=0),
+        m_outgoing=m_outgoing,
         n_regular=np.concatenate(n_regular_chunks, axis=0),
-        n_outgoing=np.concatenate(n_outgoing_chunks, axis=0),
+        n_outgoing=n_outgoing,
+        has_outgoing=np.any((m_outgoing[:, 1:] != 0) | (n_outgoing[:, 1:] != 0), axis=1),
     )
 
 
@@ -529,7 +533,7 @@ def _layered_samples(
     samples = np.empty((2, lmax, 3, len(kr)), dtype=dtype)
     # Only shells with nonzero outgoing coefficients need Hankel functions.
     # In particular, never evaluate a singular outgoing wave at the centre.
-    active = np.any((plan.m_outgoing[:, 1:] != 0) | (plan.n_outgoing[:, 1:] != 0), axis=1)[layers]
+    active = plan.has_outgoing[layers]
     argument = kr[active]
     outgoing = iter_hankel1_with_derivative(lmax, argument)
     hankel = np.zeros((3, len(kr)), dtype=np.complex128)
