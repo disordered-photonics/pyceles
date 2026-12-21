@@ -44,7 +44,10 @@ def _scalar_outgoing_reference(outgoing, positions, coefficients, *, lmax, k):
 
 @pytest.mark.parametrize("k", [0.015 + 0j, 0.015 + 0.002j])
 @pytest.mark.parametrize("lmax,bmax", [(1, 0.04), (3, 0.04), (6, 0.11)])
-def test_outgoing_order_batches_match_scalar_full_mode_contraction(k, lmax, bmax):
+def test_outgoing_order_batches_match_scalar_full_mode_contraction(monkeypatch, k, lmax, bmax):
+    if lmax == 6:
+        # Exercise particle tiling inside both full and partial order batches.
+        monkeypatch.setattr("pyceles.postprocessing.farfield.periodic._ORDER_PHASE_PAIRS", 700)
     rng = np.random.default_rng(218)
     positions = rng.uniform(-100, 100, (4, 3))
     coefficients = rng.standard_normal((4, n_modes(lmax))) + 1j * rng.standard_normal(

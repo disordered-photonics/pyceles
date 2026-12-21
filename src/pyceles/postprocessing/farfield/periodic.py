@@ -142,38 +142,30 @@ def _order_mode_coefficients(
     k: complex,
     k_parallel: np.ndarray,
     kz: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return order-by-mode TE/TM coefficients for both longitudinal branches."""
-    kpar = np.asarray(k_parallel, dtype=float).reshape(-1, 2)
-    kp = np.linalg.norm(kpar, axis=1)
-    alpha = np.arctan2(kpar[:, 1], kpar[:, 0])
-    st = np.asarray(kp / complex(k), dtype=np.complex128)
-    ct_up = np.asarray(kz, dtype=np.complex128).reshape(-1) / complex(k)
-    ct_down = -ct_up
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return upward TE/TM tables and the TE reflection sign for each mode."""
+    kp = np.linalg.norm(k_parallel, axis=1)
+    alpha = np.arctan2(k_parallel[:, 1], k_parallel[:, 0])
+    pi, tau = spherical_functions_trigon(kz / k, kp / k, lmax, xp=np)
+    te = np.empty((len(kp), n_modes(lmax)), dtype=np.complex128)
+    tm = np.empty_like(te)
+    reflection = np.empty(n_modes(lmax), dtype=float)
+    # Azimuthal phases depend on m alone, not degree or SVWF polarization.
+    phases = np.exp(1j * alpha[:, None] * np.arange(-lmax, lmax + 1))
+    for svwf_pol, l, m, idx in iter_modes(lmax):
+        phase = phases[:, m + lmax]
+        te[:, idx] = transformation_coefficients(pi, tau, svwf_pol, l, m, 1, dagger=False) * phase
+        tm[:, idx] = transformation_coefficients(pi, tau, svwf_pol, l, m, 2, dagger=False) * phase
+        # At fixed sin(beta), reversing kz multiplies pi by (-1)^(l+m)
+        # and tau by its negative, also for complex kz. TM has opposite parity.
+        reflection[idx] = (-1) ** (l + m + svwf_pol)
+    return te, tm, reflection
 
-    pi_up, tau_up = spherical_functions_trigon(ct_up, st, int(lmax), xp=np)
-    pi_down, tau_down = spherical_functions_trigon(ct_down, st, int(lmax), xp=np)
-    nmodes = n_modes(int(lmax))
-    b_up_te = np.empty((len(kpar), nmodes), dtype=np.complex128)
-    b_up_tm = np.empty_like(b_up_te)
-    b_down_te = np.empty_like(b_up_te)
-    b_down_tm = np.empty_like(b_up_te)
 
-    for tau, l, m, idx in iter_modes(int(lmax)):
-        phase = np.exp(1j * float(m) * alpha)
-        b_up_te[:, idx] = (
-            transformation_coefficients(pi_up, tau_up, tau, l, m, pol=1, dagger=False) * phase
-        )
-        b_up_tm[:, idx] = (
-            transformation_coefficients(pi_up, tau_up, tau, l, m, pol=2, dagger=False) * phase
-        )
-        b_down_te[:, idx] = (
-            transformation_coefficients(pi_down, tau_down, tau, l, m, pol=1, dagger=False) * phase
-        )
-        b_down_tm[:, idx] = (
-            transformation_coefficients(pi_down, tau_down, tau, l, m, pol=2, dagger=False) * phase
-        )
-    return b_up_te, b_up_tm, b_down_te, b_down_tm
+# Soft CPU tile targets: 32,768 entries per angular table, 65,536
+# particle/order pairs per phase tile (about 1 MiB in complex128).
+_ORDER_TABLE_ENTRIES = 32768
+_ORDER_PHASE_PAIRS = 65536
 
 
 def _add_outgoing_amplitudes(
@@ -188,7 +180,8 @@ def _add_outgoing_amplitudes(
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
     x = np.asarray(coeffs, dtype=np.complex128).reshape(len(pos), n_modes(lmax))
     active = np.any(x != 0, axis=1)
-    pos, x = pos[active], x[active]
+    if not np.all(active):
+        pos, x = pos[active], x[active]
     if not len(pos):
         return
     k_c = complex(k)
@@ -199,32 +192,38 @@ def _add_outgoing_amplitudes(
         raise ValueError(
             "Outgoing amplitudes at a grazing Rayleigh-threshold order need a limiting prescription"
         )
-    # Bound the four conversion tables to about 2 MiB in complex128. Particle
-    # contractions remain streamed, without a particle-by-order workspace.
-    batch_size = max(1, 32768 // n_modes(lmax))
+    # Bound both order-by-mode tables and the order-by-particle phases.
+    batch_size = max(1, _ORDER_TABLE_ENTRIES // n_modes(lmax))
     for start in range(0, n_orders, batch_size):
-        stop = min(start + batch_size, n_orders)
-        coefficients = _order_mode_coefficients(
-            lmax=int(lmax),
-            k=k_c,
-            k_parallel=orders.k_parallel[start:stop],
-            kz=orders.kz[start:stop],
-        )
-        for j, i in enumerate(range(start, stop)):
-            kx, ky = orders.k_parallel[i]
-            kz = orders.kz[i]
-            b_up_te, b_up_tm, b_down_te, b_down_tm = (table[j] for table in coefficients)
-            phase_up = np.exp(
-                -1j * (pos[:, 0] * kx + pos[:, 1] * ky + (pos[:, 2] - outgoing.reference_z[0]) * kz)
-            )
-            phase_down = np.exp(
-                -1j * (pos[:, 0] * kx + pos[:, 1] * ky - (pos[:, 2] - outgoing.reference_z[1]) * kz)
-            )
-            pref = (2.0 * np.pi) / (area * k_c * kz)
-            outgoing.up_amplitudes[i, 0] += pref * np.sum(phase_up * (x @ b_up_te))
-            outgoing.up_amplitudes[i, 1] += pref * np.sum(phase_up * (x @ b_up_tm))
-            outgoing.down_amplitudes[i, 0] += pref * np.sum(phase_down * (x @ b_down_te))
-            outgoing.down_amplitudes[i, 1] += pref * np.sum(phase_down * (x @ b_down_tm))
+        batch = slice(start, start + batch_size)
+        kp, kz = orders.k_parallel[batch], orders.kz[batch]
+        te, tm, reflection = _order_mode_coefficients(lmax=lmax, k=k_c, k_parallel=kp, kz=kz)
+        up = np.zeros_like(te)
+        down = np.zeros_like(te)
+        step = max(1, _ORDER_PHASE_PAIRS // len(kz))
+        for first in range(0, len(pos), step):
+            particles = slice(first, first + step)
+            xyz = pos[particles]
+            transverse = kp @ xyz[:, :2].T
+            # Keep each exponential relative to its own plane to avoid growing
+            # evanescent intermediates when the whole cell is translated.
+            for sign, z0, modes in (
+                (1, outgoing.reference_z[0], up),
+                (-1, outgoing.reference_z[1], down),
+            ):
+                phase = (sign * kz[:, None]) * (xyz[:, 2] - z0)
+                phase += transverse
+                np.multiply(phase, -1j, out=phase)
+                np.exp(phase, out=phase)
+                modes += phase @ x[particles]
+                del phase
+
+        down *= reflection
+        pref = (2 * np.pi) / (area * k_c * kz)
+        outgoing.up_amplitudes[batch, 0] += pref * np.einsum("ij,ij->i", up, te)
+        outgoing.up_amplitudes[batch, 1] += pref * np.einsum("ij,ij->i", up, tm)
+        outgoing.down_amplitudes[batch, 0] += pref * np.einsum("ij,ij->i", down, te)
+        outgoing.down_amplitudes[batch, 1] -= pref * np.einsum("ij,ij->i", down, tm)
 
 
 def periodic_outgoing_amplitudes(

@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- Periodic outgoing diffraction amplitudes reuse phase-weighted mode sums
+  across polarizations and angular tables across longitudinal branches.
 - General plane-wave and finite-plane projections batch particle phases,
   mode contributions and finite-plane rotations to reduce peak memory.
 - Normal-incidence Gaussian SVWF projection shares Bessel integrals across
