@@ -31,6 +31,7 @@ from pyceles.core.translation import RadialLUT
 from .mode_metadata import compact_translation_data
 from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
 from .translation_angular_cupy import (
+    _TRANSLATION_AZIMUTH_SOURCE,
     _TRANSLATION_LEGENDRE_COLUMN_SOURCE,
     _translation_legendre_coefficients,
 )
@@ -124,6 +125,7 @@ def _source_parallel_kernel(
     source = f"""
 #include <cupy/complex.cuh>
 
+{_TRANSLATION_AZIMUTH_SOURCE}
 {_TRANSLATION_LEGENDRE_COLUMN_SOURCE}
 
 extern "C" __global__ void {name}(
@@ -223,21 +225,8 @@ extern "C" __global__ void {name}(
                             m, {max_degree}, ct, st_power, legendre_coeffs, p_pdm);
                         st_power *= st;
                     }}
-                    // Positive powers of (x + i y)/rho suffice. Restart the
-                    // recurrence for each displacement: its length depends
-                    // on multipole order, not particle count. On the axis
-                    // every nonzero order vanishes in the Legendre factor.
-                    const {accum_real_type} u = rho > 0 ? x21 / rho : 1;
-                    const {accum_real_type} v = rho > 0 ? y21 / rho : 0;
-                    {accum_real_type} cm = 1, sm = 0;
-                    #pragma unroll
-                    for (int m = 0; m < {n_orders}; ++m) {{
-                        cos_mphi[m] = cm;
-                        sin_mphi[m] = sm;
-                        const {accum_real_type} next = cm * u - sm * v;
-                        sm = sm * u + cm * v;
-                        cm = next;
-                    }}
+                    translation_azimuth_powers<{n_orders}, {accum_real_type}>(
+                        x21, y21, rho, cos_mphi, sin_mphi);
 
                     {accum_real_type} re_m[{rhs_tile}] = {{}};
                     {accum_real_type} im_m[{rhs_tile}] = {{}};

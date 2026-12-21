@@ -430,10 +430,11 @@ def test_fused_near_reception_spans_multiple_input_modes_per_lane(
     states = np.cos(modes) + 1j * np.sin(modes)
     values = cupy.zeros((len(positions), n_modes(4), 1), dtype=cupy.complex128)
     values[source, :, 0] = cupy.asarray(states)
-    actual = receiver._near_pair_contributions(delta[None], np.asarray([source]), values, tables)
+    deltas = np.array([delta, [0, 0, distance], [1e-8, -2e-8, -distance]])
+    actual = receiver._near_pair_contributions(deltas, np.full(len(deltas), source), values, tables)
     lut = receiver._geometry.make_radial_lut()
-    expected = translation_block_rect(3, 4, k, delta, radial_lut=lut) @ states
-    assert_allclose(asnumpy(actual)[0], expected, rtol=2e-12, atol=2e-12)
+    expected = [translation_block_rect(3, 4, k, d, radial_lut=lut) @ states for d in deltas]
+    assert_allclose(asnumpy(actual), expected, rtol=2e-12, atol=2e-12)
 
 
 @pytest.mark.gpu

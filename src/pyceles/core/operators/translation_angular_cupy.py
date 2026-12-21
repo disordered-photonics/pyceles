@@ -1,4 +1,4 @@
-"""Shared normalized Legendre preparation and CUDA device recurrence."""
+"""Shared normalized Legendre and azimuthal recurrences for CUDA translations."""
 
 from __future__ import annotations
 
@@ -22,6 +22,28 @@ def _translation_legendre_coefficients(max_degree: int, dtype: Any = np.float64)
     if degree:
         alpha[0] = np.sqrt(3.0)  # P_1^0 from P_0^0; the CPU special-cases this step.
     return np.asarray(np.concatenate((diagonal, alpha, beta)), dtype=dtype)
+
+
+_TRANSLATION_AZIMUTH_SOURCE = r"""
+// Positive powers of (x + i y)/rho suffice. On the axis every nonzero
+// order vanishes in the Legendre factor. Restart for each displacement.
+template <int Orders, typename Accum, typename Real>
+__device__ __forceinline__ void translation_azimuth_powers(
+    Accum x, Accum y, Accum rho, Real* cosine, Real* sine
+) {
+    const Accum u = rho > 0 ? x / rho : 1;
+    const Accum v = rho > 0 ? y / rho : 0;
+    Accum cm = 1, sm = 0;
+    #pragma unroll
+    for (int m = 0; m < Orders; ++m) {
+        cosine[m] = cm;
+        sine[m] = sm;
+        const Accum next = cm * u - sm * v;
+        sm = sm * u + cm * v;
+        cm = next;
+    }
+}
+"""
 
 
 # CELES/Doicu normalized P_l^m, without the Condon--Shortley phase.

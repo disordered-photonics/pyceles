@@ -32,6 +32,7 @@ from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
 from .radial_policy import NativeRadialInterval
 from .reception import ReceivingCallback, _receiving_targets
 from .translation_angular_cupy import (
+    _TRANSLATION_AZIMUTH_SOURCE,
     _TRANSLATION_LEGENDRE_COLUMN_SOURCE,
     _translation_legendre_coefficients,
 )
@@ -85,11 +86,10 @@ def _receive_near_pairs_kernel(
     accum_t = "float" if np.dtype(accum_dtype_name) == np.dtype(np.complex64) else "double"
     n_orders = degree + 1
     n_p_pdm = n_orders * (n_orders + 1) // 2
-    n_phase = 2 * n_orders - 1
-    sincos_fn = "sincosf" if real_t == "float" else "sincos"
     hypot_fn = "hypotf" if real_t == "float" else "hypot"
     source = f"""
     #include <cupy/complex.cuh>
+    {_TRANSLATION_AZIMUTH_SOURCE}
     {_TRANSLATION_LEGENDRE_COLUMN_SOURCE}
 
     __device__ {complex_t} bessel_lookup_linear(
@@ -154,12 +154,11 @@ def _receive_near_pairs_kernel(
         __shared__ {real_t} r_shared;
         __shared__ {real_t} ct_shared;
         __shared__ {real_t} st_shared;
-        __shared__ {real_t} phi_shared;
         __shared__ {real_t} re_radial_shared[{n_orders}];
         __shared__ {real_t} im_radial_shared[{n_orders}];
         __shared__ {real_t} p_pdm_shared[{n_p_pdm}];
-        __shared__ {real_t} cos_mphi_shared[{n_phase}];
-        __shared__ {real_t} sin_mphi_shared[{n_phase}];
+        __shared__ {real_t} cos_mphi_shared[{n_orders}];
+        __shared__ {real_t} sin_mphi_shared[{n_orders}];
 
         if (tid == 0) {{
             const {real_t} dx = pair_deltas[3 * pair_idx + 0];
@@ -168,13 +167,11 @@ def _receive_near_pairs_kernel(
             const {real_t} rr = sqrt(dx * dx + dy * dy + dz * dz);
             r_shared = rr;
             if (rr > ({real_t})0.0) {{
+                const {real_t} rho = {hypot_fn}(dx, dy);
                 ct_shared = dz / rr;
-                st_shared = {hypot_fn}(dx, dy) / rr;
-                phi_shared = atan2(dy, dx);
-            }} else {{
-                ct_shared = ({real_t})1.0;
-                st_shared = ({real_t})0.0;
-                phi_shared = ({real_t})0.0;
+                st_shared = rho / rr;
+                translation_azimuth_powers<{n_orders}, {accum_t}>(
+                    dx, dy, rho, cos_mphi_shared, sin_mphi_shared);
             }}
         }}
         __syncthreads();
@@ -194,16 +191,6 @@ def _receive_near_pairs_kernel(
         for (int m = tid; m < {n_orders}; m += n_threads) {{
             translation_legendre_column<{real_t}>(m, {n_orders} - 1, ct_shared, st_shared, legendre_coeffs, p_pdm_shared);
         }}
-        if (tid == 0) {{
-            for (int dm = -{degree}; dm <= {degree}; ++dm) {{
-                const int phase_idx = dm + {degree};
-                {real_t} s_val;
-                {real_t} c_val;
-                {sincos_fn}(({real_t})dm * phi_shared, &s_val, &c_val);
-                cos_mphi_shared[phase_idx] = c_val;
-                sin_mphi_shared[phase_idx] = s_val;
-            }}
-        }}
         __syncthreads();
 
         constexpr int width = {lanes_per_mode};
@@ -211,10 +198,10 @@ def _receive_near_pairs_kernel(
         const unsigned mask = (0xffffffffu >> (32 - width)) << (tid % 32 - lane);
         const {complex_t}* source = coefficients + sources[pair_idx] * source_stride;
         for (int out_idx = tid / width; out_idx < n_out_modes; out_idx += n_threads / width) {{
-            complex<{accum_t}> sum(0, 0);
+            {accum_t} re = 0, im = 0;
             for (int in_idx = lane; in_idx < n_in_modes; in_idx += width) {{
                 const int delta_m = mode_m_in[in_idx] - mode_m_out[out_idx];
-                const int phase_idx = delta_m + {degree};
+                const int abs_dm = abs(delta_m);
                 const int table_idx = out_idx * n_in_modes + in_idx;
                 const int base = pair_offset[table_idx];
                 const int p_min = pair_pmin[table_idx];
@@ -224,24 +211,23 @@ def _receive_near_pairs_kernel(
                 for (int ip = 0; ip < p_count; ++ip) {{
                     const int p = p_min + 2 * ip;
                     const int ab_idx = base + ip;
-                    const {real_t} plm = p_pdm_shared[p * (p + 1) / 2 + abs(delta_m)];
+                    const {real_t} plm = p_pdm_shared[p * (p + 1) / 2 + abs_dm];
                     const {real_t} re_abp = re_ab[ab_idx] * plm;
                     const {real_t} im_abp = im_ab[ab_idx] * plm;
                     const {real_t} re_abpr = re_abp * re_radial_shared[p] - im_abp * im_radial_shared[p];
                     const {real_t} im_abpr = re_abp * im_radial_shared[p] + im_abp * re_radial_shared[p];
-                    const {real_t} re_phase =
-                        re_abpr * cos_mphi_shared[phase_idx] - im_abpr * sin_mphi_shared[phase_idx];
-                    const {real_t} im_phase =
-                        re_abpr * sin_mphi_shared[phase_idx] + im_abpr * cos_mphi_shared[phase_idx];
-                    re_acc += re_phase;
-                    im_acc += im_phase;
+                    re_acc += re_abpr;
+                    im_acc += im_abpr;
                 }}
                 // Finish each translation element in compute precision before widening.
+                const {real_t} c = cos_mphi_shared[abs_dm];
+                const {real_t} s = delta_m < 0 ? -sin_mphi_shared[abs_dm] : sin_mphi_shared[abs_dm];
+                const {accum_t} tr = re_acc * c - im_acc * s;
+                const {accum_t} ti = re_acc * s + im_acc * c;
                 const {complex_t} coefficient = source[in_idx * mode_stride];
-                sum += complex<{accum_t}>(re_acc, im_acc) *
-                       complex<{accum_t}>(coefficient.real(), coefficient.imag());
+                re += tr * coefficient.real() - ti * coefficient.imag();
+                im += tr * coefficient.imag() + ti * coefficient.real();
             }}
-            {accum_t} re = sum.real(), im = sum.imag();
             for (int offset = width / 2; offset > 0; offset /= 2) {{
                 re += __shfl_down_sync(mask, re, offset, width);
                 im += __shfl_down_sync(mask, im, offset, width);
