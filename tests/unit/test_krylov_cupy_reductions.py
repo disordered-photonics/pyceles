@@ -147,6 +147,42 @@ def test_block_projection_packs_into_owned_accumulation_workspace(
     np.testing.assert_array_equal(cupy.asnumpy(values), values_host[::2])
 
 
+@pytest.mark.parametrize("p", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize(
+    "storage,accum",
+    [(np.complex64, np.complex64), (np.complex64, np.complex128), (np.complex128, np.complex128)],
+)
+def test_block_projection_matches_dense_adjoint(cupy_runtime, p, storage, accum):
+    cp, _ = cupy_runtime
+    rng = np.random.default_rng(42)
+    n = 2053
+    blocks = 5
+    data = rng.standard_normal((blocks + 1, n, p, 2)).view(np.complex128)[..., 0].astype(storage)
+    basis, w = data[:-1], data[-1]
+    packed = basis.transpose(1, 0, 2).reshape(n, blocks * p)
+    expected = packed.astype(np.complex128).conj().T @ w.astype(np.complex128)
+    # Force two partitions with multiple grid strides and an uneven final row.
+    result = _block_basis_projection(
+        cp.asarray(basis),
+        cp.asarray(w),
+        cupy=cp,
+        accum_dtype=np.dtype(accum),
+        workspace_bytes=2 * blocks * p * p * np.dtype(accum).itemsize,
+    )
+    assert result.dtype == accum
+    tol = 2e-6 if accum == np.complex64 else 2e-14
+    np.testing.assert_allclose(cp.asnumpy(result), expected, atol=tol * np.sqrt(n), rtol=tol)
+
+
+def test_block_projection_widens_before_multiplication(cupy_runtime):
+    cp, _ = cupy_runtime
+    eps = 2.0**-23
+    basis = cp.asarray([[[1 + eps, 0], [1, 0]]], dtype=cp.complex64)
+    w = cp.asarray([[1 - eps, 0], [-1, 0]], dtype=cp.complex64)
+    result = _block_basis_projection(basis, w, cupy=cp, accum_dtype=np.dtype(np.complex128))
+    np.testing.assert_array_equal(cp.asnumpy(result), [[-(eps**2), 0], [0, 0]])
+
+
 def test_block_update_rounds_after_cancellation(cupy_runtime):
     cupy, _ = cupy_runtime
     basis = cupy.ones((2, 5, 2), dtype=cupy.complex64)

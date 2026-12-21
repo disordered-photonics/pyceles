@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- CuPy block GMRES projects narrow contiguous blocks with a fused reduction,
+  retaining accumulation precision without packing the active basis.
 - Finite and periodic near-field classification batch containment tests
   and share the sphere boundary check with internal-field evaluation.
 - Homogeneous sphere interiors reuse adjacent SciPy radial samples and share

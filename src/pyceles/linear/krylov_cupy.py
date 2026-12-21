@@ -369,6 +369,59 @@ def _mgs(
     return w
 
 
+@cache
+def _block_projection_kernel(width: int, storage: str, accum: str) -> Any:
+    """Reduce one basis column against all RHS columns for small blocks."""
+    from pyceles._optional import import_cupy
+
+    cupy, _ = import_cupy()
+    scalar = "float" if storage == "complex64" else "double"
+    wide = "float" if accum == "complex64" else "double"
+    source = f"""
+    #include <cupy/complex.cuh>
+    using Value = complex<{scalar}>;
+    using Sum = complex<{wide}>;
+    constexpr int P = {width};
+    extern "C" __global__ void block_projection(
+        const Value* basis, const Value* w, long long n, Sum* partial
+    ) {{
+        const int tid = threadIdx.x;
+        const int lane = tid % 32;
+        const int col = blockIdx.y;
+        const Value* v = basis + (col / P) * n * P + col % P;
+        Sum dots[P] = {{}};
+        for (long long row = blockIdx.x * blockDim.x + tid; row < n;
+             row += gridDim.x * blockDim.x) {{
+            const Sum left = conj(Sum(v[row * P]));
+            #pragma unroll
+            for (int j = 0; j < P; ++j)
+                dots[j] += left * Sum(w[row * P + j]);
+        }}
+        __shared__ {wide} re[8][P], im[8][P];
+        #pragma unroll
+        for (int j = 0; j < P; ++j) {{
+            {wide} x = dots[j].real(), y = dots[j].imag();
+            for (int delta = 16; delta; delta /= 2) {{
+                x += __shfl_down_sync(0xffffffff, x, delta);
+                y += __shfl_down_sync(0xffffffff, y, delta);
+            }}
+            if (!lane) {{
+                re[tid / 32][j] = x;
+                im[tid / 32][j] = y;
+            }}
+        }}
+        __syncthreads();
+        if (tid < P) {{
+            Sum total(0, 0);
+            for (int warp = 0; warp < 8; ++warp)
+                total += Sum(re[warp][tid], im[warp][tid]);
+            partial[(blockIdx.x * gridDim.y + col) * P + tid] = total;
+        }}
+    }}
+    """
+    return cupy.RawKernel(source, "block_projection")
+
+
 def _block_basis_projection(
     v_blocks: Any,
     w: Any,
@@ -377,13 +430,7 @@ def _block_basis_projection(
     accum_dtype: np.dtype,
     workspace_bytes: int = 64 * 1024**2,
 ) -> Any:
-    """Return ``V^H w`` for a block basis without widening all of ``V``.
-
-    ``v_blocks`` has shape ``(n_blocks, n, p)``.  Only bounded slices of the
-    unknown dimension are promoted to accumulation precision; this avoids the
-    ``O(n * restart * p)`` complex128 temporary previously created on every
-    block-Arnoldi step.
-    """
+    """Return V^H w from (blocks, n, p) storage, widening before products."""
 
     basis = cupy.asarray(v_blocks)
     values = cupy.asarray(w)
@@ -392,11 +439,29 @@ def _block_basis_projection(
         raise ValueError(
             f"Block projection input must have shape ({n}, {p}). Got {tuple(values.shape)}."
         )
-    coefficients = cupy.zeros((n_blocks * p, p), dtype=accum_dtype)
-    if n_blocks == 0 or n == 0:
-        return coefficients
+    shape = (n_blocks * p, p)
+    if not n_blocks or not n or not p:
+        return cupy.zeros(shape, dtype=accum_dtype)
 
+    # One CTA per basis column and row partition. Wider blocks lose the
+    # benefit of register reuse as column loads become increasingly strided.
     itemsize = int(np.dtype(accum_dtype).itemsize)
+    parts = min((n + 511) // 512, workspace_bytes // (n_blocks * p * p * itemsize))
+    if (
+        p <= 4
+        and n_blocks * p <= 65535
+        and parts > 0
+        and is_cupy_array(basis)
+        and basis.flags.c_contiguous
+        and values.flags.c_contiguous
+        and basis.dtype == values.dtype
+    ):
+        partial = cupy.empty((parts, *shape), dtype=accum_dtype)
+        kernel = _block_projection_kernel(p, basis.dtype.name, np.dtype(accum_dtype).name)
+        kernel((parts, n_blocks * p), (256,), (basis, values, np.int64(n), partial))
+        return partial.sum(axis=0)
+
+    coefficients = cupy.zeros(shape, dtype=accum_dtype)
     live_columns = max(1, n_blocks * p + p)
     chunk = max(1, min(n, int(workspace_bytes) // (live_columns * itemsize)))
     for start in range(0, n, chunk):
