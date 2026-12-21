@@ -82,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Mixed-precision CuPy modified Gram-Schmidt preserves residual components
+  when the real or imaginary part of a projection product cancels.
 - Periodic exterior fields use the slab boundaries as reference planes to
   avoid overflow from evanescent waves when the slab is far from the origin.
 - Native CuPy block GMRES retains accumulation precision through projection

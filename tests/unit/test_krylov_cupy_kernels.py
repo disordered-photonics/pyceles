@@ -64,6 +64,19 @@ def test_mixed_mgs_update_preserves_small_residual(cupy_runtime):
     np.testing.assert_array_equal(cupy.asnumpy(updated), np.full(3, -epsilon, dtype=np.complex64))
 
 
+def test_mixed_mgs_update_preserves_components_through_product_cancellation(cupy_runtime):
+    cupy, _ = cupy_runtime
+    large = float(2**55)
+    basis = cupy.asarray([1 + 1j, 1 - 1j], dtype=cupy.complex64)
+    values = cupy.asarray([1, 1j], dtype=cupy.complex64)
+    coefficient = cupy.asarray(large + 1j * large, dtype=cupy.complex128)
+    updated = _mgs_update_kernel("complex64", "complex128")(values, basis, coefficient)
+    expected = np.asarray([1 - 2j * large, -2 * large + 1j], dtype=np.complex64)
+    np.testing.assert_array_equal(cupy.asnumpy(updated), expected)
+    np.testing.assert_array_equal(cupy.asnumpy(values), [1, 1j])
+    np.testing.assert_array_equal(cupy.asnumpy(basis), [1 + 1j, 1 - 1j])
+
+
 def _reference_step(h, cs, sn, g, col: int) -> float:
     for row in range(col):
         a, b = h[col, row], h[col, row + 1]

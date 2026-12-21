@@ -230,13 +230,10 @@ def _mgs_update_kernel(operator_dtype_name: str, accum_dtype_name: str) -> Any:
         )
     expression = "y = x - alpha * basis"
     if operator_dtype.name != accum_dtype_name:
-        # Keep the subtraction in double precision and let each component
-        # use fused multiply-adds before rounding into the stored vector.
-        expression = """
-        const double re = (x.real() - alpha.real() * basis.real()) + alpha.imag() * basis.imag();
-        const double im = (x.imag() - alpha.real() * basis.imag()) - alpha.imag() * basis.real();
-        y = complex<float>(re, im);
-        """
+        # Finish the complex product before subtracting it from x. In
+        # particular, a cancelling component of the product must not erase
+        # an already representable component of x.
+        expression = "y = complex<float>(complex<double>(x) - alpha * complex<double>(basis))"
     return cupy.ElementwiseKernel(
         f"{operator_dtype.name} x, {operator_dtype.name} basis, {accum_dtype_name} alpha",
         f"{operator_dtype.name} y",
