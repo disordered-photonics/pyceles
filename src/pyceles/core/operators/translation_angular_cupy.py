@@ -24,6 +24,28 @@ def _translation_legendre_coefficients(max_degree: int, dtype: Any = np.float64)
     return np.asarray(np.concatenate((diagonal, alpha, beta)), dtype=dtype)
 
 
+_TRANSLATION_RADIAL_SUM_SOURCE = r"""
+// Same-polarization angular coefficients are real and cross-polarization
+// coefficients are imaginary. Accumulate their real multipliers before
+// applying the common azimuthal phase and the cross term's factor of i.
+template <typename Real>
+__device__ __forceinline__ complex<Real> translation_radial_sum(
+    int pair, int abs_dm, const int* offsets, const int* starts, const int* counts,
+    const Real* weights, const Real* plm, const Real* h_re, const Real* h_im
+) {
+    const int base = offsets[pair], start = starts[pair];
+    Real re = 0, im = 0;
+    for (int ip = 0; ip < counts[pair]; ++ip) {
+        const int p = start + 2 * ip;
+        const Real v = weights[base + ip] * plm[p * (p + 1) / 2 + abs_dm];
+        re += v * h_re[p];
+        im += v * h_im[p];
+    }
+    return complex<Real>(re, im);
+}
+"""
+
+
 _TRANSLATION_AZIMUTH_SOURCE = r"""
 // Positive powers of (x + i y)/rho suffice. On the axis every nonzero
 // order vanishes in the Legendre factor. Restart for each displacement.

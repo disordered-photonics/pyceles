@@ -55,6 +55,7 @@ from .mode_metadata import compact_translation_data
 from .radial_cupy import pack_linear_radial_lut, validate_packed_radial_layout
 from .translation_angular_cupy import (
     _TRANSLATION_LEGENDRE_COLUMN_SOURCE,
+    _TRANSLATION_RADIAL_SUM_SOURCE,
     _translation_legendre_coefficients,
 )
 
@@ -1152,19 +1153,12 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
     output_particle = "src_particle_shared" if adjoint else "dst_particle_shared"
     delta_m_expr = "m_out - mode_m[n_in]" if adjoint else "mode_m[n_in] - m_out"
     pair_index_expr = "n_in * nmodes + n_out" if adjoint else "n_out * nmodes + n_in"
-    re_accum = (
-        "re_incr += re_phase * re_x_tmp + im_phase * im_x_tmp;"
-        if adjoint
-        else "re_incr += re_phase * re_x_tmp - im_phase * im_x_tmp;"
-    )
-    im_accum = (
-        "im_incr += re_phase * im_x_tmp - im_phase * re_x_tmp;"
-        if adjoint
-        else "im_incr += re_phase * im_x_tmp + im_phase * re_x_tmp;"
-    )
+    cross_offset = "scalar_modes * nmodes" if adjoint else "scalar_modes"
+    imag_sign = "-" if adjoint else ""
     source = f"""
     #include <cupy/complex.cuh>
     {_TRANSLATION_LEGENDRE_COLUMN_SOURCE}
+    {_TRANSLATION_RADIAL_SUM_SOURCE}
 
     __device__ {real_t} hankel_lookup_linear(
         const int p,
@@ -1217,7 +1211,10 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
         {complex_t}* y
     ) {{
         const int n_out = blockIdx.x * blockDim.x + threadIdx.x;
-        const bool active = (n_out < nmodes);
+        // Each lane owns both polarizations of one (l,m) output.
+        const int scalar_modes = nmodes / 2;
+        const long long pol_stride = (long long)scalar_modes * nrhs;
+        const bool active = (n_out < scalar_modes);
         __shared__ {real_t} re_h_shared[{n_orders}];
         __shared__ {real_t} im_h_shared[{n_orders}];
         __shared__ {real_t} p_pdm_shared[{n_p_pdm}];
@@ -1294,45 +1291,42 @@ def _exact_leaf_pairs_raw_kernel(lmax: int, near_dtype_name: str, adjoint: bool 
                         __syncthreads();
 
                         if (active) {{
-                            {real_t} re_incr = ({real_t})0.0;
-                            {real_t} im_incr = ({real_t})0.0;
-                            for (int n_in = 0; n_in < nmodes; ++n_in) {{
-                                const long long x_idx =
-                                    (((long long){input_particle} * nmodes + n_in) * nrhs) + rhs;
-                                const {complex_t} x_tmp = x[x_idx];
-                                const {real_t} re_x_tmp = x_tmp.real();
-                                const {real_t} im_x_tmp = x_tmp.imag();
+                            {complex_t} m_sum(0, 0), n_sum(0, 0);
+                            for (int n_in = 0; n_in < scalar_modes; ++n_in) {{
                                 const int delta_m = {delta_m_expr};
                                 const int phase_idx = delta_m + 2 * {lmax};
-                                const int pair_table_idx = {pair_index_expr};
-                                const int base = pair_offset[pair_table_idx];
-                                const int p_min = pair_pmin[pair_table_idx];
-                                const int p_count = pair_pcount[pair_table_idx];
-                                for (int ip = 0; ip < p_count; ++ip) {{
-                                    const int p = p_min + 2 * ip;
-                                    const int ab_idx = base + ip;
-                                    const {real_t} plm =
-                                        p_pdm_shared[p * (p + 1) / 2 + abs(delta_m)];
-                                    const {real_t} re_abp = re_ab[ab_idx] * plm;
-                                    const {real_t} im_abp = im_ab[ab_idx] * plm;
-                                    const {real_t} re_abph =
-                                        re_abp * re_h_shared[p] - im_abp * im_h_shared[p];
-                                    const {real_t} im_abph =
-                                        re_abp * im_h_shared[p] + im_abp * re_h_shared[p];
-                                    const {real_t} re_phase =
-                                        re_abph * cos_mphi_shared[phase_idx] - im_abph * sin_mphi_shared[phase_idx];
-                                    const {real_t} im_phase =
-                                        re_abph * sin_mphi_shared[phase_idx] + im_abph * cos_mphi_shared[phase_idx];
-                                    {re_accum}
-                                    {im_accum}
-                                }}
+                                const int pair_a = {pair_index_expr};
+                                const int pair_b = pair_a + {cross_offset};
+                                const int dm = abs(delta_m);
+                                const auto sum_a = translation_radial_sum(
+                                    pair_a, dm, pair_offset, pair_pmin, pair_pcount,
+                                    re_ab, p_pdm_shared, re_h_shared, im_h_shared);
+                                const auto sum_b = translation_radial_sum(
+                                    pair_b, dm, pair_offset, pair_pmin, pair_pcount,
+                                    im_ab, p_pdm_shared, re_h_shared, im_h_shared);
+                                const {real_t} c = cos_mphi_shared[phase_idx];
+                                const {real_t} s = sin_mphi_shared[phase_idx];
+                                // Rotate A and iB, then conjugate for the adjoint.
+                                const {complex_t} a(
+                                    sum_a.real() * c - sum_a.imag() * s,
+                                    {imag_sign}(sum_a.real() * s + sum_a.imag() * c));
+                                const {complex_t} b(
+                                    -sum_b.imag() * c - sum_b.real() * s,
+                                    {imag_sign}(-sum_b.imag() * s + sum_b.real() * c));
+                                const long long i =
+                                    ((long long){input_particle} * nmodes + n_in) * nrhs + rhs;
+                                const {complex_t} xm = x[i], xn = x[i + pol_stride];
+                                m_sum += a * xm + b * xn;
+                                n_sum += b * xm + a * xn;
                             }}
-
-                            const long long y_idx =
-                                (((long long){output_particle} * nmodes + n_out) * nrhs) + rhs;
-                            {real_t}* y_ptr = reinterpret_cast<{real_t}*>(&y[y_idx]);
-                            atomicAdd(y_ptr + 0, re_incr);
-                            atomicAdd(y_ptr + 1, im_incr);
+                            const long long j =
+                                ((long long){output_particle} * nmodes + n_out) * nrhs + rhs;
+                            {real_t}* ym = reinterpret_cast<{real_t}*>(&y[j]);
+                            {real_t}* yn = reinterpret_cast<{real_t}*>(&y[j + pol_stride]);
+                            atomicAdd(ym, m_sum.real());
+                            atomicAdd(ym + 1, m_sum.imag());
+                            atomicAdd(yn, n_sum.real());
+                            atomicAdd(yn + 1, n_sum.imag());
                         }}
                         __syncthreads();
                     }}
@@ -2008,7 +2002,7 @@ def _exact_leaf_launch_context(
     return _ExactLeafLaunchContext(
         kernel=_exact_leaf_pairs_raw_kernel(int(prepared.lmax), near_dtype.str, bool(adjoint)),
         real_scalar_type=real_scalar_type,
-        threads=max(warp_size, min(max_threads, nm)),
+        threads=max(warp_size, min(max_threads, nm // 2)),
         max_grid_y=int(props["maxGridSize"][1]),
         max_grid_z=int(props["maxGridSize"][2]),
     )
@@ -2033,7 +2027,7 @@ def _launch_exact_leaf_pairs(
         return
 
     grid_y = min(n_leaf_pairs, int(launch.max_grid_y))
-    blocks_x = max(1, (nm + int(launch.threads) - 1) // int(launch.threads))
+    blocks_x = max(1, (nm // 2 + int(launch.threads) - 1) // int(launch.threads))
     grid_z = min(max(1, nrhs), int(launch.max_grid_z))
     scalar = launch.real_scalar_type
     near = prepared.near_pairs

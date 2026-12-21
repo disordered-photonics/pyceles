@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- CuPy MLFMM exact-near translations now share radial sums across both
+  polarizations in forward and adjoint actions. Summation order changes
+  can cause small floating-point differences.
 - Layered sphere interiors share the fused CuPy angular contraction with
   homogeneous spheres. Material-weighted radial factors are combined in
   double precision before storage, and batching accounts for the fused layout.

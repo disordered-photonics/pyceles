@@ -164,7 +164,8 @@ def test_guarded_near_storage_preserves_single_precision_gpu_actions(cupy_runtim
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_high_order_native_near_recurrence_against_reference(cupy_runtime, dtype):
+@pytest.mark.parametrize("lmax", [1, 8])
+def test_native_near_contraction_against_reference(cupy_runtime, dtype, lmax):
     cupy, _ = cupy_runtime
     # Separate compact near clusters by a large extent, forcing sampled depth
     # two while retaining near pairs at nontrivial angular directions.
@@ -177,7 +178,6 @@ def test_high_order_native_near_recurrence_against_reference(cupy_runtime, dtype
             [124.0, 123.0, 134.0],
         ]
     )
-    lmax = 8
     host = prepare_mlfmm_coupling(
         lmax=lmax,
         k=1.1 + 0.01j,
@@ -190,8 +190,13 @@ def test_high_order_native_near_recurrence_against_reference(cupy_runtime, dtype
     assert isinstance(host, MLFMMCouplingOperator)
     device = prepare_mlfmm_cupy_coupling(host)
     rng = np.random.default_rng(92)
-    shape = (len(positions), n_modes(lmax), 2)
+    shape = (len(positions), n_modes(lmax), 3)
     x = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(dtype)
+    # Isolate each polarization and keep the weak RHS independently observable.
+    half = n_modes(lmax) // 2
+    x[:, half:, 1] = 0
+    x[:, :half, 2] = 0
+    x[:, :, 2] *= 1e-8
     for adjoint in (False, True):
         expected = _exact_leaf_near_apply(
             lmax=lmax,
@@ -213,6 +218,7 @@ def test_high_order_native_near_recurrence_against_reference(cupy_runtime, dtype
             )
         ).astype(np.complex128)
         assert np.isfinite(actual).all()
-        assert np.linalg.norm(expected) > 0
         tolerance = 5e-5 if dtype == np.complex64 else 2e-12
-        assert np.linalg.norm(actual - expected) <= tolerance * np.linalg.norm(expected)
+        norms = np.linalg.norm(expected, axis=(0, 1))
+        assert np.all(norms > 0)
+        assert np.all(np.linalg.norm(actual - expected, axis=(0, 1)) <= tolerance * norms)

@@ -33,6 +33,7 @@ from .radial_cupy import pack_linear_radial_lut, require_linear_radial_lut
 from .translation_angular_cupy import (
     _TRANSLATION_AZIMUTH_SOURCE,
     _TRANSLATION_LEGENDRE_COLUMN_SOURCE,
+    _TRANSLATION_RADIAL_SUM_SOURCE,
     _translation_legendre_coefficients,
 )
 
@@ -127,6 +128,7 @@ def _source_parallel_kernel(
 
 {_TRANSLATION_AZIMUTH_SOURCE}
 {_TRANSLATION_LEGENDRE_COLUMN_SOURCE}
+{_TRANSLATION_RADIAL_SUM_SOURCE}
 
 extern "C" __global__ void {name}(
     const int ns, const int nrhs,
@@ -237,32 +239,18 @@ extern "C" __global__ void {name}(
                         const int abs_dm = delta_m < 0 ? -delta_m : delta_m;
                         const int pair_a = {pair};
                         const int pair_b = pair_a + {cross_offset};
-                        {real_type} a_re = 0, a_im = 0;
-                        {real_type} b_re = 0, b_im = 0;
-                        const int base_a = pair_offset[pair_a];
-                        const int start_a = pair_pmin[pair_a];
-                        for (int ip = 0; ip < pair_pcount[pair_a]; ++ip) {{
-                            const int p = start_a + 2 * ip;
-                            const {real_type} v = re_ab[base_a + ip] *
-                                p_pdm[p * (p + 1) / 2 + abs_dm];
-                            a_re += v * re_h_local[p];
-                            a_im += v * im_h_local[p];
-                        }}
-                        const int base_b = pair_offset[pair_b];
-                        const int start_b = pair_pmin[pair_b];
-                        for (int ip = 0; ip < pair_pcount[pair_b]; ++ip) {{
-                            const int p = start_b + 2 * ip;
-                            const {real_type} v = im_ab[base_b + ip] *
-                                p_pdm[p * (p + 1) / 2 + abs_dm];
-                            b_re += v * re_h_local[p];
-                            b_im += v * im_h_local[p];
-                        }}
+                        const auto sum_a = translation_radial_sum(
+                            pair_a, abs_dm, pair_offset, pair_pmin, pair_pcount,
+                            re_ab, p_pdm, re_h_local, im_h_local);
+                        const auto sum_b = translation_radial_sum(
+                            pair_b, abs_dm, pair_offset, pair_pmin, pair_pcount,
+                            im_ab, p_pdm, re_h_local, im_h_local);
                         const {real_type} c = cos_mphi[abs_dm];
                         const {real_type} s = delta_m < 0 ? -sin_mphi[abs_dm] : sin_mphi[abs_dm];
-                        const {accum_real_type} ar = a_re * c - a_im * s;
-                        const {accum_real_type} ai = {imag_sign}(a_re * s + a_im * c);
-                        const {accum_real_type} br = -b_im * c - b_re * s;
-                        const {accum_real_type} bi = {imag_sign}(-b_im * s + b_re * c);
+                        const {accum_real_type} ar = sum_a.real() * c - sum_a.imag() * s;
+                        const {accum_real_type} ai = {imag_sign}(sum_a.real() * s + sum_a.imag() * c);
+                        const {accum_real_type} br = -sum_b.imag() * c - sum_b.real() * s;
+                        const {accum_real_type} bi = {imag_sign}(-sum_b.imag() * s + sum_b.real() * c);
                         #pragma unroll
                         for (int rr = 0; rr < {rhs_tile}; ++rr) {{
                             const int xm = n2 * {rhs_tile} + rr;
