@@ -455,6 +455,8 @@ def gcro_cupy_native(
                 # extraction.  ``empty`` storage must never leak an
                 # uninitialized vector into that small restart calculation.
                 V[col + 1, :] = cupy.asarray(0.0, dtype=op_dtype)
+            # The next operator application can reuse this vector's storage.
+            del w
             if h_next <= eps * max(initial_w_norm, eps):
                 H_rot[col, col + 1] = cupy.asarray(0.0, dtype=acc_dtype)
                 cycle_breakdown = True
@@ -500,13 +502,16 @@ def gcro_cupy_native(
         else:
             x = _basis_update(x, y, V[:k_used, :])
 
-        terminal_by_proxy = bool(
-            cycle_breakdown or proxy_abs <= target_abs or iterations >= maxiter_total
-        )
+        can_restart = not cycle_breakdown and iterations < maxiter_total
+        terminal_by_proxy = not can_restart or proxy_abs <= target_abs
         # GCRO needs the physical residual whenever another augmented cycle may
         # follow.  At a terminal boundary the public flag may omit only that
         # final diagnostic/application.
         verify_true = (not terminal_by_proxy) or bool(compute_final_residual)
+        # A failed residual check can still require harmonic extraction.
+        # Otherwise release the Arnoldi basis before applying the operator.
+        if not can_restart:
+            V = None
         if verify_true:
             residual = b_vec - apply(x)
             residual_norm = _norm(residual, cupy=cupy, accum_dtype=acc_dtype)
@@ -525,7 +530,7 @@ def gcro_cupy_native(
             del V, H_rot, Hbar, coupling, cs, sn, g, y
             break
 
-        if verify_true and not cycle_breakdown and iterations < maxiter_total:
+        if verify_true and can_restart:
             candidate = _harmonic_recycle_pair(
                 arnoldi_rows=V[: k_used + 1, :],
                 hbar=Hbar[: k_used + 1, :k_used],

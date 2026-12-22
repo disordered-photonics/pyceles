@@ -152,6 +152,7 @@ def _numpy_krylov_reduction_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
 def _fake_cupy_numpy_backend():
     class _FakeCuPy:
         any = staticmethod(np.any)
+        array = staticmethod(np.array)
 
         @staticmethod
         def asarray(x, dtype=None, order=None):
@@ -161,10 +162,6 @@ def _fake_cupy_numpy_backend():
         @staticmethod
         def asnumpy(x):
             return np.asarray(x)
-
-        @staticmethod
-        def array(x, dtype=None):
-            return np.array(x, dtype=dtype)
 
         @staticmethod
         def zeros_like(x, dtype=None):
@@ -2213,3 +2210,45 @@ def test_native_cupy_restarts_release_all_basis_views(method, identity_precondit
     assert live_before_allocation == [0, 0]
     assert all(ref() is None for ref in basis_refs)
     np.testing.assert_array_equal(b, before)
+
+
+@pytest.mark.fake_gpu
+@pytest.mark.parametrize("breakdown", [False, True])
+def test_gcro_releases_terminal_basis_before_final_residual(breakdown):
+    from pyceles.linear._gcro_cupy import gcro_cupy_native
+
+    n = 5
+    basis_refs: list[weakref.ReferenceType[np.ndarray]] = []
+    live_at_apply: list[int] = []
+
+    cupy = _fake_cupy_numpy_backend()
+
+    def tracked_empty(shape, dtype=None):
+        array = np.empty(shape, dtype=dtype)
+        if shape == (3, n):
+            basis_refs.append(weakref.ref(array))
+        return array
+
+    cupy.empty = tracked_empty
+
+    diagonal = np.arange(2, n + 2, dtype=np.complex128)
+    rhs = np.ones(n, dtype=np.complex128)
+    if breakdown:
+        rhs[1:] = 0
+
+    def apply(x):
+        live_at_apply.append(sum(ref() is not None for ref in basis_refs))
+        return diagonal * x
+
+    result = gcro_cupy_native(
+        apply, rhs, cupy=cupy, restart=2, maxiter=2, recycle_dim=1, rtol=0.0, atol=0.0
+    )
+    assert result.iterations == (1 if breakdown else 2)
+    assert len(basis_refs) == 1
+    assert live_at_apply == [1] * result.iterations + [0]
+    np.testing.assert_allclose(
+        result.relative_residual,
+        np.linalg.norm(rhs - diagonal * result.x) / np.linalg.norm(rhs),
+        rtol=1e-14,
+        atol=0,
+    )
