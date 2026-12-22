@@ -19,7 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selected-target reception continue to stream fields.
 - CuPy MLFMM budgets account for driver-reported free memory and reusable
   pool storage. Operator peak diagnostics include sampled traversal peaks
-  when stream statistics are enabled.
+  when stream statistics are enabled. The new `frontier_budget_peak_bytes`
+  statistic replaces `frontier_in_flight_peak_bytes` and includes intermediate
+  outgoing fields while they share the frontier budget.
 - CuPy MLFMM leaf emission and reception share the circular polarization
   basis across M and N modes. Both channels use complex128 arithmetic.
 - CuPy dipole fields accumulate electric and magnetic components directly

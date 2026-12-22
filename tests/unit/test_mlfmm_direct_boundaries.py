@@ -508,10 +508,13 @@ def test_leaf_reuse_is_budgeted_and_scoped_to_one_forward_action(
 
     cp, _ = cupy_runtime
     host = direct_hierarchy(3, 1.3 + 0.08j)
-    operator = runtime.prepare_mlfmm_cupy_coupling(host)
+    operator = runtime.prepare_mlfmm_cupy_coupling(
+        host, host_cache_policy=runtime.CuPyMLFMMHostCachePolicy(collect_stream_stats=True)
+    )
     hierarchy = operator.prepared_data.hierarchy
     leaf = hierarchy.levels[hierarchy.leaf_level]
-    payload = leaf.n_boxes * runtime._level_group_bytes_per_box(level=leaf, nrhs=2)
+    sizes = {i: runtime._level_directional_bytes(v, 2) for i, v in hierarchy.levels.items()}
+    payload = sizes[hierarchy.leaf_level]
     rng = np.random.default_rng(42)
     shape = (len(host.positions) * n_modes(1), 2)
     x = cp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
@@ -527,6 +530,12 @@ def test_leaf_reuse_is_budgeted_and_scoped_to_one_forward_action(
     plan = operator._last_stream_memory_plan
     assert plan is not None
     assert plan.leaf_outgoing_bytes == payload
+    assert plan.resident_level == hierarchy.leaf_level
+    assert plan.frontier_reuse_bytes == 0
+    # All incoming levels fit together. The leaf cache is charged to the source.
+    forward_stats = operator._last_stream_stats
+    assert forward_stats is not None
+    assert forward_stats["frontier_budget_peak_bytes"] == sum(sizes.values())
     assert (
         payload + plan.source_outgoing_bytes_budget + plan.frontier_bytes_budget
         <= plan.stream_transient_budget_bytes
@@ -540,12 +549,20 @@ def test_leaf_reuse_is_budgeted_and_scoped_to_one_forward_action(
     assert emissions == [leaf.n_boxes, leaf.n_boxes]
     probe = cp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
     reverse = operator.apply_adjoint(probe)
+    # Reverse traversal holds only one active level at a time.
+    reverse_stats = operator._last_stream_stats
+    assert reverse_stats is not None
+    assert reverse_stats["frontier_budget_peak_bytes"] == max(
+        sizes[i] for i, level in hierarchy.levels.items() if level.far_offset_batches
+    )
     lhs = cp.sum(updated.conj() * probe, axis=0)
     rhs = cp.sum(x.conj() * reverse, axis=0)
     scale = cp.linalg.norm(updated, axis=0) * cp.linalg.norm(probe, axis=0)
     assert bool(cp.all(cp.abs(lhs - rhs) <= 2e-11 * scale))
     assert operator._last_stream_memory_plan is not None
     assert operator._last_stream_memory_plan.leaf_outgoing_bytes == 0
+    assert operator._last_stream_memory_plan.resident_level is None
+    assert operator._last_stream_memory_plan.frontier_reuse_bytes == 0
 
     # Disable only reuse, keeping the allocator policy and source budget.
     resolve = runtime._resolve_sampled_stream_plan
@@ -558,6 +575,8 @@ def test_leaf_reuse_is_budgeted_and_scoped_to_one_forward_action(
     cp.testing.assert_allclose(operator.apply(x), updated, rtol=2e-11, atol=2e-11)
     assert operator._last_stream_memory_plan is not None
     assert operator._last_stream_memory_plan.leaf_outgoing_bytes == 0
+    assert operator._last_stream_memory_plan.resident_level is None
+    assert operator._last_stream_memory_plan.frontier_reuse_bytes == 0
 
 
 @pytest.mark.gpu
@@ -586,9 +605,8 @@ def test_intermediate_outgoing_released_before_descending(
         streamed_far_frontier_bytes_budget=2 * (size + ancestors),
         workspace=None,
         cupy=cp,
-        stream_stats=None,
     )
-    reference = runtime._apply_sampled_far(h, x, **options)
+    reference = runtime._apply_sampled_far(h, x, stream_stats=None, **options)
     visit = runtime._apply_same_level_far_streamed_chunk_group
     observed = []
 
@@ -600,9 +618,15 @@ def test_intermediate_outgoing_released_before_descending(
         return visit(**kwargs)
 
     monkeypatch.setattr(runtime, "_apply_same_level_far_streamed_chunk_group", check_lifetime)
-    actual = runtime._apply_sampled_far(h, x, resident_level=level, **options)
+    stats: dict[str, Any] = {}
+    actual = runtime._apply_sampled_far(h, x, resident_level=level, stream_stats=stats, **options)
     assert observed.count(level) == 1
     assert h.leaf_level in observed
+    assert stats["frontier_budget_peak_bytes"] <= options["streamed_far_frontier_bytes_budget"]
+    assert stats["frontier_budget_peak_bytes"] >= 2 * size + ancestors
+    assert stats["work_sizes_by_level"][str(level)]["outgoing_build_boxes_level_cache"]["sum"] == (
+        h.levels[level].n_boxes
+    )
     error = cp.linalg.norm((actual - reference).reshape(-1, 2), axis=0)
     assert bool(cp.all(error <= 2e-11 * cp.linalg.norm(reference.reshape(-1, 2), axis=0)))
 
@@ -632,6 +656,9 @@ def test_forward_descendant_reservation_preserves_native_action_and_adjoint(
     original_plan = runtime._resolve_sampled_stream_plan
 
     def limited_plan(*args, **kwargs):
+        # Isolate frontier scheduling. A synthetic budget must not retain an
+        # outgoing reservation chosen against the original frontier capacity.
+        kwargs["reuse_outgoing"] = False
         snapshot, plan, chunk, frontier = original_plan(*args, **kwargs)
         return snapshot, replace(plan, frontier_bytes_budget=budget), chunk, frontier
 

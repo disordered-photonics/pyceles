@@ -738,7 +738,25 @@ def test_intermediate_reuse_preserves_source_and_fits_frontier(nrhs: int) -> Non
         assert resolved.frontier_bytes_budget == frontier
         assert resolved.leaf_outgoing_bytes == 0
         idx = resolved.resident_level
-        assert resolved.frontier_reuse_bytes == (hierarchy.levels[idx].n_boxes * row if idx else 0)
+        if idx is None:
+            assert resolved.frontier_reuse_bytes == 0
+        else:
+            assert resolved.frontier_reuse_bytes == hierarchy.levels[idx].n_boxes * row
+            # The selection proof must agree with the actual frontier-cap
+            # policy at every ancestor, not just at the resident level.
+            remaining = frontier
+            for depth in range(hierarchy.hf_start_level, idx + 1):
+                current = hierarchy.levels[depth]
+                cap = runtime._forward_frontier_box_cap(
+                    levels=hierarchy.levels,
+                    level_idx=depth,
+                    leaf_level=hierarchy.leaf_level,
+                    nrhs=nrhs,
+                    bytes_budget=remaining,
+                )
+                assert cap >= current.n_boxes
+                remaining -= runtime._level_directional_bytes(current, nrhs)
+            assert remaining >= resolved.frontier_reuse_bytes
         return idx
 
     # Two ancestors, plus incoming and outgoing rows at the chosen level.

@@ -130,11 +130,17 @@ def test_compact_schedules_retain_only_final_pairs(
         np.testing.assert_array_equal(destination, old_destination)
 
 
-@pytest.mark.parametrize("adjoint", [False, True])
-@pytest.mark.parametrize("source_cap", [2, 10])
+@pytest.mark.parametrize(
+    ("adjoint", "resident", "source_cap"),
+    [(False, False, 2), (False, False, 10), (True, False, 2), (True, False, 10), (False, True, 2)],
+)
 @pytest.mark.parametrize("contiguous", [False, True])
 def test_streamed_far_schedules_match_direct_pairs(
-    monkeypatch: pytest.MonkeyPatch, adjoint: bool, source_cap: int, contiguous: bool
+    monkeypatch: pytest.MonkeyPatch,
+    adjoint: bool,
+    resident: bool,
+    source_cap: int,
+    contiguous: bool,
 ) -> None:
     batches = {
         (1, 0, 0): SimpleNamespace(
@@ -191,13 +197,18 @@ def test_streamed_far_schedules_match_direct_pairs(
         conjugate_weights: bool = False,
         **_kwargs: Any,
     ) -> None:
+        if resident:
+            # Even below the full source cap, M2L reads all global rows in place.
+            assert source.shape == values.shape
+            assert np.shares_memory(source, values)
         diagonal = weights.values
         if conjugate_weights:
             diagonal = diagonal.conj()
         target[rows] += source[source_rows] * diagonal[None, None, :, None]
 
-    monkeypatch.setattr(runtime, "_build_outgoing_subset_streamed", build)
-    monkeypatch.setattr(runtime, "_build_incoming_adjoint_subset_streamed", build)
+    if not resident:
+        monkeypatch.setattr(runtime, "_build_outgoing_subset_streamed", build)
+        monkeypatch.setattr(runtime, "_build_incoming_adjoint_subset_streamed", build)
     monkeypatch.setattr(runtime, "_weighted_gather_add_complex128", accumulate)
     common: dict[str, Any] = dict(
         levels=(level,),
@@ -219,7 +230,10 @@ def test_streamed_far_schedules_match_direct_pairs(
         )
     else:
         runtime._apply_same_level_far_streamed_chunk_group(
-            chunks=chunks, destination_ranges=ranges, **common
+            chunks=chunks,
+            destination_ranges=ranges,
+            cached_outgoing={0: values} if resident else None,
+            **common,
         )
     for (_ids, actual), reference in zip(chunks, expected, strict=True):
         np.testing.assert_allclose(actual, reference, rtol=2e-15, atol=2e-15)
@@ -595,7 +609,7 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
             expected_visits.fill(0)
             expected_visits[selected] = 1
         np.testing.assert_array_equal(visits, expected_visits)
-        assert stats["frontier_in_flight_peak_bytes"] <= budget
+        assert stats["frontier_budget_peak_bytes"] <= budget
         return result, stats
 
     actual, balanced = apply()
@@ -623,3 +637,66 @@ def test_forward_frontier_reservation_prevents_greedy_leaf_starvation(
     assert old_leaf["count"] == old_leaf["ones"] == 64
     assert new_leaf["count"] < old_leaf["count"] // 2
     assert old_leaf["sum"] == new_leaf["sum"] == 64
+
+
+def test_intermediate_residency_is_charged_and_released_before_child_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    levels: Any = {
+        idx: SimpleNamespace(n_boxes=n, grid=SimpleNamespace(n_directions=3))
+        for idx, n in ((1, 2), (2, 1))
+    }
+    cache = {1: np.empty((2, 2, 3, 1), dtype=np.complex128)}
+    resident_ref = weakref.ref(cache[1])
+    payload = cache[1].nbytes
+    incoming = np.zeros_like(cache[1])
+    stats: dict[str, object] = {}
+    visited: list[int] = []
+    received: list[int] = []
+
+    def far(**kwargs: Any) -> None:
+        level = kwargs["level_idx"]
+        visited.append(level)
+        if level == 1:
+            assert resident_ref() is kwargs["cached_outgoing"][1]
+        else:
+            assert resident_ref() is None
+
+    def build_child(**kwargs: Any) -> np.ndarray:
+        # Check actual Python ownership before the child allocation, not
+        # merely that the cache dictionary no longer contains the level.
+        assert resident_ref() is None
+        return np.zeros((1, 2, 3, 1), dtype=np.complex128)
+
+    monkeypatch.setattr(runtime, "_apply_same_level_far_streamed_chunk_group", far)
+    monkeypatch.setattr(
+        runtime,
+        "_iter_child_chunk_specs_streamed",
+        lambda **kw: iter([(2, np.array([0], dtype=np.int32), [])]),
+    )
+    monkeypatch.setattr(runtime, "_build_child_incoming_chunk_streamed", build_child)
+    monkeypatch.setattr(runtime, "_record_stream_pool_peak", lambda *_: None)
+    runtime._stream_incoming_frontier(
+        levels=levels,
+        transfer_by_parent={1: cast(Any, SimpleNamespace(child_level=2))},
+        leaf_groups=(),
+        leaf_boundary=cast(Any, None),
+        leaf_chunk_leaves=None,
+        cached_outgoing=cache,
+        streamed_far_chunk_bytes_budget=payload,
+        streamed_far_frontier_bytes_budget=2 * payload,
+        frontier_bytes_in_flight=0,
+        level_idx=1,
+        leaf_level=2,
+        frontier_chunks=[(np.arange(2, dtype=np.int32), incoming)],
+        x_states=None,
+        y_out=None,
+        nrhs=1,
+        cupy=np,
+        stream_stats=stats,
+        receive=lambda _values, ids: received.extend(ids.tolist()),
+    )
+    assert visited == [1, 2]
+    assert received == [0]
+    assert not cache and resident_ref() is None
+    assert stats["frontier_budget_peak_bytes"] == 2 * payload

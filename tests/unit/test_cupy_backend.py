@@ -1004,7 +1004,7 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
         outgoing_stack_peak = stats.get("outgoing_build_stack_peak_bytes")
         assert isinstance(outgoing_stack_peak, dict)
         assert all(int(value) >= 0 for value in outgoing_stack_peak.values())
-        assert int(stats.get("frontier_in_flight_peak_bytes", 0)) >= 0
+        assert 0 < stats["frontier_budget_peak_bytes"] <= frontier_bytes_budget
         pool_peak_total = stats.get("pool_peak_total_bytes")
         assert isinstance(pool_peak_total, int)
         assert pool_peak_total <= device_limit

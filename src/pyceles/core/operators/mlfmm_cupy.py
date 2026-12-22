@@ -3588,10 +3588,7 @@ def _apply_sampled_far_adjoint(
                     level=level,
                     nrhs=int(nrhs),
                 )
-                stream_stats["frontier_in_flight_peak_bytes"] = max(
-                    int(cast(int, stream_stats.get("frontier_in_flight_peak_bytes", 0))),
-                    int(frontier_bytes),
-                )
+                _record_frontier_peak(stream_stats, frontier_bytes)
                 level_counts = cast(
                     dict[str, int], stream_stats.setdefault("processed_chunk_count", {})
                 )
@@ -3649,6 +3646,11 @@ def _apply_sampled_far_adjoint(
     return y_far
 
 
+def _record_frontier_peak(stream_stats: dict[str, object], live_bytes: int) -> None:
+    key = "frontier_budget_peak_bytes"
+    stream_stats[key] = max(int(cast(int, stream_stats.get(key, 0))), live_bytes)
+
+
 def _stream_incoming_frontier(
     *,
     levels: dict[int, CuPyMLFMMLevelData],
@@ -3689,10 +3691,14 @@ def _stream_incoming_frontier(
     )
     current_frontier_bytes_in_flight = int(frontier_bytes_in_flight) + int(current_frontier_bytes)
     if stream_stats is not None:
-        stream_stats["frontier_in_flight_peak_bytes"] = max(
-            int(cast(int, stream_stats.get("frontier_in_flight_peak_bytes", 0))),
-            int(current_frontier_bytes_in_flight),
+        # Intermediate outgoing residency borrows the frontier budget, whereas
+        # a resident leaf is charged separately to the source reservation.
+        borrowed_bytes = sum(
+            _device_array_nbytes(values)
+            for idx, values in (cached_outgoing or {}).items()
+            if idx < leaf_level
         )
+        _record_frontier_peak(stream_stats, current_frontier_bytes_in_flight + borrowed_bytes)
         level_counts = cast(dict[str, int], stream_stats.setdefault("processed_chunk_count", {}))
         level_counts[str(level_idx)] = int(
             level_counts.get(str(level_idx), 0) + len(frontier_chunks)
@@ -3720,7 +3726,8 @@ def _stream_incoming_frontier(
         stream_stats=stream_stats,
     )
 
-    # An intermediate level occupies space reserved for deeper frontiers.
+    # The planner admits intermediate residency only along a prefix of
+    # complete incoming frontiers, so this is its sole same-level visit.
     # Drop the shared reference before allocating the first child payload.
     if cached_outgoing and level_idx < leaf_level:
         cached_outgoing.pop(level_idx, None)
@@ -4317,14 +4324,14 @@ def _reserve_outgoing_level(
                 largest_single_allocation_bytes=max(payload, largest),
             )
 
-    # An explicit source cap also limits outgoing storage borrowed from
-    # the frontier. Keep that traversal on the original streaming path.
+    # Honor an explicit source cap: complete leaves may be reserved inside
+    # it above, but do not borrow additional outgoing storage from the frontier.
     if explicit_source_budget is not None:
         return plan
 
-    # Choose the deepest complete level reached in a single frontier.
-    # At each step half the remaining space suffices for all incoming
-    # rows, leaving the other half for outgoing rows until M2L finishes.
+    # _forward_frontier_box_cap reserves at most half for descendants.
+    # Fitting two arrays at every step guarantees one visit per level
+    # through the chosen frontier and room for its outgoing rows until descent.
     remaining = plan.frontier_bytes_budget
     largest = plan.largest_single_allocation_bytes
     for idx in range(hierarchy.hf_start_level, hierarchy.leaf_level):
@@ -4526,6 +4533,9 @@ class CuPyMLFMMCouplingOperator:
 
         Lifetime pool peaks include action-boundary samples and, when enabled,
         the intra-traversal samples. They are not continuous allocator traces.
+        Pool totals include retained free blocks. Used bytes count live allocations.
+        The modeled ``frontier_budget_peak_bytes`` includes borrowed intermediate
+        outgoing rows and excludes source scratch and separately reserved leaves.
         """
         cupy, _ = import_cupy()
         info = cupy_allocator_memory_info(cupy)
