@@ -551,13 +551,60 @@ def test_leaf_reuse_is_budgeted_and_scoped_to_one_forward_action(
     resolve = runtime._resolve_sampled_stream_plan
 
     def without_reuse(*args, **kwargs):
-        kwargs["reuse_leaves"] = False
+        kwargs["reuse_outgoing"] = False
         return resolve(*args, **kwargs)
 
     monkeypatch.setattr(runtime, "_resolve_sampled_stream_plan", without_reuse)
     cp.testing.assert_allclose(operator.apply(x), updated, rtol=2e-11, atol=2e-11)
     assert operator._last_stream_memory_plan is not None
     assert operator._last_stream_memory_plan.leaf_outgoing_bytes == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("k", [1.3, 1.3 + 0.08j])
+def test_intermediate_outgoing_released_before_descending(
+    direct_hierarchy, cupy_runtime, monkeypatch, k
+):
+    from pyceles.core.operators import mlfmm_cupy as runtime
+
+    cp, _ = cupy_runtime
+    host = direct_hierarchy(4, k)
+    operator = runtime.prepare_mlfmm_cupy_coupling(host)
+    h = operator.prepared_data.hierarchy
+    level = h.leaf_level - 1
+    shape = (len(host.positions), n_modes(1), 2)
+    rng = np.random.default_rng(42)
+    x = cp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    x[:, :, 1] *= 1e-6
+    size = runtime._level_directional_bytes(h.levels[level], 2)
+    ancestors = runtime._level_directional_bytes(h.levels[level - 1], 2)
+    options = dict(
+        leaf_chunk_leaves=None,
+        streamed_far_chunk_bytes_budget=sum(
+            runtime._level_chunk_bytes_per_box(level=v, nrhs=2) for v in h.levels.values()
+        ),
+        streamed_far_frontier_bytes_budget=2 * (size + ancestors),
+        workspace=None,
+        cupy=cp,
+        stream_stats=None,
+    )
+    reference = runtime._apply_sampled_far(h, x, **options)
+    visit = runtime._apply_same_level_far_streamed_chunk_group
+    observed = []
+
+    def check_lifetime(**kwargs):
+        depth = kwargs["level_idx"]
+        cache = kwargs["cached_outgoing"]
+        assert (level in cache) == (depth <= level)
+        observed.append(depth)
+        return visit(**kwargs)
+
+    monkeypatch.setattr(runtime, "_apply_same_level_far_streamed_chunk_group", check_lifetime)
+    actual = runtime._apply_sampled_far(h, x, resident_level=level, **options)
+    assert observed.count(level) == 1
+    assert h.leaf_level in observed
+    error = cp.linalg.norm((actual - reference).reshape(-1, 2), axis=0)
+    assert bool(cp.all(error <= 2e-11 * cp.linalg.norm(reference.reshape(-1, 2), axis=0)))
 
 
 @pytest.mark.gpu

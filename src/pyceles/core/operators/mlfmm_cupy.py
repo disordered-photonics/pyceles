@@ -2599,7 +2599,7 @@ def _apply_same_level_far_streamed_chunk_group(
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
     leaf_chunk_leaves: int | None,
-    cached_leaves: Any | None = None,
+    cached_outgoing: dict[int, Any] | None = None,
     streamed_far_chunk_bytes_budget: int,
     level_idx: int,
     leaf_level: int,
@@ -2634,7 +2634,10 @@ def _apply_same_level_far_streamed_chunk_group(
         stream_stats, level_idx=level_idx, key="same_level_source_cap", size=source_box_cap
     )
     full_source_outgoing: Any | None = None
-    if int(source_box_cap) >= int(level.n_boxes):
+    # The weighted M2L kernel reads resident global rows directly. Upward
+    # transfers still need their own bounded gather and transform workspace.
+    resident = cached_outgoing is not None and level_idx in cached_outgoing
+    if resident or int(source_box_cap) >= int(level.n_boxes):
         full_source_started = time.perf_counter() if stream_stats is not None else 0.0
         full_source_outgoing = _build_outgoing_subset_streamed(
             levels=levels,
@@ -2642,7 +2645,7 @@ def _apply_same_level_far_streamed_chunk_group(
             leaf_groups=leaf_groups,
             leaf_boundary=leaf_boundary,
             leaf_chunk_leaves=leaf_chunk_leaves,
-            cached_leaves=cached_leaves,
+            cached_outgoing=cached_outgoing,
             streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
             outgoing_bytes_in_flight=0,
             level_idx=int(level_idx),
@@ -2751,7 +2754,7 @@ def _apply_same_level_far_streamed_chunk_group(
             leaf_groups=leaf_groups,
             leaf_boundary=leaf_boundary,
             leaf_chunk_leaves=leaf_chunk_leaves,
-            cached_leaves=cached_leaves,
+            cached_outgoing=cached_outgoing,
             streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
             outgoing_bytes_in_flight=0,
             level_idx=int(level_idx),
@@ -2883,7 +2886,7 @@ def _build_outgoing_subset_streamed(
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
     leaf_chunk_leaves: int | None,
-    cached_leaves: Any | None = None,
+    cached_outgoing: dict[int, Any] | None = None,
     streamed_far_chunk_bytes_budget: int,
     outgoing_bytes_in_flight: int,
     level_idx: int,
@@ -2906,30 +2909,28 @@ def _build_outgoing_subset_streamed(
     else:
         filter_ids = cupy.asarray(box_ids_sorted, dtype=cupy.int32).reshape(-1)
         n_boxes_sel = int(filter_ids.size)
-    if level_idx == leaf_level and cached_leaves is not None:
-        # Cached rows are in global leaf order. Only irregular requests
+    if cached_outgoing is not None and level_idx in cached_outgoing:
+        values = cached_outgoing[level_idx]
+        # Cached rows are in global box order. Only irregular requests
         # materialize a gather, charged to the ordinary source chunk.
         contiguous = isinstance(filter_ids, range)
-        rows = (
-            cached_leaves[filter_ids.start : filter_ids.stop]
-            if contiguous
-            else cached_leaves[filter_ids]
-        )
+        rows = values[filter_ids.start : filter_ids.stop] if contiguous else values[filter_ids]
         if stream_stats is not None:
+            prefix = "leaf_cache" if level_idx == leaf_level else "level_cache"
             _record_stream_size(
-                stream_stats, level_idx=level_idx, key="leaf_cache_hit_boxes", size=n_boxes_sel
+                stream_stats, level_idx=level_idx, key=f"{prefix}_hit_boxes", size=n_boxes_sel
             )
             _record_stream_size(
                 stream_stats,
                 level_idx=level_idx,
-                key=f"leaf_cache_hit_boxes_{build_reason}",
+                key=f"{prefix}_hit_boxes_{build_reason}",
                 size=n_boxes_sel,
             )
             if not contiguous:
                 _record_stream_size(
                     stream_stats,
                     level_idx=level_idx,
-                    key="leaf_cache_gather_boxes",
+                    key=f"{prefix}_gather_boxes",
                     size=n_boxes_sel,
                 )
                 _record_stream_pool_peak(cupy, stream_stats)
@@ -3053,7 +3054,7 @@ def _build_outgoing_subset_streamed(
             leaf_groups=leaf_groups,
             leaf_boundary=leaf_boundary,
             leaf_chunk_leaves=leaf_chunk_leaves,
-            cached_leaves=cached_leaves,
+            cached_outgoing=cached_outgoing,
             streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
             outgoing_bytes_in_flight=int(child_outgoing_bytes_in_flight),
             level_idx=child_level,
@@ -3123,7 +3124,7 @@ def _build_outgoing_subset_streamed(
             leaf_groups=leaf_groups,
             leaf_boundary=leaf_boundary,
             leaf_chunk_leaves=leaf_chunk_leaves,
-            cached_leaves=cached_leaves,
+            cached_outgoing=cached_outgoing,
             streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
             outgoing_bytes_in_flight=int(child_outgoing_bytes_in_flight),
             level_idx=child_level,
@@ -3655,7 +3656,7 @@ def _stream_incoming_frontier(
     leaf_groups: tuple[CuPyLeafApplyGroupData, ...],
     leaf_boundary: CuPyLeafBoundaryData,
     leaf_chunk_leaves: int | None,
-    cached_leaves: Any | None = None,
+    cached_outgoing: dict[int, Any] | None = None,
     streamed_far_chunk_bytes_budget: int,
     streamed_far_frontier_bytes_budget: int,
     frontier_bytes_in_flight: int,
@@ -3707,7 +3708,7 @@ def _stream_incoming_frontier(
         leaf_groups=leaf_groups,
         leaf_boundary=leaf_boundary,
         leaf_chunk_leaves=leaf_chunk_leaves,
-        cached_leaves=cached_leaves,
+        cached_outgoing=cached_outgoing,
         streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
         level_idx=int(level_idx),
         leaf_level=int(leaf_level),
@@ -3718,6 +3719,11 @@ def _stream_incoming_frontier(
         cupy=cupy,
         stream_stats=stream_stats,
     )
+
+    # An intermediate level occupies space reserved for deeper frontiers.
+    # Drop the shared reference before allocating the first child payload.
+    if cached_outgoing and level_idx < leaf_level:
+        cached_outgoing.pop(level_idx, None)
 
     if int(level_idx) >= int(leaf_level):
         for box_ids, incoming_chunk in frontier_chunks:
@@ -3799,7 +3805,7 @@ def _stream_incoming_frontier(
                     leaf_groups=leaf_groups,
                     leaf_boundary=leaf_boundary,
                     leaf_chunk_leaves=leaf_chunk_leaves,
-                    cached_leaves=cached_leaves,
+                    cached_outgoing=cached_outgoing,
                     streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
                     streamed_far_frontier_bytes_budget=int(streamed_far_frontier_bytes_budget),
                     frontier_bytes_in_flight=int(current_frontier_bytes_in_flight),
@@ -3842,7 +3848,7 @@ def _stream_incoming_frontier(
         leaf_groups=leaf_groups,
         leaf_boundary=leaf_boundary,
         leaf_chunk_leaves=leaf_chunk_leaves,
-        cached_leaves=cached_leaves,
+        cached_outgoing=cached_outgoing,
         streamed_far_chunk_bytes_budget=int(streamed_far_chunk_bytes_budget),
         streamed_far_frontier_bytes_budget=int(streamed_far_frontier_bytes_budget),
         frontier_bytes_in_flight=int(current_frontier_bytes_in_flight),
@@ -3902,7 +3908,7 @@ def _apply_sampled_far(
     stream_stats: dict[str, object] | None,
     receive: Callable[[Any, Any], None] | None = None,
     selected_leaves: Any | None = None,
-    cache_leaf_outgoing: bool = False,
+    resident_level: int | None = None,
 ) -> Any:
     """Apply sampled far interactions by streaming selected destination frontiers."""
 
@@ -3929,22 +3935,25 @@ def _apply_sampled_far(
         if selected_leaves is None
         else _selected_incoming_schedule(hierarchy, leaves=selected_leaves, cupy=cupy)
     )
-    cached_leaves = None
-    if cache_leaf_outgoing:
-        cached_leaves = _build_outgoing_subset_streamed(
+    cached_outgoing: dict[int, Any] = {}
+    if resident_level is not None:
+        # The result itself has already been budgeted. Give its children
+        # the same streaming allowance as an ordinary source traversal.
+        payload = _level_directional_bytes(levels[resident_level], nrhs)
+        cached_outgoing[resident_level] = _build_outgoing_subset_streamed(
             levels=levels,
             transfer_by_parent=transfer_by_parent,
             leaf_groups=hierarchy.leaf_groups,
             leaf_boundary=hierarchy.boundary,
             leaf_chunk_leaves=leaf_chunk_leaves,
-            streamed_far_chunk_bytes_budget=streamed_far_chunk_bytes_budget,
+            streamed_far_chunk_bytes_budget=streamed_far_chunk_bytes_budget + payload,
             outgoing_bytes_in_flight=0,
-            level_idx=leaf_level,
+            level_idx=resident_level,
             leaf_level=leaf_level,
-            box_ids_sorted=range(levels[leaf_level].n_boxes),
+            box_ids_sorted=range(levels[resident_level].n_boxes),
             x_states=x_states,
             nrhs=nrhs,
-            build_reason="leaf_cache",
+            build_reason="leaf_cache" if resident_level == leaf_level else "level_cache",
             cupy=cupy,
             stream_stats=stream_stats,
         )
@@ -3977,7 +3986,7 @@ def _apply_sampled_far(
         selected_ids=top_ids,
     ):
         _stream_incoming_frontier(
-            cached_leaves=cached_leaves,
+            cached_outgoing=cached_outgoing,
             levels=levels,
             transfer_by_parent=transfer_by_parent,
             leaf_groups=hierarchy.leaf_groups,
@@ -4015,7 +4024,8 @@ class _StreamedFarMemoryPlan:
 
     ``source_outgoing_bytes_budget`` is the remaining streaming budget after
     reserving ``leaf_outgoing_bytes``. Both count towards the transient plan.
-    The reservation is not persistent prepared or reusable solver storage.
+    A short-lived intermediate level uses frontier_reuse_bytes within the
+    frontier budget. It is released before descendant storage is allocated.
     """
 
     device_limit_bytes: int
@@ -4032,6 +4042,8 @@ class _StreamedFarMemoryPlan:
     guaranteed_fresh_allocation_bytes: int = 0
     fragmentation_guard_bytes: int = 0
     leaf_outgoing_bytes: int = 0
+    resident_level: int | None = None
+    frontier_reuse_bytes: int = 0
 
 
 def _record_stream_pool_peak(cupy: Any, stream_stats: dict[str, object] | None) -> None:
@@ -4264,10 +4276,14 @@ def _resolve_streamed_far_memory_plan(
     return snapshot, plan
 
 
-def _reserve_leaf_outgoing_cache(
-    plan: _StreamedFarMemoryPlan, *, hierarchy: CuPyMLFMMSampledData, nrhs: int
+def _reserve_outgoing_level(
+    plan: _StreamedFarMemoryPlan,
+    *,
+    hierarchy: CuPyMLFMMSampledData,
+    nrhs: int,
+    explicit_source_budget: int | None,
 ) -> _StreamedFarMemoryPlan:
-    """Reserve a complete forward leaf level within the resolved source budget."""
+    """Prefer complete leaves, otherwise reuse space before deeper frontiers."""
     if hierarchy.leaf_level <= hierarchy.hf_start_level:
         return plan
     # Streaming minima are soft targets under extreme memory pressure. Do
@@ -4284,21 +4300,49 @@ def _reserve_leaf_outgoing_cache(
     stack = sum(
         _level_chunk_bytes_per_box(level=level, nrhs=nrhs) for level in hierarchy.levels.values()
     )
-    # The remaining budget must cover both the two-array allowance for M2L
-    # and the minimum recursive stack. The reservation can shrink chunk caps.
-    if not payload or remaining < max(2 * payload, stack):
+    # Resident M2L reads global rows in place. Keep at least as much
+    # space for streaming as for residency, including the recursive stack.
+    if not payload or plan.source_outgoing_bytes_budget < stack:
         return plan
-    largest = _largest_streamed_directional_allocation_bytes(
-        hierarchy, nrhs=nrhs, source_outgoing_bytes_budget=remaining
-    )
-    if payload + largest > plan.guaranteed_fresh_allocation_bytes:
+    if remaining >= max(payload, stack):
+        largest = _largest_streamed_directional_allocation_bytes(
+            hierarchy, nrhs=nrhs, source_outgoing_bytes_budget=remaining
+        )
+        if payload + largest <= plan.guaranteed_fresh_allocation_bytes:
+            return replace(
+                plan,
+                resident_level=hierarchy.leaf_level,
+                leaf_outgoing_bytes=payload,
+                source_outgoing_bytes_budget=remaining,
+                largest_single_allocation_bytes=max(payload, largest),
+            )
+
+    # An explicit source cap also limits outgoing storage borrowed from
+    # the frontier. Keep that traversal on the original streaming path.
+    if explicit_source_budget is not None:
         return plan
-    return replace(
-        plan,
-        leaf_outgoing_bytes=payload,
-        source_outgoing_bytes_budget=remaining,
-        largest_single_allocation_bytes=max(payload, largest),
-    )
+
+    # Choose the deepest complete level reached in a single frontier.
+    # At each step half the remaining space suffices for all incoming
+    # rows, leaving the other half for outgoing rows until M2L finishes.
+    remaining = plan.frontier_bytes_budget
+    largest = plan.largest_single_allocation_bytes
+    for idx in range(hierarchy.hf_start_level, hierarchy.leaf_level):
+        size = _level_directional_bytes(hierarchy.levels[idx], nrhs)
+        remaining -= size
+        if size > remaining:
+            break
+        if (
+            idx > hierarchy.hf_start_level
+            and size + largest <= plan.guaranteed_fresh_allocation_bytes
+        ):
+            plan = replace(
+                plan,
+                resident_level=idx,
+                frontier_reuse_bytes=size,
+                largest_single_allocation_bytes=max(size, largest),
+            )
+    return plan
 
 
 def _resolve_sampled_stream_plan(
@@ -4308,7 +4352,7 @@ def _resolve_sampled_stream_plan(
     nrhs: int,
     explicit_source_budget: int | None,
     adjoint: bool = False,
-    reuse_leaves: bool = False,
+    reuse_outgoing: bool = False,
 ) -> tuple[CuPyAllocatorSnapshot, _StreamedFarMemoryPlan, int, int]:
     """Resolve the shared forward/reverse streamed hierarchy budgets.
 
@@ -4331,8 +4375,10 @@ def _resolve_sampled_stream_plan(
             for i in range(hierarchy.hf_start_level, hierarchy.leaf_level + 1)
         ),
     )
-    if reuse_leaves and not adjoint:
-        plan = _reserve_leaf_outgoing_cache(plan, hierarchy=hierarchy, nrhs=n_rhs)
+    if reuse_outgoing and not adjoint:
+        plan = _reserve_outgoing_level(
+            plan, hierarchy=hierarchy, nrhs=n_rhs, explicit_source_budget=explicit_source_budget
+        )
     frontier_box_cap = min(
         int(hf_start_level.n_boxes),
         (
@@ -4635,7 +4681,7 @@ class CuPyMLFMMCouplingOperator:
             nrhs=nrhs,
             explicit_source_budget=self.host_cache_policy.streamed_far_chunk_bytes_budget,
             adjoint=adjoint,
-            reuse_leaves=True,
+            reuse_outgoing=True,
         )
         self._last_stream_memory_plan = plan
         self._last_allocator_snapshot_before_stream_plan = snapshot
@@ -4649,7 +4695,7 @@ class CuPyMLFMMCouplingOperator:
         action = (
             _apply_sampled_far_adjoint
             if adjoint
-            else partial(_apply_sampled_far, cache_leaf_outgoing=bool(plan.leaf_outgoing_bytes))
+            else partial(_apply_sampled_far, resident_level=plan.resident_level)
         )
         far = action(
             hierarchy,

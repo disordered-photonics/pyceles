@@ -650,21 +650,19 @@ def test_leaf_cache_reservation_respects_budget_boundaries(nrhs: int, case: str)
 
     row_bytes = 8 * 2 * np.dtype(np.complex128).itemsize * nrhs
     payload = 64 * row_bytes
-    # With a remaining budget of two leaf arrays, the ordinary three-array
-    # chunk model admits 42 of the 64 leaf rows, not a full leaf chunk.
-    largest = 42 * row_bytes
-    source = 3 * payload - int(case == "source")
+    # One array remains for streaming. A three-array chunk fits 21 rows.
+    largest = 21 * row_bytes
+    source = 2 * payload - int(case == "source")
     fresh = payload + largest - int(case == "fresh")
     leaf: Any = SimpleNamespace(
         n_boxes=64,
         grid=runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=2),
         transfer_scratch_directions=0,
     )
-    # In the stack case one parent row costs 42 leaf rows. Its single
-    # allocation still fits, but the stack requires 3 * (42 + 1) > 128.
+    # A parent row fits, but the stack requires 3 * (21 + 1) > 64.
     parent: Any = SimpleNamespace(
         n_boxes=8,
-        grid=runtime.DirectionalGridShape(order=1, n_alpha=168 if case == "stack" else 4, n_beta=2),
+        grid=runtime.DirectionalGridShape(order=1, n_alpha=84 if case == "stack" else 4, n_beta=2),
         transfer_scratch_directions=0,
     )
     hierarchy: Any = SimpleNamespace(
@@ -675,17 +673,19 @@ def test_leaf_cache_reservation_respects_budget_boundaries(nrhs: int, case: str)
     plan = runtime._StreamedFarMemoryPlan(
         device_limit_bytes=8 * payload,
         active_used_bytes_before_far=payload,
-        stream_transient_budget_bytes=4 * payload - int(case == "ledger"),
+        stream_transient_budget_bytes=3 * payload - int(case == "ledger"),
         frontier_bytes_budget=payload,
         source_outgoing_bytes_budget=source,
-        unmodeled_temp_reserve_bytes=3 * payload,
+        unmodeled_temp_reserve_bytes=4 * payload,
         pool_limit_bytes=8 * payload,
         pool_limit_applied=False,
         source_outgoing_budget_clipped=False,
         largest_single_allocation_bytes=payload,
         guaranteed_fresh_allocation_bytes=fresh,
     )
-    resolved = runtime._reserve_leaf_outgoing_cache(plan, hierarchy=hierarchy, nrhs=nrhs)
+    resolved = runtime._reserve_outgoing_level(
+        plan, hierarchy=hierarchy, nrhs=nrhs, explicit_source_budget=None
+    )
     if case != "fit":
         assert resolved is plan
         return
@@ -694,6 +694,60 @@ def test_leaf_cache_reservation_respects_budget_boundaries(nrhs: int, case: str)
     assert resolved.frontier_bytes_budget == plan.frontier_bytes_budget
     assert resolved.largest_single_allocation_bytes == payload
     assert resolved.guaranteed_fresh_allocation_bytes == fresh
+
+
+@pytest.mark.parametrize("nrhs", [1, 3])
+def test_intermediate_reuse_preserves_source_and_fits_frontier(nrhs: int) -> None:
+    from types import SimpleNamespace
+
+    row = 8 * 2 * np.dtype(np.complex128).itemsize * nrhs
+    hierarchy: Any = SimpleNamespace(
+        hf_start_level=2,
+        leaf_level=5,
+        levels={
+            idx: SimpleNamespace(
+                n_boxes=count,
+                grid=runtime.DirectionalGridShape(order=1, n_alpha=4, n_beta=2),
+                transfer_scratch_directions=0,
+            )
+            for idx, count in enumerate((2, 4, 8, 128), start=2)
+        },
+    )
+
+    def choose(frontier: int, fresh: int, *, explicit: bool = False) -> int | None:
+        plan = runtime._StreamedFarMemoryPlan(
+            device_limit_bytes=128 * row,
+            active_used_bytes_before_far=32 * row,
+            stream_transient_budget_bytes=frontier + 32 * row,
+            frontier_bytes_budget=frontier,
+            source_outgoing_bytes_budget=32 * row,
+            unmodeled_temp_reserve_bytes=64 * row - frontier,
+            pool_limit_bytes=0,
+            pool_limit_applied=False,
+            source_outgoing_budget_clipped=False,
+            largest_single_allocation_bytes=10 * row,
+            guaranteed_fresh_allocation_bytes=fresh,
+        )
+        resolved = runtime._reserve_outgoing_level(
+            plan,
+            hierarchy=hierarchy,
+            nrhs=nrhs,
+            explicit_source_budget=32 * row if explicit else None,
+        )
+        assert resolved.source_outgoing_bytes_budget == plan.source_outgoing_bytes_budget
+        assert resolved.frontier_bytes_budget == frontier
+        assert resolved.leaf_outgoing_bytes == 0
+        idx = resolved.resident_level
+        assert resolved.frontier_reuse_bytes == (hierarchy.levels[idx].n_boxes * row if idx else 0)
+        return idx
+
+    # Two ancestors, plus incoming and outgoing rows at the chosen level.
+    assert choose(22 * row, 18 * row) == 4
+    assert choose(22 * row - 1, 18 * row) == 3
+    assert choose(22 * row, 18 * row - 1) == 3
+    assert choose(10 * row - 1, 18 * row) is None
+    assert choose(22 * row, 14 * row - 1) is None
+    assert choose(22 * row, 18 * row, explicit=True) is None
 
 
 @pytest.mark.parametrize("raw_free_mib", [512, 4096, 5120])
@@ -738,7 +792,7 @@ def test_leaf_cache_diagnostics_distinguish_views_and_gathers(monkeypatch) -> No
         leaf_groups=(),
         leaf_boundary=None,
         leaf_chunk_leaves=None,
-        cached_leaves=cached,
+        cached_outgoing={3: cached},
         streamed_far_chunk_bytes_budget=0,
         outgoing_bytes_in_flight=0,
         level_idx=3,
