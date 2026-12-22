@@ -1008,6 +1008,8 @@ def test_cupy_multilevel_stream_stats_collection_is_opt_in(
         pool_peak_total = stats.get("pool_peak_total_bytes")
         assert isinstance(pool_peak_total, int)
         assert pool_peak_total <= device_limit
+        assert device_pool["peak_total_bytes_seen_by_operator"] >= pool_peak_total
+        assert device_pool["peak_used_bytes_seen_by_operator"] >= stats["pool_peak_used_bytes"]
         assert "_internal_same_level_source_union_history" not in stats
     else:
         assert streaming.get("last_apply_stats") is None

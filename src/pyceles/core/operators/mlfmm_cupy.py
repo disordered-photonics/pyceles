@@ -22,6 +22,7 @@ from pyceles._cupy_memory import (
     CuPyAllocatorSnapshot,
     cupy_allocator_memory_info,
     cupy_allocator_snapshot,
+    cupy_guarded_available_bytes,
 )
 from pyceles._optional import coerce_array, import_cupy
 from pyceles.core.indexing import n_modes
@@ -2137,6 +2138,11 @@ def _level_group_bytes_per_box(*, level: CuPyMLFMMLevelData, nrhs: int) -> int:
     )
 
 
+def _level_directional_bytes(level: CuPyMLFMMLevelData, nrhs: int) -> int:
+    """Storage for one incoming or outgoing array across a complete level."""
+    return int(level.n_boxes) * _level_group_bytes_per_box(level=level, nrhs=nrhs)
+
+
 def _level_chunk_box_cap(
     *,
     level: CuPyMLFMMLevelData,
@@ -2520,7 +2526,7 @@ def _forward_frontier_box_cap(
 
     remaining = max(0, int(bytes_budget))
     descendant_bytes = sum(
-        int(levels[child].n_boxes) * _level_group_bytes_per_box(level=levels[child], nrhs=nrhs)
+        _level_directional_bytes(levels[child], nrhs)
         for child in range(level_idx + 1, leaf_level + 1)
     )
     reserve = min(remaining // 2, descendant_bytes)
@@ -4049,15 +4055,13 @@ def _streamed_far_memory_plan(
     snapshot: CuPyAllocatorSnapshot,
     explicit_source_budget: int | None,
     hf_start_incoming_bytes: int,
-    full_level_live_bytes: int,
     full_level_incoming_bytes: int,
 ) -> _StreamedFarMemoryPlan:
     """Resolve source/frontier budgets from one active-memory plan."""
 
-    active_headroom = max(
-        0,
-        int(snapshot.effective_device_limit_bytes) - int(snapshot.pool_used_bytes),
-    )
+    # Pool headroom alone can overstate capacity when other GPU workloads or
+    # non-pool allocations occupy device memory.
+    active_headroom = cupy_guarded_available_bytes(snapshot)
     # Only part of the active headroom is donated to streamed far transients.
     # The rest covers short-lived CuPy temporaries, cached-block fragmentation,
     # and traversal-local arrays that are not represented by the source/frontier
@@ -4088,19 +4092,12 @@ def _streamed_far_memory_plan(
         _STREAMED_FAR_MIN_SOURCE_CHUNK_BYTES,
         int(stream_transient_budget) - int(frontier_budget),
     )
-    if int(full_level_live_bytes) <= max(
-        _STREAMED_FAR_MIN_SOURCE_CHUNK_BYTES,
-        int(source_room) // 2,
-    ):
-        minimum_source = int(full_level_live_bytes)
-    else:
-        minimum_source = _STREAMED_FAR_MIN_SOURCE_CHUNK_BYTES
-    source_budget = max(int(minimum_source), int(source_room))
+    source_budget = source_room
     source_clipped = False
     if explicit_source_budget is not None:
         requested = int(explicit_source_budget)
         source_clipped = requested > int(source_room)
-        source_budget = min(requested, max(int(minimum_source), int(source_room)))
+        source_budget = min(requested, source_room)
     return _StreamedFarMemoryPlan(
         device_limit_bytes=int(snapshot.effective_device_limit_bytes),
         active_used_bytes_before_far=int(snapshot.pool_used_bytes),
@@ -4213,7 +4210,6 @@ def _resolve_streamed_far_memory_plan(
     nrhs: int,
     explicit_source_budget: int | None,
     hf_start_incoming_bytes: int,
-    full_level_live_bytes: int,
     full_level_incoming_bytes: int,
 ) -> tuple[CuPyAllocatorSnapshot, _StreamedFarMemoryPlan]:
     """Resolve one allocation-shape-aware streamed-far memory plan."""
@@ -4223,7 +4219,6 @@ def _resolve_streamed_far_memory_plan(
         snapshot=snapshot,
         explicit_source_budget=explicit_source_budget,
         hf_start_incoming_bytes=int(hf_start_incoming_bytes),
-        full_level_live_bytes=int(full_level_live_bytes),
         full_level_incoming_bytes=int(full_level_incoming_bytes),
     )
     largest_allocation = _largest_streamed_directional_allocation_bytes(
@@ -4258,7 +4253,6 @@ def _resolve_streamed_far_memory_plan(
             snapshot=snapshot,
             explicit_source_budget=explicit_source_budget,
             hf_start_incoming_bytes=int(hf_start_incoming_bytes),
-            full_level_live_bytes=int(full_level_live_bytes),
             full_level_incoming_bytes=int(full_level_incoming_bytes),
         )
     plan = _clip_stream_plan_to_fresh_allocation_headroom(
@@ -4276,8 +4270,16 @@ def _reserve_leaf_outgoing_cache(
     """Reserve a complete forward leaf level within the resolved source budget."""
     if hierarchy.leaf_level <= hierarchy.hf_start_level:
         return plan
+    # Streaming minima are soft targets under extreme memory pressure. Do
+    # not reserve optional residency when those targets already exceed the
+    # modeled transient allowance.
+    if (
+        plan.source_outgoing_bytes_budget + plan.frontier_bytes_budget
+        > plan.stream_transient_budget_bytes
+    ):
+        return plan
     leaf = hierarchy.levels[hierarchy.leaf_level]
-    payload = int(leaf.n_boxes) * _level_group_bytes_per_box(level=leaf, nrhs=nrhs)
+    payload = _level_directional_bytes(leaf, nrhs)
     remaining = plan.source_outgoing_bytes_budget - payload
     stack = sum(
         _level_chunk_bytes_per_box(level=level, nrhs=nrhs) for level in hierarchy.levels.values()
@@ -4316,31 +4318,18 @@ def _resolve_sampled_stream_plan(
     """
 
     n_rhs = int(nrhs)
-    full_level_live_bytes = _sampled_full_level_live_bytes(
-        hierarchy,
-        nrhs=n_rhs,
-    )
-    full_level_incoming_bytes = _sampled_full_level_incoming_bytes(
-        hierarchy,
-        nrhs=n_rhs,
-    )
     hf_start_level = hierarchy.levels[int(hierarchy.hf_start_level)]
     leaf = hierarchy.levels[int(hierarchy.leaf_level)]
-    hf_start_incoming_bytes = (
-        int(hf_start_level.n_boxes)
-        * _SAMPLED_DIRECTIONAL_CHANNELS
-        * int(hf_start_level.grid.n_directions)
-        * n_rhs
-        * np.dtype(np.complex128).itemsize
-    )
     snapshot, plan = _resolve_streamed_far_memory_plan(
         cupy,
         hierarchy=hierarchy,
         nrhs=n_rhs,
         explicit_source_budget=explicit_source_budget,
-        hf_start_incoming_bytes=int(hf_start_incoming_bytes),
-        full_level_live_bytes=int(full_level_live_bytes),
-        full_level_incoming_bytes=int(full_level_incoming_bytes),
+        hf_start_incoming_bytes=_level_directional_bytes(hf_start_level, n_rhs),
+        full_level_incoming_bytes=max(
+            _level_directional_bytes(hierarchy.levels[i], n_rhs)
+            for i in range(hierarchy.hf_start_level, hierarchy.leaf_level + 1)
+        ),
     )
     if reuse_leaves and not adjoint:
         plan = _reserve_leaf_outgoing_cache(plan, hierarchy=hierarchy, nrhs=n_rhs)
@@ -4371,42 +4360,6 @@ def _resolve_sampled_stream_plan(
         ),
     )
     return snapshot, plan, int(chunk_box_cap), int(frontier_box_cap)
-
-
-def _sampled_full_level_incoming_bytes(
-    hierarchy: CuPyMLFMMSampledData,
-    *,
-    nrhs: int,
-) -> int:
-    """Return bytes needed to keep one full sampled incoming level resident."""
-
-    peak = 0
-    for level_idx in range(int(hierarchy.hf_start_level), int(hierarchy.leaf_level) + 1):
-        level = hierarchy.levels[level_idx]
-        incoming_bytes = (
-            int(level.n_boxes)
-            * _SAMPLED_DIRECTIONAL_CHANNELS
-            * int(level.grid.n_directions)
-            * int(nrhs)
-            * np.dtype(np.complex128).itemsize
-        )
-        peak = max(int(peak), int(incoming_bytes))
-    return int(peak)
-
-
-def _sampled_full_level_live_bytes(
-    hierarchy: CuPyMLFMMSampledData,
-    *,
-    nrhs: int,
-) -> int:
-    """Return bytes needed to stream one full sampled level as a single chunk."""
-
-    peak = 0
-    for level_idx in range(int(hierarchy.hf_start_level), int(hierarchy.leaf_level) + 1):
-        level = hierarchy.levels[level_idx]
-        live_bytes = int(level.n_boxes) * _level_chunk_bytes_per_box(level=level, nrhs=int(nrhs))
-        peak = max(int(peak), int(live_bytes))
-    return int(peak)
 
 
 @dataclass
@@ -4471,14 +4424,16 @@ class CuPyMLFMMCouplingOperator:
     def near_dtype(self) -> np.dtype:
         return self.prepared_data.near_pairs.near_dtype
 
-    def _update_device_pool_peak(self, *, cupy: Any) -> None:
+    def _update_device_pool_peak(
+        self, *, cupy: Any, stream_stats: dict[str, object] | None = None
+    ) -> None:
         pool = cupy.get_default_memory_pool()
-        self._device_pool_peak_used_bytes = max(
-            self._device_pool_peak_used_bytes, int(pool.used_bytes())
-        )
-        self._device_pool_peak_total_bytes = max(
-            self._device_pool_peak_total_bytes, int(pool.total_bytes())
-        )
+        used, total = int(pool.used_bytes()), int(pool.total_bytes())
+        if stream_stats is not None:
+            used = max(used, cast(int, stream_stats.get("pool_peak_used_bytes", 0)))
+            total = max(total, cast(int, stream_stats.get("pool_peak_total_bytes", 0)))
+        self._device_pool_peak_used_bytes = max(self._device_pool_peak_used_bytes, used)
+        self._device_pool_peak_total_bytes = max(self._device_pool_peak_total_bytes, total)
 
     def hierarchy_diagnostics(self) -> dict[str, object]:
         """Report sampled translation orders and angular grids."""
@@ -4521,7 +4476,11 @@ class CuPyMLFMMCouplingOperator:
         }
 
     def memory_diagnostics(self) -> dict[str, object]:
-        """Separate retained workspace, direct-boundary data and allocator observations."""
+        """Report retained storage and sampled allocator observations.
+
+        Lifetime pool peaks include action-boundary samples and, when enabled,
+        the intra-traversal samples. They are not continuous allocator traces.
+        """
         cupy, _ = import_cupy()
         info = cupy_allocator_memory_info(cupy)
         near_bytes = sum(
@@ -4709,7 +4668,9 @@ class CuPyMLFMMCouplingOperator:
         combine_started = start_timer()
         result = _combine_near_far_outputs(near, far, out_dtype=out_dtype, cupy=cupy)
         combine_seconds = elapsed(combine_started)
-        self._update_device_pool_peak(cupy=cupy)
+        # Include the intra-traversal samples when collected; cached outgoing
+        # rows and recursive directional buffers have been released by now.
+        self._update_device_pool_peak(cupy=cupy, stream_stats=stats)
         self._last_apply_timing_seconds = (
             {
                 "total": time.perf_counter() - started,

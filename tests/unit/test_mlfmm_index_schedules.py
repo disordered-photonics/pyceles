@@ -644,7 +644,7 @@ def test_paired_leaf_kernels_reject_odd_mode_width(receive: bool) -> None:
 
 
 @pytest.mark.parametrize("nrhs", [1, 3])
-@pytest.mark.parametrize("case", ["fit", "source", "fresh", "single", "stack"])
+@pytest.mark.parametrize("case", ["fit", "source", "fresh", "single", "stack", "ledger"])
 def test_leaf_cache_reservation_respects_budget_boundaries(nrhs: int, case: str) -> None:
     from types import SimpleNamespace
 
@@ -675,7 +675,7 @@ def test_leaf_cache_reservation_respects_budget_boundaries(nrhs: int, case: str)
     plan = runtime._StreamedFarMemoryPlan(
         device_limit_bytes=8 * payload,
         active_used_bytes_before_far=payload,
-        stream_transient_budget_bytes=4 * payload,
+        stream_transient_budget_bytes=4 * payload - int(case == "ledger"),
         frontier_bytes_budget=payload,
         source_outgoing_bytes_budget=source,
         unmodeled_temp_reserve_bytes=3 * payload,
@@ -694,6 +694,37 @@ def test_leaf_cache_reservation_respects_budget_boundaries(nrhs: int, case: str)
     assert resolved.frontier_bytes_budget == plan.frontier_bytes_budget
     assert resolved.largest_single_allocation_bytes == payload
     assert resolved.guaranteed_fresh_allocation_bytes == fresh
+
+
+@pytest.mark.parametrize("raw_free_mib", [512, 4096, 5120])
+def test_streamed_memory_budget_accounts_for_driver_free_memory(raw_free_mib: int) -> None:
+    mib = 1024**2
+    snapshot = runtime.CuPyAllocatorSnapshot(
+        raw_free_bytes=raw_free_mib * mib,
+        raw_total_bytes=8192 * mib,
+        pool_used_bytes=2048 * mib,
+        pool_total_bytes=3072 * mib,
+        pool_free_bytes=1024 * mib,
+        pool_limit_bytes=7680 * mib,
+        effective_device_limit_bytes=7680 * mib,
+        active_headroom_bytes=5632 * mib,
+        guaranteed_fresh_allocation_bytes=min(raw_free_mib, 4608) * mib,
+        pool_limit_applied=False,
+        pool_trimmed_to_limit=False,
+        pool_trimmed_for_fragmentation=False,
+    )
+    plan = runtime._streamed_far_memory_plan(
+        snapshot=snapshot,
+        explicit_source_budget=None,
+        hf_start_incoming_bytes=128 * mib,
+        full_level_incoming_bytes=4096 * mib,
+    )
+    available = min(5632, raw_free_mib + 1024) * mib
+    assert plan.stream_transient_budget_bytes + plan.unmodeled_temp_reserve_bytes == available
+    assert (
+        plan.source_outgoing_bytes_budget + plan.frontier_bytes_budget
+        <= plan.stream_transient_budget_bytes
+    )
 
 
 def test_leaf_cache_diagnostics_distinguish_views_and_gathers(monkeypatch) -> None:
