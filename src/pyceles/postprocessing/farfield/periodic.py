@@ -20,7 +20,7 @@ from pyceles.core.sources.plane_wave import _plane_wave_geometry
 from pyceles.core.spherical import spherical_functions_trigon
 
 from .orders import DiffractionOrders, enumerate_diffraction_orders_rectangular
-from .power import PowerBalance
+from .power import PowerBalance, PowerFluxDecomposition
 
 if TYPE_CHECKING:
     from pyceles.simulation import ChannelResult
@@ -61,27 +61,6 @@ class PeriodicOutgoingAmplitudes:
 
 
 @dataclass(frozen=True)
-class PeriodicFarFieldPayload:
-    """Discrete periodic-order amplitudes plus cell-normalized power balance."""
-
-    lattice_a1: np.ndarray
-    lattice_a2: np.ndarray
-    unit_cell_area: float
-    incident_k_parallel: np.ndarray
-    output_bmax: float | None
-    order_mn: np.ndarray
-    order_k_parallel: np.ndarray
-    order_kz: np.ndarray
-    order_propagating: np.ndarray
-    reflected_amplitudes: np.ndarray
-    transmitted_amplitudes: np.ndarray
-    reflected_flux_per_order: np.ndarray
-    transmitted_flux_per_order: np.ndarray
-    incident_flux: float
-    power: PowerBalance
-
-
-@dataclass(frozen=True)
 class PeriodicOrderAmplitudes:
     """Order-domain periodic amplitudes before flux normalization.
 
@@ -100,13 +79,78 @@ class PeriodicOrderAmplitudes:
     order_propagating: np.ndarray
     scattered_up_amplitudes: np.ndarray
     scattered_down_amplitudes: np.ndarray
-    reflected_amplitudes: np.ndarray
-    transmitted_amplitudes: np.ndarray
     incident_polarization: np.ndarray
     incidence_sign: float
     incident_k_parallel: np.ndarray
     unit_cell_area: float
     output_bmax: float | None
+
+    def to_mapping(self) -> dict[str, object]:
+        """Serialize the independent amplitudes in their global-origin frame."""
+        return {
+            "order_mn": self.order_mn,
+            "order_k_parallel": self.order_k_parallel,
+            "order_kz": self.order_kz,
+            "order_propagating": self.order_propagating,
+            "scattered_up_amplitudes": self.scattered_up_amplitudes,
+            "scattered_down_amplitudes": self.scattered_down_amplitudes,
+            "incident_polarization": self.incident_polarization,
+            "incidence_sign": self.incidence_sign,
+            "incident_k_parallel": self.incident_k_parallel,
+            "unit_cell_area": self.unit_cell_area,
+            "output_bmax": self.output_bmax,
+        }
+
+    @property
+    def reflected_amplitudes(self) -> np.ndarray:
+        return (
+            self.scattered_down_amplitudes
+            if self.incidence_sign > 0
+            else self.scattered_up_amplitudes
+        )
+
+    @property
+    def _transmitted_scatter(self) -> np.ndarray:
+        return (
+            self.scattered_up_amplitudes
+            if self.incidence_sign > 0
+            else self.scattered_down_amplitudes
+        )
+
+    @property
+    def transmitted_amplitudes(self) -> np.ndarray:
+        """Add the incident wave only to the specular order."""
+        total = self._transmitted_scatter.copy()
+        total[np.all(self.order_mn == 0, axis=1)] += self.incident_polarization
+        return total
+
+
+@dataclass(frozen=True)
+class PeriodicFarFieldPayload(PeriodicOrderAmplitudes):
+    """Discrete periodic-order amplitudes plus cell-normalized power balance."""
+
+    lattice_a1: np.ndarray
+    lattice_a2: np.ndarray
+    reflected_flux_per_order: np.ndarray
+    transmitted_flux_per_order: np.ndarray
+    incident_flux: float
+    power: PowerBalance
+
+    def to_mapping(self, *, flat: bool = False) -> dict[str, object]:
+        """Serialize independent amplitudes and normalized flux diagnostics."""
+        result = super().to_mapping()
+        result.update(
+            lattice_a1=self.lattice_a1,
+            lattice_a2=self.lattice_a2,
+            reflected_flux_per_order=self.reflected_flux_per_order,
+            transmitted_flux_per_order=self.transmitted_flux_per_order,
+            incident_flux=self.incident_flux,
+        )
+        if flat:
+            result.update(self.power.to_mapping(flat=True))
+        else:
+            result["power"] = self.power.to_mapping()
+        return result
 
 
 def _incidence_sign(source: PlaneWave | BlochPlaneWave) -> float:
@@ -395,52 +439,24 @@ def periodic_order_amplitudes(
     )
     orders = outgoing.orders
     n_orders = len(orders.m)
-    scattered_up, scattered_down = outgoing.up_amplitudes, outgoing.down_amplitudes
-    reflected = np.zeros_like(scattered_up)
-    transmitted = np.zeros_like(scattered_down)
-    area = outgoing.unit_cell_area
-
-    inc_sign = _incidence_sign(source)
-    incident_pol = _incident_order_polarization(source, k=k_c)
-
-    if inc_sign >= 0.0:
-        transmitted[:, :] = scattered_up
-        reflected[:, :] = scattered_down
-    else:
-        transmitted[:, :] = scattered_down
-        reflected[:, :] = scattered_up
-
-    matches_incident = np.where((orders.m == 0) & (orders.n == 0))[0]
-    if matches_incident.size:
-        transmitted[int(matches_incident[0]), :] += incident_pol
-
     return PeriodicOrderAmplitudes(
         order_mn=np.column_stack((orders.m, orders.n)).astype(np.int32, copy=False),
         order_k_parallel=np.asarray(orders.k_parallel, dtype=float).reshape(n_orders, 2),
         order_kz=np.asarray(orders.kz, dtype=np.complex128).reshape(n_orders),
         order_propagating=np.asarray(orders.propagating, dtype=bool).reshape(n_orders),
-        scattered_up_amplitudes=np.asarray(scattered_up, dtype=np.complex128),
-        scattered_down_amplitudes=np.asarray(scattered_down, dtype=np.complex128),
-        reflected_amplitudes=np.asarray(reflected, dtype=np.complex128),
-        transmitted_amplitudes=np.asarray(transmitted, dtype=np.complex128),
-        incident_polarization=np.asarray(incident_pol, dtype=np.complex128).reshape(2),
-        incidence_sign=float(inc_sign),
+        scattered_up_amplitudes=outgoing.up_amplitudes,
+        scattered_down_amplitudes=outgoing.down_amplitudes,
+        incident_polarization=_incident_order_polarization(source, k=k_c),
+        incidence_sign=_incidence_sign(source),
         incident_k_parallel=np.asarray(kp_inc, dtype=float).reshape(2),
-        unit_cell_area=float(area),
-        output_bmax=(None if output_bmax is None else float(output_bmax)),
+        unit_cell_area=outgoing.unit_cell_area,
+        output_bmax=outgoing.output_bmax,
     )
 
 
-def _periodic_order_fluxes(
-    *,
-    reflected: np.ndarray,
-    transmitted: np.ndarray,
-    order_kz: np.ndarray,
-    order_propagating: np.ndarray,
-    k: float,
-    n_medium: complex,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return normal power flux carried by each reflected/transmitted order."""
+def _flux_parameters(
+    source: PlaneWave | BlochPlaneWave, k: float, n_medium: complex
+) -> tuple[float, float, float]:
     if complex(k).imag != 0.0:
         raise ValueError(
             "Periodic power normalization requires a lossless host; use "
@@ -453,24 +469,88 @@ def _periodic_order_fluxes(
     if n_c.imag != 0.0:
         raise ValueError("Periodic power normalization requires a lossless host medium.")
     n_real = float(n_c.real)
-    if n_real <= 0.0:
+    if n_real <= 0.0 or not np.isfinite(n_real):
         raise ValueError(f"`n_medium` must be positive and real. Got {n_medium!r}.")
-    kz = np.asarray(order_kz, dtype=np.complex128)
-    propagating = np.asarray(order_propagating, dtype=bool)
-    prefactor = np.where(
-        propagating,
-        n_real * np.abs(np.real(kz)) / (2.0 * k_f),
-        0.0,
+    cosine = _incidence_cosine(source)
+    if cosine == 0:
+        raise ValueError(
+            "Periodic power normalization requires a propagating BlochPlaneWave incidence."
+        )
+    return k_f, n_real, n_real * cosine / 2
+
+
+def _periodic_payload(
+    orders: PeriodicOrderAmplitudes,
+    *,
+    lattice_a1: np.ndarray,
+    lattice_a2: np.ndarray,
+    k: float,
+    n_medium: float,
+    incident_weight: float,
+) -> PeriodicFarFieldPayload:
+    """Normalize direct and coherently mixed amplitudes by the same flux measure."""
+    area = orders.unit_cell_area
+    weight = np.where(
+        orders.order_propagating, n_medium * np.abs(orders.order_kz.real) / (2 * k), 0.0
     )
-    reflected_flux = np.asarray(
-        prefactor * np.sum(np.abs(np.asarray(reflected)) ** 2, axis=1),
-        dtype=np.float64,
+    zero = np.all(orders.order_mn == 0, axis=1)
+    if np.count_nonzero(zero) != 1 or not np.all(orders.order_propagating[zero]):
+        raise ValueError(
+            "Periodic power normalization requires the propagating specular order; "
+            "increase `output_bmax` or use `periodic_order_amplitudes` for a truncated table."
+        )
+    incident = orders.incident_polarization
+    incident_flux = incident_weight * float(np.sum(np.abs(incident) ** 2))
+    if incident_flux <= 0.0 or not np.isfinite(incident_flux):
+        raise ValueError("Incident periodic power normalization is non-finite or non-positive.")
+
+    def flux(amplitudes: np.ndarray) -> np.ndarray:
+        return weight * np.sum(np.abs(amplitudes) ** 2, axis=1)
+
+    reflected = flux(orders.reflected_amplitudes)
+    transmitted = flux(orders.transmitted_amplitudes)
+    # Only the specular order interferes. Retain its scattered amplitude
+    # directly, even when adding it to the incident wave rounds it away.
+    scatter = orders._transmitted_scatter
+    cross = 2 * np.sum(weight[zero, None] * (incident.conj() * scatter[zero]).real)
+    up = orders.incidence_sign > 0
+    transmission = PowerFluxDecomposition(
+        direction="forward" if up else "backward",
+        initial_power=incident_flux * area,
+        scattered_power=float(np.sum(flux(scatter)) * area),
+        interference_power=float(cross * area),
+        total_power=float(np.sum(transmitted) * area),
     )
-    transmitted_flux = np.asarray(
-        prefactor * np.sum(np.abs(np.asarray(transmitted)) ** 2, axis=1),
-        dtype=np.float64,
+    reflected_power = float(np.sum(reflected) * area)
+    reflection = PowerFluxDecomposition(
+        direction="backward" if up else "forward",
+        initial_power=0,
+        scattered_power=reflected_power,
+        interference_power=0,
+        total_power=reflected_power,
     )
-    return reflected_flux, transmitted_flux
+    return PeriodicFarFieldPayload(
+        lattice_a1=lattice_a1,
+        lattice_a2=lattice_a2,
+        unit_cell_area=area,
+        incident_k_parallel=orders.incident_k_parallel,
+        output_bmax=orders.output_bmax,
+        order_mn=orders.order_mn,
+        order_k_parallel=orders.order_k_parallel,
+        order_kz=orders.order_kz,
+        order_propagating=orders.order_propagating,
+        scattered_up_amplitudes=orders.scattered_up_amplitudes,
+        scattered_down_amplitudes=orders.scattered_down_amplitudes,
+        incidence_sign=orders.incidence_sign,
+        incident_polarization=incident,
+        reflected_flux_per_order=reflected,
+        transmitted_flux_per_order=transmitted,
+        incident_flux=incident_flux,
+        power=PowerBalance(
+            forward=transmission if up else reflection,
+            backward=reflection if up else transmission,
+        ),
+    )
 
 
 def mix_periodic_farfield_payloads(
@@ -507,64 +587,42 @@ def mix_periodic_farfield_payloads(
                 "Cannot mix periodic channels with different order geometry: "
                 f"field '{name}' differs."
             )
-    if not np.isclose(
-        float(first.unit_cell_area),
-        float(second.unit_cell_area),
-        rtol=0.0,
-        atol=0.0,
-    ):
+    if first.unit_cell_area != second.unit_cell_area:
         raise ValueError("Cannot mix periodic channels with different unit-cell areas.")
     if first.output_bmax != second.output_bmax:
         raise ValueError("Cannot mix periodic channels with different output_bmax values.")
 
-    reflected = np.asarray(
-        a_first * first.reflected_amplitudes + a_second * second.reflected_amplitudes,
-        dtype=np.complex128,
-    )
-    transmitted = np.asarray(
-        a_first * first.transmitted_amplitudes + a_second * second.transmitted_amplitudes,
-        dtype=np.complex128,
-    )
-    reflected_flux, transmitted_flux = _periodic_order_fluxes(
-        reflected=reflected,
-        transmitted=transmitted,
+    if first.incidence_sign != second.incidence_sign or first.incidence_sign != _incidence_sign(
+        source
+    ):
+        raise ValueError("Cannot mix periodic channels with different incidence directions.")
+
+    def mix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return a_first * a + a_second * b
+
+    orders = PeriodicOrderAmplitudes(
+        unit_cell_area=first.unit_cell_area,
+        incident_k_parallel=first.incident_k_parallel,
+        output_bmax=first.output_bmax,
+        order_mn=first.order_mn,
+        order_k_parallel=first.order_k_parallel,
         order_kz=first.order_kz,
         order_propagating=first.order_propagating,
-        k=k,
-        n_medium=n_medium,
+        scattered_up_amplitudes=mix(first.scattered_up_amplitudes, second.scattered_up_amplitudes),
+        scattered_down_amplitudes=mix(
+            first.scattered_down_amplitudes, second.scattered_down_amplitudes
+        ),
+        incident_polarization=mix(first.incident_polarization, second.incident_polarization),
+        incidence_sign=first.incidence_sign,
     )
-
-    n_real = float(np.real(complex(n_medium)))
-    amp = complex(source.amplitude)
-    incident_norm = float(
-        abs(amp) ** 2 * (abs(complex(a_first)) ** 2 + abs(complex(a_second)) ** 2)
-    )
-    incident_flux = n_real * _incidence_cosine(source) * incident_norm / 2.0
-    if incident_flux <= 0.0 or not np.isfinite(incident_flux):
-        raise ValueError("Incident periodic power normalization is non-finite or non-positive.")
-
-    area = float(first.unit_cell_area)
-    power = PowerBalance(
-        incident_power=float(incident_flux * area),
-        reflected_power=float(np.sum(reflected_flux) * area),
-        transmitted_power=float(np.sum(transmitted_flux) * area),
-    )
-    return PeriodicFarFieldPayload(
-        lattice_a1=np.asarray(first.lattice_a1),
-        lattice_a2=np.asarray(first.lattice_a2),
-        unit_cell_area=area,
-        incident_k_parallel=np.asarray(first.incident_k_parallel),
-        output_bmax=first.output_bmax,
-        order_mn=np.asarray(first.order_mn),
-        order_k_parallel=np.asarray(first.order_k_parallel),
-        order_kz=np.asarray(first.order_kz, dtype=np.complex128),
-        order_propagating=np.asarray(first.order_propagating, dtype=bool),
-        reflected_amplitudes=reflected,
-        transmitted_amplitudes=transmitted,
-        reflected_flux_per_order=reflected_flux,
-        transmitted_flux_per_order=transmitted_flux,
-        incident_flux=float(incident_flux),
-        power=power,
+    k_f, n_real, incident_weight = _flux_parameters(source, k, n_medium)
+    return _periodic_payload(
+        orders,
+        lattice_a1=first.lattice_a1,
+        lattice_a2=first.lattice_a2,
+        k=k_f,
+        n_medium=n_real,
+        incident_weight=incident_weight,
     )
 
 
@@ -586,22 +644,11 @@ def periodic_plane_wave_orders(
     unit-cell area and `kz` is the branch-selected longitudinal wavevector with
     non-negative imaginary part.
 
-    `output_bmax=None` selects the propagating-order table only for a lossless
-    host. A complex wavenumber requires an explicit reciprocal-radius cutoff.
+    The default table contains all propagating orders. An explicit cutoff
+    may add evanescent orders but must retain every propagating order.
+    Use `periodic_order_amplitudes` for truncated or complex-host fields.
     """
-    if complex(n_medium).imag != 0.0:
-        raise ValueError("Periodic power normalization requires a lossless host medium.")
-    k_f = float(k)
-    if k_f <= 0.0 or not np.isfinite(k_f):
-        raise ValueError(f"`k` must be finite and positive. Got {k!r}.")
-    n_real = float(np.real(complex(n_medium)))
-    if n_real <= 0.0:
-        raise ValueError(f"`n_medium` must be positive and real. Got {n_medium!r}.")
-    if _incidence_cosine(source) == 0.0:
-        raise ValueError(
-            "Periodic power normalization requires a propagating BlochPlaneWave incidence."
-        )
-
+    k_f, n_real, incident_weight = _flux_parameters(source, k, n_medium)
     orders_payload = periodic_order_amplitudes(
         source=source,
         lattice=lattice,
@@ -612,52 +659,25 @@ def periodic_plane_wave_orders(
         output_bmax=output_bmax,
     )
 
-    n_orders = int(orders_payload.order_mn.shape[0])
-    reflected = np.asarray(orders_payload.reflected_amplitudes, dtype=np.complex128)
-    transmitted = np.asarray(orders_payload.transmitted_amplitudes, dtype=np.complex128)
-    order_kz = np.asarray(orders_payload.order_kz, dtype=np.complex128)
-    order_propagating = np.asarray(orders_payload.order_propagating, dtype=bool)
-
-    reflected_flux, transmitted_flux = _periodic_order_fluxes(
-        reflected=reflected,
-        transmitted=transmitted,
-        order_kz=order_kz,
-        order_propagating=order_propagating,
-        k=k_f,
-        n_medium=n_medium,
-    )
-
-    incident_norm = float(np.sum(np.abs(orders_payload.incident_polarization) ** 2))
-    incident_flux = n_real * _incidence_cosine(source) * incident_norm / 2.0
-    if incident_flux <= 0.0 or not np.isfinite(incident_flux):
-        raise ValueError("Incident periodic power normalization is non-finite or non-positive.")
-
-    unit_cell_area = float(orders_payload.unit_cell_area)
-    power = PowerBalance(
-        incident_power=float(incident_flux * unit_cell_area),
-        reflected_power=float(np.sum(reflected_flux) * unit_cell_area),
-        transmitted_power=float(np.sum(transmitted_flux) * unit_cell_area),
-    )
-    return PeriodicFarFieldPayload(
+    # A sub-k cutoff can still be complete on a sparse reciprocal lattice.
+    # Only this case needs a geometry check. Mixed channels reuse the same
+    # validated order table, and no scattered amplitudes are recomputed.
+    if output_bmax is not None and output_bmax < k_f:
+        propagating = enumerate_diffraction_orders_rectangular(
+            lattice=lattice, k_parallel_incident=orders_payload.incident_k_parallel, k=k_f
+        )
+        if np.count_nonzero(orders_payload.order_propagating) != len(propagating.m):
+            raise ValueError(
+                "Periodic power requires all propagating orders, including the specular order. "
+                "Increase `output_bmax` or use `periodic_order_amplitudes` for a truncated table."
+            )
+    return _periodic_payload(
+        orders_payload,
         lattice_a1=np.asarray(lattice.a1, dtype=float),
         lattice_a2=np.asarray(lattice.a2, dtype=float),
-        unit_cell_area=unit_cell_area,
-        incident_k_parallel=np.asarray(orders_payload.incident_k_parallel, dtype=float).reshape(2),
-        output_bmax=orders_payload.output_bmax,
-        order_mn=np.asarray(orders_payload.order_mn, dtype=np.int32).reshape(n_orders, 2),
-        order_k_parallel=np.asarray(orders_payload.order_k_parallel, dtype=float).reshape(
-            n_orders, 2
-        ),
-        order_kz=np.asarray(orders_payload.order_kz, dtype=np.complex128).reshape(n_orders),
-        order_propagating=np.asarray(orders_payload.order_propagating, dtype=bool).reshape(
-            n_orders
-        ),
-        reflected_amplitudes=np.asarray(reflected, dtype=np.complex128),
-        transmitted_amplitudes=np.asarray(transmitted, dtype=np.complex128),
-        reflected_flux_per_order=np.asarray(reflected_flux, dtype=np.float64),
-        transmitted_flux_per_order=np.asarray(transmitted_flux, dtype=np.float64),
-        incident_flux=float(incident_flux),
-        power=power,
+        k=k_f,
+        n_medium=n_real,
+        incident_weight=incident_weight,
     )
 
 

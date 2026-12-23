@@ -226,10 +226,6 @@ def save_simulation_h5(run: ChannelResult, near_field: NearFieldSlice, out_h5: s
         diagnostics["power"] = run.power.to_mapping()
     if run.cross_sections is not None:
         diagnostics["cross_sections"] = run.cross_sections.to_mapping()
-    if run.decomposition_forward is not None:
-        diagnostics["decomposition_forward"] = run.decomposition_forward
-    if run.decomposition_backward is not None:
-        diagnostics["decomposition_backward"] = run.decomposition_backward
     save_mapping_h5(out_h5, mapping=diagnostics, group="diagnostics", mode="a")
     if periodic_configuration is not None:
         save_mapping_h5(

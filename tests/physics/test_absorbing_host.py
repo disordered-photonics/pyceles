@@ -93,7 +93,6 @@ def test_plane_wave_reference_shift_and_polarization_channels(method):
     assert basis.unpolarized.power is None and basis.unpolarized.cross_sections is None
     for channel in (run, basis.te, basis.tm, basis.mixed):
         assert channel.power is None and channel.cross_sections is None
-        assert channel.decomposition_forward is None and channel.decomposition_backward is None
         assert channel.k == 2 * np.pi / 600 * source.medium_n
 
     direction = np.array([np.sin(0.4) * np.cos(0.7), np.sin(0.4) * np.sin(0.7), np.cos(0.4)])

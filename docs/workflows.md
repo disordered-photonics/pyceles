@@ -13,12 +13,12 @@ New source classes should satisfy the `Source` protocol in
 - `has_finite_incident_power()` for finite-power diagnostics policy.
 
 Finite-beam-only diagnostics, including `finite_beam_power_balance`,
-source-aware `pwp_power_decomposition`, and the common `ChannelResult.power`
-report, are enabled only when `has_finite_incident_power()` returns `True`.
-`pwp_power_decomposition` returns an immutable `PowerFluxDecomposition` rather
-than a string-keyed mapping.
-This keeps policy centralized and avoids class-name-specific special cases as
-new source wrappers/classes are added.
+source-aware `pwp_power_decomposition`, and finite-beam flux accounting in
+`ChannelResult.power`, are enabled only when `has_finite_incident_power()`
+returns `True`. Periodic plane waves use cell-normalized flux. Driven dipoles
+may provide local-only power diagnostics. `pwp_power_decomposition` returns
+an immutable `PowerFluxDecomposition`, the same record used by both laboratory
+hemispheres of `PowerBalance`.
 
 Gaussian-beam widths must be finite and positive. `GaussianBeam` defaults to
 `beam_width=2000.0`, in the same length units as `wavelength`. Use `PlaneWave`
@@ -53,6 +53,16 @@ Physics and numerical implications:
   rotated initial-field fast path integrates the polar grid in the beam frame.
   Use `force_general_initial_field=True` for explicitly restricted lab-frame
   angular spectra when evaluating the initial field.
+- Include the equator in the far-field grid when resolving one-sided
+  illumination whose incident density vanishes at grazing incidence (for
+  example, an axial Gaussian beam). Otherwise interpolation across the
+  equator can put incident power into both hemispheres. A nonzero sampled
+  density at the equator can contribute to both sides even with an explicit
+  equatorial node. Check `power.transmission_direction` before using the
+  reflection/transmission split. For either finite beams or periodic
+  plane waves, inspect `power.forward` and `power.backward` for the
+  initial, scattered, interference and coherent total powers. For two-sided
+  beams use `power.outgoing_power` to sum the two coherent totals.
 
 Default behavior remains shared unless overrides are explicitly set:
 

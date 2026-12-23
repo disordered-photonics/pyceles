@@ -191,8 +191,6 @@ class ChannelResult:
     farfield: FarFieldPatterns
     power: PowerBalance | None
     cross_sections: CrossSectionBalance | None
-    decomposition_forward: PowerFluxDecomposition | None
-    decomposition_backward: PowerFluxDecomposition | None
     particles: ParticleCollection | Sequence[Particle]
     periodic: PeriodicFarFieldPayload | None
     compute_dtype: str
@@ -203,6 +201,8 @@ class ChannelResult:
     )
 
     def __post_init__(self) -> None:
+        if self.periodic is not None and self.power is not self.periodic.power:
+            raise ValueError("A periodic channel and its orders must share one power balance.")
         particles = ParticleCollection.from_particles(self.particles)
         object.__setattr__(self, "particles", particles)
         expected_shape = (len(particles), n_modes(self.config.lmax))
@@ -216,15 +216,6 @@ class ChannelResult:
             shape = tuple(np.shape(payload))
             if shape != expected_shape:
                 raise ValueError(f"{payload_name} must have shape {expected_shape}. Got {shape}.")
-        for payload_name, decomposition, expected_direction in (
-            ("Forward decomposition", self.decomposition_forward, "forward"),
-            ("Backward decomposition", self.decomposition_backward, "backward"),
-        ):
-            if decomposition is not None and decomposition.direction != expected_direction:
-                raise ValueError(
-                    f"{payload_name} must have direction {expected_direction!r}. "
-                    f"Got {decomposition.direction!r}."
-                )
 
     @property
     def n_particles(self) -> int:
@@ -422,8 +413,6 @@ class _CoherentChannelPayload:
     farfield: FarFieldPatterns
     power: PowerBalance | None
     cross_sections: CrossSectionBalance | None
-    decomposition_forward: PowerFluxDecomposition | None
-    decomposition_backward: PowerFluxDecomposition | None
     periodic: PeriodicFarFieldPayload | None
 
 
@@ -539,8 +528,6 @@ class PolarizationResult:
             farfield=payload.farfield,
             power=payload.power,
             cross_sections=payload.cross_sections,
-            decomposition_forward=payload.decomposition_forward,
-            decomposition_backward=payload.decomposition_backward,
             periodic=payload.periodic,
             compute_dtype=self.te.compute_dtype,
             accum_dtype=self.te.accum_dtype,
@@ -550,10 +537,22 @@ class PolarizationResult:
 def average_power_balances(first: PowerBalance, second: PowerBalance) -> PowerBalance:
     """Return the incoherent arithmetic average of two power balances."""
 
-    def avg_optional(a: float | None, b: float | None) -> float | None:
+    def average_side(
+        a: PowerFluxDecomposition | None, b: PowerFluxDecomposition | None
+    ) -> PowerFluxDecomposition | None:
         if a is None or b is None:
             return None
-        return float(0.5 * (float(a) + float(b)))
+        return PowerFluxDecomposition(
+            direction=a.direction,
+            initial_power=0.5 * a.initial_power + 0.5 * b.initial_power,
+            scattered_power=0.5 * a.scattered_power + 0.5 * b.scattered_power,
+            interference_power=0.5 * a.interference_power + 0.5 * b.interference_power,
+            total_power=0.5 * a.total_power + 0.5 * b.total_power,
+        )
+
+    local = None
+    if first.local_absorbed_power is not None and second.local_absorbed_power is not None:
+        local = 0.5 * first.local_absorbed_power + 0.5 * second.local_absorbed_power
 
     particles = None
     if (
@@ -567,15 +566,11 @@ def average_power_balances(first: PowerBalance, second: PowerBalance) -> PowerBa
                 "Cannot average power balances with different per-particle shapes: "
                 f"{a.shape} and {b.shape}."
             )
-        particles = np.asarray(0.5 * (a + b), dtype=np.float64)
+        particles = 0.5 * a + 0.5 * b
     return PowerBalance(
-        incident_power=avg_optional(first.incident_power, second.incident_power),
-        reflected_power=avg_optional(first.reflected_power, second.reflected_power),
-        transmitted_power=avg_optional(first.transmitted_power, second.transmitted_power),
-        local_absorbed_power=avg_optional(
-            first.local_absorbed_power,
-            second.local_absorbed_power,
-        ),
+        forward=average_side(first.forward, second.forward),
+        backward=average_side(first.backward, second.backward),
+        local_absorbed_power=local,
         local_absorbed_power_per_particle=particles,
     )
 
@@ -616,8 +611,6 @@ def simulation_result_from_channel(
         farfield=channel.farfield,
         power=channel.power,
         cross_sections=channel.cross_sections,
-        decomposition_forward=channel.decomposition_forward,
-        decomposition_backward=channel.decomposition_backward,
         particles=channel.particles,
         periodic=channel.periodic,
         compute_dtype=channel.compute_dtype,

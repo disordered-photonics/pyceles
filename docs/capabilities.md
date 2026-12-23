@@ -66,13 +66,20 @@ Finite-beam and periodic diagnostics share the immutable
 `ChannelResult.power: PowerBalance` contract (including direct
 `SimulationResult` runs):
 
-- `incident_power`, `reflected_power`, and `transmitted_power`,
+- laboratory `forward` (+z) and `backward` (-z) contributions, with
+  `incident_power` and `outgoing_power` summed across both hemispheres,
+- `transmission_direction`, and derived `reflected_power` and
+  `transmitted_power` when that direction is defined,
 - `local_absorbed_power` from the generic local exciting-field route
   `e = b + W x`, plus its per-particle decomposition,
-- `flux_defect = incident_power - reflected_power - transmitted_power`,
+- `flux_defect = incident_power - outgoing_power`,
 - `closure_error = flux_defect - local_absorbed_power`,
 - normalized `reflectance`, `transmittance`, `local_absorptance`,
   `flux_defect_fraction`, and `closure_error_fraction`.
+
+For finite beams with resolved incident power in both laboratory hemispheres,
+reflection and transmission are undefined. The full outgoing flux and
+closure diagnostics remain available.
 
 The flux defect is not labeled absorption. For an inexact solve, the local
 estimate includes the equation defect; a nonzero closure error then exposes

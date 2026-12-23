@@ -269,7 +269,7 @@ def _periodic_summary(payload: Any) -> dict[str, Any]:
         "incident_flux": float(payload.incident_flux),
         **{
             key: value
-            for key, value in power.to_mapping().items()
+            for key, value in power.to_mapping(flat=True).items()
             if key != "local_absorbed_power_per_particle"
             and key != "local_absorptance_per_particle"
         },
@@ -293,31 +293,12 @@ def _solver_phase_timings(solver_result: Any) -> dict[str, float]:
 def _save_periodic_payload(path: Path, payload: Any) -> None:
     if payload is None:
         return
-    power_mapping = {
+    mapping = {
         key: np.asarray(value)
-        for key, value in payload.power.to_mapping().items()
+        for key, value in payload.to_mapping(flat=True).items()
         if value is not None
     }
-    np.savez_compressed(
-        path,
-        lattice_a1=np.asarray(payload.lattice_a1, dtype=float),
-        lattice_a2=np.asarray(payload.lattice_a2, dtype=float),
-        unit_cell_area=np.asarray(float(payload.unit_cell_area), dtype=float),
-        incident_k_parallel=np.asarray(payload.incident_k_parallel, dtype=float),
-        output_bmax=np.asarray(
-            np.nan if payload.output_bmax is None else float(payload.output_bmax)
-        ),
-        order_mn=np.asarray(payload.order_mn, dtype=np.int32),
-        order_k_parallel=np.asarray(payload.order_k_parallel, dtype=float),
-        order_kz=np.asarray(payload.order_kz, dtype=np.complex128),
-        order_propagating=np.asarray(payload.order_propagating, dtype=bool),
-        reflected_amplitudes=np.asarray(payload.reflected_amplitudes, dtype=np.complex128),
-        transmitted_amplitudes=np.asarray(payload.transmitted_amplitudes, dtype=np.complex128),
-        reflected_flux_per_order=np.asarray(payload.reflected_flux_per_order, dtype=float),
-        transmitted_flux_per_order=np.asarray(payload.transmitted_flux_per_order, dtype=float),
-        incident_flux=np.asarray(float(payload.incident_flux), dtype=float),
-        **cast(Any, power_mapping),
-    )
+    np.savez_compressed(path, allow_pickle=False, **mapping)
 
 
 def _top_stats(prof: cProfile.Profile, limit: int) -> list[dict[str, Any]]:

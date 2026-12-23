@@ -30,16 +30,14 @@ from pyceles.postprocessing.farfield import (
     FarFieldPatterns,
     PeriodicFarFieldPayload,
     PowerBalance,
-    PowerFluxDecomposition,
     compute_far_field_patterns,
     finite_beam_power_balance,
     local_absorption_cross_section_from_exciting,
     local_power_balance_from_exciting,
     mix_periodic_farfield_payloads,
+    periodic_plane_wave_orders,
     plane_wave_cross_section_balance,
-    pwp_power_decomposition,
 )
-from pyceles.postprocessing.farfield.periodic import periodic_plane_wave_orders
 
 from .config import validate_angular_grid_pair
 from .results import (
@@ -276,12 +274,7 @@ def _build_channel_diagnostics(
     k0: float,
     accum_dtype: np.dtype,
     dipole_source: PreparedDipoleSource | None = None,
-) -> tuple[
-    PowerBalance | None,
-    CrossSectionBalance | None,
-    PowerFluxDecomposition | None,
-    PowerFluxDecomposition | None,
-]:
+) -> tuple[PowerBalance | None, CrossSectionBalance | None]:
     """Build optional power/cross-section diagnostics for one channel payload.
 
     This centralizes the physics-policy branching so the single-channel path
@@ -292,15 +285,13 @@ def _build_channel_diagnostics(
     # These optional diagnostics use lossless-host flux normalization; outgoing
     # angular amplitudes and finite fields remain defined in absorbing hosts.
     if complex(cfg.n_medium).imag != 0.0:
-        return None, None, None, None
+        return None, None
     k = k.real
     local_b = initial_coeffs if local_initial_coeffs is None else local_initial_coeffs
     local_x = coeffs if local_coeffs is None else local_coeffs
 
     power: PowerBalance | None = None
     cross_sections: CrossSectionBalance | None = None
-    decomposition_forward: PowerFluxDecomposition | None = None
-    decomposition_backward: PowerFluxDecomposition | None = None
 
     if isinstance(source, PlaneWave):
         # Plane-wave cross sections are physical observables rather than raw
@@ -331,7 +322,7 @@ def _build_channel_diagnostics(
             n_medium=cfg.n_medium,
             local_absorption=c_abs_local,
         )
-        return power, cross_sections, decomposition_forward, decomposition_backward
+        return power, cross_sections
 
     if farfield.initial is not None and source.has_finite_incident_power():
         p_abs_diag = _local_power_balance_generic_route(
@@ -353,23 +344,7 @@ def _build_channel_diagnostics(
             local_absorbed_power=(None if p_abs_diag is None else p_abs_diag.local_absorbed_power),
             local_absorbed_power_per_particle=p_abs_local_particles,
         )
-        decomposition_forward = pwp_power_decomposition(
-            direction="forward",
-            initial=farfield.initial,
-            scattered=farfield.scattered,
-            k0=k0,
-            k_medium=k,
-            source=source,
-        )
-        decomposition_backward = pwp_power_decomposition(
-            direction="backward",
-            initial=farfield.initial,
-            scattered=farfield.scattered,
-            k0=k0,
-            k_medium=k,
-            source=source,
-        )
-        return power, cross_sections, decomposition_forward, decomposition_backward
+        return power, cross_sections
 
     if isinstance(source, (DipoleSource, DipoleCollection)):
         placement = (
@@ -381,7 +356,7 @@ def _build_channel_diagnostics(
             # Exterior flux of an emitting particle includes source work; it
             # cannot be labeled passive particle absorption using the T-only
             # power identity. Source-work diagnostics use the local reaction.
-            return power, cross_sections, decomposition_forward, decomposition_backward
+            return power, cross_sections
         p_abs_diag = _local_power_balance_generic_route(
             sim,
             initial_coeffs=local_b,
@@ -391,7 +366,7 @@ def _build_channel_diagnostics(
         )
         if p_abs_diag is not None:
             power = p_abs_diag
-    return power, cross_sections, decomposition_forward, decomposition_backward
+    return power, cross_sections
 
 
 def _unpolarized_diagnostics(
@@ -426,8 +401,6 @@ def _assemble_channel_result(
     farfield: FarFieldPatterns,
     power: PowerBalance | None,
     cross_sections: CrossSectionBalance | None,
-    decomposition_forward: PowerFluxDecomposition | None,
-    decomposition_backward: PowerFluxDecomposition | None,
     periodic: PeriodicFarFieldPayload | None = None,
     dipole_source: PreparedDipoleSource | None = None,
 ) -> ChannelResult:
@@ -446,8 +419,6 @@ def _assemble_channel_result(
         farfield=farfield,
         power=power,
         cross_sections=cross_sections,
-        decomposition_forward=decomposition_forward,
-        decomposition_backward=decomposition_backward,
         periodic=periodic,
         compute_dtype=str(compute_dtype),
         accum_dtype=str(accum_dtype),
@@ -486,8 +457,6 @@ def build_single_channel_result(
 
     power: PowerBalance | None = None
     cross_sections = None
-    decomposition_forward = None
-    decomposition_backward = None
     if include_farfield:
         field_source = source
         if dipole_source is not None:
@@ -504,20 +473,18 @@ def build_single_channel_result(
             dtype=compute_dtype,
             show_progress=bool(cfg.verbose),
         )
-        power, cross_sections, decomposition_forward, decomposition_backward = (
-            _build_channel_diagnostics(
-                sim,
-                source=source,
-                initial_coeffs=initial_coeffs,
-                coeffs=coeffs,
-                local_initial_coeffs=None,
-                local_coeffs=backend_coeffs,
-                farfield=ff,
-                k=k,
-                k0=k0,
-                accum_dtype=accum_dtype,
-                dipole_source=dipole_source,
-            )
+        power, cross_sections = _build_channel_diagnostics(
+            sim,
+            source=source,
+            initial_coeffs=initial_coeffs,
+            coeffs=coeffs,
+            local_initial_coeffs=None,
+            local_coeffs=backend_coeffs,
+            farfield=ff,
+            k=k,
+            k0=k0,
+            accum_dtype=accum_dtype,
+            dipole_source=dipole_source,
         )
     else:
         ff = empty_farfield_patterns(compute_dtype)
@@ -537,8 +504,6 @@ def build_single_channel_result(
         farfield=ff,
         power=power,
         cross_sections=cross_sections,
-        decomposition_forward=decomposition_forward,
-        decomposition_backward=decomposition_backward,
     )
 
 
@@ -665,8 +630,6 @@ def postprocess_sources_impl(
                 farfield=empty_farfield_patterns(compute_dtype),
                 power=None if periodic_payload is None else periodic_payload.power,
                 cross_sections=None,
-                decomposition_forward=None,
-                decomposition_backward=None,
                 periodic=periodic_payload,
             )
         return MultiSourceResult(
@@ -814,8 +777,6 @@ def run_polarizations_impl(
     mixed_periodic: PeriodicFarFieldPayload | None = None
     mixed_power: PowerBalance | None = None
     mixed_cross_sections: CrossSectionBalance | None = None
-    mixed_forward: PowerFluxDecomposition | None = None
-    mixed_backward: PowerFluxDecomposition | None = None
 
     if sim.config.periodic is not None:
         # Lossless runs carry order/power payloads; complex-host runs keep the
@@ -875,12 +836,7 @@ def run_polarizations_impl(
         if include_farfield:
             if mixed_initial_coeffs is None or mixed_coeffs is None or local_mixed_coeffs is None:
                 raise RuntimeError("Mixed-channel coefficients were not prepared.")
-            (
-                mixed_power,
-                mixed_cross_sections,
-                mixed_forward,
-                mixed_backward,
-            ) = _build_channel_diagnostics(
+            mixed_power, mixed_cross_sections = _build_channel_diagnostics(
                 sim,
                 source=source,
                 initial_coeffs=mixed_initial_coeffs,
@@ -903,8 +859,6 @@ def run_polarizations_impl(
             farfield=mixed_farfield,
             power=mixed_power,
             cross_sections=mixed_cross_sections,
-            decomposition_forward=mixed_forward,
-            decomposition_backward=mixed_backward,
             periodic=mixed_periodic,
         ),
     )

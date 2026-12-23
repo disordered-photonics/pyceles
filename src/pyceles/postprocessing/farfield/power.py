@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import fsum
 from typing import Literal
 
 import numpy as np
@@ -17,12 +18,17 @@ from .patterns import total_field_plane_wave_pattern
 
 @dataclass(frozen=True, slots=True)
 class PowerFluxDecomposition:
-    """Initial, scattered, interference, and total flux in one hemisphere."""
+    """Initial, scattered, interference, and coherent total flux in one hemisphere.
+
+    The total is integrated from the summed field amplitudes, not reconstructed
+    from the other powers, which can lose deep destructive nulls.
+    """
 
     direction: Literal["forward", "backward"]
     initial_power: float
     scattered_power: float
     interference_power: float
+    total_power: float
 
     def __post_init__(self) -> None:
         if self.direction not in {"forward", "backward"}:
@@ -31,16 +37,14 @@ class PowerFluxDecomposition:
             "initial_power",
             "scattered_power",
             "interference_power",
+            "total_power",
         ):
             value = float(getattr(self, name))
             if not np.isfinite(value):
                 raise ValueError(f"`{name}` must be finite. Got {value!r}.")
+            if name != "interference_power" and value < 0:
+                raise ValueError(f"`{name}` must be nonnegative.")
             object.__setattr__(self, name, value)
-
-    @property
-    def total_power(self) -> float:
-        """Return the sum of initial, scattered, and interference powers."""
-        return float(self.initial_power + self.scattered_power + self.interference_power)
 
     def to_mapping(self) -> dict[str, str | float]:
         """Return the canonical serialization mapping."""
@@ -53,12 +57,15 @@ class PowerFluxDecomposition:
         }
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PowerBalance:
     """Common local and flux power accounting for simulation results.
 
     ``flux_defect`` is the raw flux balance
-    ``incident - reflected - transmitted``. ``closure_error`` subtracts the
+    ``incident - outgoing``. One-sided illumination also resolves the outgoing
+    power into reflection and transmission. The stored outgoing powers always
+    refer to the laboratory +z and -z hemispheres; reflection and transmission
+    are derived using ``transmission_direction``. ``closure_error`` subtracts the
     local exciting/scattered-coefficient absorption estimate. It is therefore
     the residual between two independent power identities and can expose
     coupling-operator approximation, far-field/quadrature, basis-truncation,
@@ -71,34 +78,25 @@ class PowerBalance:
     per-particle decomposition. Flux-derived properties then return ``None``.
     """
 
-    incident_power: float | None = None
-    reflected_power: float | None = None
-    transmitted_power: float | None = None
+    forward: PowerFluxDecomposition | None = None
+    backward: PowerFluxDecomposition | None = None
     local_absorbed_power: float | None = None
     local_absorbed_power_per_particle: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        for name in (
-            "incident_power",
-            "reflected_power",
-            "transmitted_power",
-            "local_absorbed_power",
-        ):
-            value = getattr(self, name)
-            if value is None:
-                continue
-            scalar = float(value)
+        if (self.forward is None) != (self.backward is None):
+            raise ValueError("Both laboratory hemispheres must be provided together.")
+        if self.forward is not None and self.backward is not None:
+            if self.forward.direction != "forward" or self.backward.direction != "backward":
+                raise ValueError("Flux directions must match their laboratory hemispheres.")
+            _positive_incident_power(self.forward.initial_power + self.backward.initial_power)
+            if not np.isfinite(self.forward.total_power + self.backward.total_power):
+                raise ValueError("Outgoing powers must have a finite sum.")
+        if self.local_absorbed_power is not None:
+            scalar = float(self.local_absorbed_power)
             if not np.isfinite(scalar):
-                raise ValueError(f"`{name}` must be finite when provided. Got {value!r}.")
-            object.__setattr__(self, name, scalar)
-        if self.incident_power is not None and float(self.incident_power) <= 0.0:
-            raise ValueError("`incident_power` must be positive when provided.")
-        if (self.reflected_power is None) != (self.transmitted_power is None):
-            raise ValueError("`reflected_power` and `transmitted_power` must be provided together.")
-        if self.reflected_power is not None and self.incident_power is None:
-            raise ValueError(
-                "`incident_power` is required when reflected/transmitted powers are provided."
-            )
+                raise ValueError("`local_absorbed_power` must be finite when provided.")
+            object.__setattr__(self, "local_absorbed_power", scalar)
         if self.local_absorbed_power_per_particle is not None:
             if self.local_absorbed_power is None:
                 raise ValueError(
@@ -117,18 +115,60 @@ class PowerBalance:
 
     @property
     def has_flux_balance(self) -> bool:
-        """Return whether incident/reflected/transmitted powers are available."""
-        return self.incident_power is not None and self.reflected_power is not None
+        """Return whether both hemispheres were measured."""
+        return self.forward is not None
+
+    @property
+    def incident_power(self) -> float | None:
+        if self.forward is None or self.backward is None:
+            return None
+        return self.forward.initial_power + self.backward.initial_power
+
+    @property
+    def outgoing_power(self) -> float | None:
+        if self.forward is None or self.backward is None:
+            return None
+        return self.forward.total_power + self.backward.total_power
+
+    @property
+    def transmission_direction(self) -> Literal["forward", "backward"] | None:
+        """Identify one-sided illumination from the measured incident powers."""
+        if self.forward is None or self.backward is None:
+            return None
+        major, minor = self.forward, self.backward
+        if minor.initial_power > major.initial_power:
+            major, minor = minor, major
+        # Roundoff in a grazing amplitude contributes quadratically to power.
+        # This test controls labels only. Both fields always enter the flux.
+        if minor.initial_power <= np.finfo(float).eps ** 2 * major.initial_power:
+            return major.direction
+        return None
+
+    @property
+    def reflected_power(self) -> float | None:
+        direction = self.transmission_direction
+        side = self.backward if direction == "forward" else self.forward
+        return None if direction is None or side is None else side.total_power
+
+    @property
+    def transmitted_power(self) -> float | None:
+        direction = self.transmission_direction
+        side = self.forward if direction == "forward" else self.backward
+        return None if direction is None or side is None else side.total_power
 
     @property
     def flux_defect(self) -> float | None:
-        """Return ``incident - reflected - transmitted`` in power units."""
-        if not self.has_flux_balance:
+        """Return incident minus outgoing power with one final rounding."""
+        if self.forward is None or self.backward is None:
             return None
-        assert self.incident_power is not None
-        assert self.reflected_power is not None
-        assert self.transmitted_power is not None
-        return float(self.incident_power - self.reflected_power - self.transmitted_power)
+        return fsum(
+            (
+                self.forward.initial_power,
+                self.backward.initial_power,
+                -self.forward.total_power,
+                -self.backward.total_power,
+            )
+        )
 
     @property
     def closure_error(self) -> float | None:
@@ -185,16 +225,19 @@ class PowerBalance:
             dtype=np.float64,
         )
 
-    def to_mapping(self) -> dict[str, float | np.ndarray | None]:
+    def to_mapping(self, *, flat: bool = False) -> dict[str, object]:
         """Return the canonical serialization mapping without redundant arrays.
 
+        Use ``flat=True`` for array archives without nested groups.
         Scalar derived diagnostics are included for readable output files. The
         normalized per-particle vector is intentionally omitted because it is
         exactly derivable from ``local_absorbed_power_per_particle`` and
         ``incident_power`` and can otherwise double large diagnostic payloads.
         """
-        return {
+        result: dict[str, object] = {
             "incident_power": self.incident_power,
+            "transmission_direction": self.transmission_direction,
+            "outgoing_power": self.outgoing_power,
             "reflected_power": self.reflected_power,
             "transmitted_power": self.transmitted_power,
             "local_absorbed_power": self.local_absorbed_power,
@@ -207,6 +250,20 @@ class PowerBalance:
             "flux_defect_fraction": self.flux_defect_fraction,
             "closure_error_fraction": self.closure_error_fraction,
         }
+        for side in (self.forward, self.backward):
+            if side is None:
+                continue
+            if flat:
+                result.update(
+                    {
+                        f"{side.direction}_{key}": value
+                        for key, value in side.to_mapping().items()
+                        if key != "direction"
+                    }
+                )
+            else:
+                result[side.direction] = side.to_mapping()
+        return result
 
 
 def _validate_power_normalization_inputs(*, k0: float, n_medium: complex) -> tuple[float, float]:
@@ -351,7 +408,18 @@ def pwp_power_decomposition(
             source,
             diagnostic="Power decomposition",
         )
-    initial.require_same_grid(scattered)
+    total = total_field_plane_wave_pattern(initial, scattered)
+    return _power_decomposition(initial, scattered, total, k0, k_medium, direction)
+
+
+def _power_decomposition(
+    initial: PlaneWaveSpectrum,
+    scattered: PlaneWaveSpectrum,
+    total: PlaneWaveSpectrum,
+    k0: float,
+    k_medium: float,
+    direction: Literal["forward", "backward"],
+) -> PowerFluxDecomposition:
     weights = _flux_weights(initial, k0, k_medium, direction)
     # Integrate the cross term directly. Subtracting integrated powers loses
     # weak interference when the incident and scattered amplitudes differ.
@@ -360,6 +428,7 @@ def pwp_power_decomposition(
         initial_power=_flux_product(initial, initial, weights),
         scattered_power=_flux_product(scattered, scattered, weights),
         interference_power=2 * _flux_product(initial, scattered, weights),
+        total_power=_flux_product(total, total, weights),
     )
 
 
@@ -412,10 +481,15 @@ def incident_power_from_pwp(
     k_medium: float,
 ) -> float:
     """Incident beam power from its initial TE/TM spectrum."""
-    p_initial = _flux_product(initial, initial, _flux_weights(initial, k0, k_medium, None))
+    return _positive_incident_power(
+        _flux_product(initial, initial, _flux_weights(initial, k0, k_medium, None))
+    )
+
+
+def _positive_incident_power(p_initial: float) -> float:
     if (not np.isfinite(p_initial)) or (p_initial <= 0.0):
         raise ValueError(
-            "Incident power computed from initial PWPs is non-finite or non-positive; "
+            "Incident power is non-finite or non-positive; "
             "transmitted/reflected fractions are undefined."
         )
     return float(p_initial)
@@ -431,29 +505,19 @@ def finite_beam_power_balance(
     local_absorbed_power: float | None = None,
     local_absorbed_power_per_particle: np.ndarray | None = None,
 ) -> PowerBalance:
-    """Compute common power accounting for a finite-power beam."""
+    """Return R/T only for illumination from a single laboratory hemisphere."""
     ensure_finite_power_diagnostics_supported(
         source,
         diagnostic="Finite-beam power balance",
     )
 
     total = total_field_plane_wave_pattern(initial, scattered)
-    p_transmitted = pwp_power_flux(total, k0=k0, k_medium=k_medium, direction="forward")
-    p_reflected = pwp_power_flux(scattered, k0=k0, k_medium=k_medium, direction="backward")
-
-    p_initial = incident_power_from_pwp(
-        initial,
-        k0=k0,
-        k_medium=k_medium,
-    )
-
+    forward = _power_decomposition(initial, scattered, total, k0, k_medium, "forward")
+    backward = _power_decomposition(initial, scattered, total, k0, k_medium, "backward")
     return PowerBalance(
-        incident_power=float(p_initial),
-        transmitted_power=float(p_transmitted),
-        reflected_power=float(p_reflected),
-        local_absorbed_power=(
-            None if local_absorbed_power is None else float(local_absorbed_power)
-        ),
+        forward=forward,
+        backward=backward,
+        local_absorbed_power=local_absorbed_power,
         local_absorbed_power_per_particle=local_absorbed_power_per_particle,
     )
 

@@ -3,7 +3,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from pyceles.core.fields import BlochPlaneWave, PlaneWave
+from pyceles.core.fields import BlochPlaneWave, GaussianBeam, PlaneWave
 from pyceles.core.lattice import RectangularLattice2D
 from pyceles.core.particles import ParticleCollection, Sphere, spheres_from_arrays
 from pyceles.core.periodic import PeriodicOptions, PeriodicSpec
@@ -81,20 +81,25 @@ def test_save_simulation_h5_serializes_one_explicit_polarization_channel(tmp_pat
     assert set(loaded) >= {"geometry", "solution", "far_field", "diagnostics"}
 
 
-def test_no_scatterer_run_roundtrip_io_workflow(tmp_path):
-    source = PlaneWave(
+@pytest.mark.parametrize("theta", [None, np.pi / 2, np.pi])
+def test_no_scatterer_run_roundtrip_io_workflow(tmp_path, theta):
+    source: PlaneWave | GaussianBeam = PlaneWave(
         wavelength=550.0,
         medium_n=1.0 + 0j,
         polarization="TE",
         polar_angle=0.2,
         azimuthal_angle=0.3,
     )
+    if theta is not None:
+        source = GaussianBeam(wavelength=550.0, beam_width=900.0, polar_angle=theta)
     cfg = SimulationConfig(
         wavelength=550.0,
         n_medium=1.0 + 0j,
         lmax=3,
         solver_method="gmres",
         verbose=False,
+        polar_angles=np.linspace(0, np.pi, 37),
+        azimuthal_angles=np.linspace(0, 2 * np.pi, 36, endpoint=False),
     )
     sim = Simulation(
         cfg,
@@ -127,6 +132,20 @@ def test_no_scatterer_run_roundtrip_io_workflow(tmp_path):
     assert np.asarray(solution["coeffs"]).shape[0] == 0
     assert "far_field" in loaded
     assert "diagnostics" in loaded
+    if theta is not None:
+        diagnostics = loaded["diagnostics"]
+        assert run.power is not None
+        power = diagnostics["power"]
+        assert run.power.forward is not None and run.power.backward is not None
+        assert power["forward"] == run.power.forward.to_mapping()
+        assert power["backward"] == run.power.backward.to_mapping()
+        assert power["outgoing_power"] == run.power.outgoing_power
+        if theta == np.pi:
+            assert power["transmission_direction"] == "backward"
+            assert power["transmittance"] == run.power.transmittance
+        else:
+            assert "transmission_direction" not in power
+            assert "reflectance" not in power and "transmittance" not in power
 
 
 @pytest.mark.parametrize("host", [1.0, 1.33 + 0.1j])
@@ -339,6 +358,8 @@ def test_periodic_plane_wave_hdf5_retains_incident_reference_and_axes(tmp_path):
     path = save_simulation_h5(run, near, tmp_path / "plane_wave_periodic.h5")
     data = cast(dict[str, Any], load_simulation_h5(path))
     meta = cast(dict[str, Any], data["periodic_configuration"])
+    assert "power" not in data["periodic"]
+    assert "forward" in data["diagnostics"]["power"]
     assert meta["incident_source_type"] == "PlaneWave"
     assert meta["incident_direction"] == "up"
     np.testing.assert_array_equal(meta["incident_reference_point"], source.focal_point)

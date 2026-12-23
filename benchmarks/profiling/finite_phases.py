@@ -443,8 +443,6 @@ def main() -> None:
             farfield=farfield,
             power=None,
             cross_sections=None,
-            decomposition_forward=None,
-            decomposition_backward=None,
             periodic=None,
             compute_dtype=str(cfg.compute_dtype),
             accum_dtype=str(cfg.accum_dtype),

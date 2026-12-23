@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import importlib
-from typing import Literal
+from dataclasses import replace
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -863,6 +864,73 @@ def test_complex_host_periodic_ewald_fields_match_finite_images_at_normal_incide
     np.testing.assert_allclose(ewald_fields.H_total, image_fields.H_total, rtol=3e-4, atol=2e-8)
 
 
+@pytest.mark.hdf5
+@pytest.mark.parametrize("theta", [0.0, np.pi])
+def test_periodic_weak_interference_survives_rounding_of_total(theta: float, tmp_path) -> None:
+    from pyceles.postprocessing.farfield import periodic_plane_wave_orders
+
+    # At normal incidence the specular TE wave has unit amplitude and
+    # normal flux 1/2. Other propagating orders contribute only to scatter.
+    rng = np.random.default_rng(42)
+    coeffs = rng.normal(size=(1, n_modes(1))) + 1j * rng.normal(size=(1, n_modes(1)))
+    orders = periodic_plane_wave_orders(
+        source=_plane_wave(polar_angle=theta),
+        lattice=pcl.RectangularLattice2D(810, 760),
+        positions=np.zeros((1, 3)),
+        coeffs=coeffs * 2.0**-60,
+        lmax=1,
+        k=2 * np.pi / 550,
+        n_medium=1,
+    )
+    zero = np.all(orders.order_mn == 0, axis=1)
+    assert len(orders.order_mn) > 1
+    scatter = orders.scattered_up_amplitudes if theta == 0 else orders.scattered_down_amplitudes
+    side = orders.power.forward if theta == 0 else orders.power.backward
+    assert side is not None
+    assert side.total_power == side.initial_power
+    expected = scatter[zero, 0].item().real * orders.unit_cell_area
+    assert expected != 0
+    assert side.interference_power == expected
+
+    # The saved independent amplitudes must preserve the weak specular field,
+    # even when the derived transmitted amplitude has already rounded it away.
+    path = tmp_path / "weak_specular.h5"
+    save_periodic_h5(path, periodic=orders, mode="w")
+    loaded = load_periodic_h5(path)
+    branch = "scattered_up_amplitudes" if theta == 0 else "scattered_down_amplitudes"
+    np.testing.assert_array_equal(loaded[branch], scatter)
+    np.testing.assert_array_equal(loaded["incident_polarization"], orders.incident_polarization)
+    assert loaded["power"][side.direction]["interference_power"] == expected
+
+
+@pytest.mark.parametrize("theta, period, retained", [(0.6, 300, 0), (0.0, 800, 1)])
+def test_periodic_power_requires_all_propagating_orders(theta, period, retained) -> None:
+    from pyceles.postprocessing.farfield import (
+        periodic_order_amplitudes,
+        periodic_plane_wave_orders,
+    )
+
+    kwargs: dict[str, Any] = dict(
+        source=_plane_wave(polar_angle=theta),
+        lattice=pcl.RectangularLattice2D(period, 320),
+        positions=np.empty((0, 3)),
+        coeffs=np.empty((0, n_modes(1)), dtype=np.complex128),
+        lmax=1,
+        k=2 * np.pi / 550,
+    )
+    truncated = periodic_order_amplitudes(**kwargs, output_bmax=0.003)
+    assert len(truncated.order_mn) == retained
+    with pytest.raises(ValueError, match="all propagating orders"):
+        periodic_plane_wave_orders(**kwargs, n_medium=1, output_bmax=0.003)
+    full = periodic_plane_wave_orders(**kwargs, n_medium=1)
+    assert full.power.transmittance == pytest.approx(1.0)
+    assert full.power.flux_defect_fraction == pytest.approx(0.0, abs=1e-14)
+    # Below k, but still includes every open diffraction channel.
+    complete = periodic_plane_wave_orders(**kwargs, n_medium=1, output_bmax=0.009)
+    np.testing.assert_array_equal(complete.order_mn, full.order_mn)
+    assert complete.power == full.power
+
+
 def test_complex_diffraction_order_enumeration_requires_a_finite_basis() -> None:
     from pyceles.postprocessing.farfield import (
         enumerate_diffraction_orders_rectangular,
@@ -1050,6 +1118,9 @@ def test_periodic_polarization_result_matches_direct_mixed_channel() -> None:
     np.testing.assert_allclose(mixed.coeffs, direct.coeffs, rtol=2e-12, atol=2e-13)
     assert mixed.periodic is not None
     assert direct.periodic is not None
+    assert mixed.periodic.power is mixed.power
+    with pytest.raises(ValueError, match="share one power balance"):
+        replace(mixed, power=None)
     np.testing.assert_allclose(
         mixed.periodic.reflected_amplitudes,
         direct.periodic.reflected_amplitudes,
@@ -1066,6 +1137,11 @@ def test_periodic_polarization_result_matches_direct_mixed_channel() -> None:
     assert direct.power is not None
     assert mixed.power.reflectance == pytest.approx(direct.power.reflectance, rel=2e-12)
     assert mixed.power.transmittance == pytest.approx(direct.power.transmittance, rel=2e-12)
+    assert mixed.power.forward is not None and direct.power.forward is not None
+    for key in ("initial_power", "scattered_power", "interference_power", "total_power"):
+        np.testing.assert_allclose(
+            getattr(mixed.power.forward, key), getattr(direct.power.forward, key), rtol=2e-12
+        )
 
 
 @pytest.mark.api_contract
@@ -1109,8 +1185,9 @@ def test_periodic_polarization_reuses_basis_order_payloads(monkeypatch) -> None:
 
 
 @pytest.mark.hdf5
-def test_periodic_hdf5_roundtrip(tmp_path) -> None:
-    source = _plane_wave(polar_angle=0.2, azimuthal_angle=0.3, polarization="TE")
+@pytest.mark.parametrize("theta", [0.2, np.pi - 0.2])
+def test_periodic_hdf5_roundtrip(tmp_path, theta) -> None:
+    source = _plane_wave(polar_angle=theta, azimuthal_angle=0.3, polarization="TE")
     spec = pcl.PeriodicSpec(lattice=pcl.RectangularLattice2D(300.0, 320.0))
     cfg = SimulationConfig(
         wavelength=550.0,
@@ -1133,12 +1210,39 @@ def test_periodic_hdf5_roundtrip(tmp_path) -> None:
     assert "reflected_flux_per_order" in loaded
     assert "transmitted_flux_per_order" in loaded
     assert "power" in loaded
+    direction = "forward" if theta < np.pi / 2 else "backward"
+    assert loaded["power"]["transmission_direction"] == direction
+    assert run.periodic.power.forward is not None and run.periodic.power.backward is not None
+    assert loaded["power"]["forward"] == run.periodic.power.forward.to_mapping()
+    assert loaded["power"]["backward"] == run.periodic.power.backward.to_mapping()
     assert "reflectance" in loaded["power"]
     assert "transmittance" in loaded["power"]
     assert "flux_defect_fraction" in loaded["power"]
     assert "local_absorptance" in loaded["power"]
     assert "closure_error_fraction" in loaded["power"]
     assert int(np.asarray(loaded["order_mn"]).shape[1]) == 2
+
+    # Persist the independent amplitudes, not their potentially rounded sum.
+    for key in ("scattered_up_amplitudes", "scattered_down_amplitudes", "incident_polarization"):
+        np.testing.assert_array_equal(loaded[key], getattr(run.periodic, key))
+    assert loaded["incidence_sign"] == run.periodic.incidence_sign
+    assert "reflected_amplitudes" not in loaded and "transmitted_amplitudes" not in loaded
+    forward = loaded["incidence_sign"] > 0
+    reflection = loaded["scattered_down_amplitudes" if forward else "scattered_up_amplitudes"]
+    transmission = loaded[
+        "scattered_up_amplitudes" if forward else "scattered_down_amplitudes"
+    ].copy()
+    transmission[np.all(loaded["order_mn"] == 0, axis=1)] += loaded["incident_polarization"]
+    np.testing.assert_array_equal(reflection, run.periodic.reflected_amplitudes)
+    np.testing.assert_array_equal(transmission, run.periodic.transmitted_amplitudes)
+    flat = run.periodic.to_mapping(flat=True)
+    assert "power" not in flat and "forward_total_power" in flat
+    archive = tmp_path / "periodic.npz"
+    arrays_to_save = {k: np.asarray(v) for k, v in flat.items() if v is not None}
+    np.savez_compressed(archive, allow_pickle=False, **arrays_to_save)
+    with np.load(archive, allow_pickle=False) as arrays:
+        for name in arrays.files:
+            np.testing.assert_array_equal(arrays[name], flat[name])
 
     orders_only_path = tmp_path / "periodic_orders_only.h5"
     save_periodic_h5(

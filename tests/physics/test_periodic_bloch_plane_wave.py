@@ -249,6 +249,21 @@ def test_lossless_bloch_incidence_uses_longitudinal_flux_for_power_normalization
     assert run.periodic is not None
     expected_flux = np.sqrt(1.0 - 0.25**2) * abs(source.amplitude) ** 2 / 2.0
     np.testing.assert_allclose(run.periodic.incident_flux, expected_flux, rtol=2e-14)
+    power = run.periodic.power
+    assert power.transmission_direction == "backward"
+    assert power.forward is not None and power.backward is not None
+    assert power.forward.initial_power == power.forward.interference_power == 0
+    assert power.forward.total_power == power.forward.scattered_power == power.reflected_power
+    assert power.backward.total_power == power.transmitted_power
+    assert power.backward.initial_power == power.incident_power
+    np.testing.assert_allclose(
+        power.forward.total_power,
+        np.sum(run.periodic.reflected_flux_per_order) * run.periodic.unit_cell_area,
+    )
+    np.testing.assert_allclose(
+        power.backward.total_power,
+        np.sum(run.periodic.transmitted_flux_per_order) * run.periodic.unit_cell_area,
+    )
 
 
 def test_small_bloch_spectrum_reconstructs_a_finite_beam_response() -> None:

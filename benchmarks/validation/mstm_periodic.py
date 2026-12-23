@@ -33,7 +33,7 @@ import re
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import numpy as np
 
@@ -864,28 +864,12 @@ def _build_summary(
 
 
 def _save_pyceles_periodic_npz(path: Path, periodic: Any) -> None:
-    power_mapping = {
+    mapping = {
         key: np.asarray(value)
-        for key, value in periodic.power.to_mapping().items()
+        for key, value in periodic.to_mapping(flat=True).items()
         if value is not None
     }
-    np.savez_compressed(
-        path,
-        lattice_a1=np.asarray(periodic.lattice_a1, dtype=float),
-        lattice_a2=np.asarray(periodic.lattice_a2, dtype=float),
-        unit_cell_area=np.asarray(float(periodic.unit_cell_area), dtype=float),
-        incident_k_parallel=np.asarray(periodic.incident_k_parallel, dtype=float),
-        order_mn=np.asarray(periodic.order_mn, dtype=np.int32),
-        order_k_parallel=np.asarray(periodic.order_k_parallel, dtype=float),
-        order_kz=np.asarray(periodic.order_kz, dtype=np.complex128),
-        order_propagating=np.asarray(periodic.order_propagating, dtype=bool),
-        reflected_amplitudes=np.asarray(periodic.reflected_amplitudes, dtype=np.complex128),
-        transmitted_amplitudes=np.asarray(periodic.transmitted_amplitudes, dtype=np.complex128),
-        reflected_flux_per_order=np.asarray(periodic.reflected_flux_per_order, dtype=float),
-        transmitted_flux_per_order=np.asarray(periodic.transmitted_flux_per_order, dtype=float),
-        incident_flux=np.asarray(float(periodic.incident_flux), dtype=float),
-        **cast(Any, power_mapping),
-    )
+    np.savez_compressed(path, allow_pickle=False, **mapping)
 
 
 def _pyceles_nearfield_reference_distance(case: PeriodicBenchmarkCase) -> float:

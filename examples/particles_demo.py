@@ -165,10 +165,14 @@ def _render_case(
     power = result.power
     if power is None:
         raise RuntimeError("The particle demo requires far-field power diagnostics.")
+    if power.transmittance is not None and power.reflectance is not None:
+        flux = f"T={power.transmittance:.6f}, R={power.reflectance:.6f}"
+    else:
+        flux = f"outgoing power={power.outgoing_power}"
     print(
         f"{label}: iterations={solver.iterations}, "
         f"relative residual={solver.relative_residual:.3e}, "
-        f"T={power.transmittance:.6f}, R={power.reflectance:.6f}"
+        f"{flux}"
     )
 
 

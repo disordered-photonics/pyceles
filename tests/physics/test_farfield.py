@@ -17,6 +17,7 @@ from pyceles.core.tmatrix import mie_cross_sections
 from pyceles.postprocessing.farfield import (
     CrossSectionBalance,
     PowerBalance,
+    PowerFluxDecomposition,
     extinction_cross_section,
     finite_beam_power_balance,
     incident_power_from_pwp,
@@ -226,6 +227,7 @@ def test_finite_beam_power_balance_returns_finite_diagnostics():
     alpha = np.linspace(0.0, 2 * np.pi, 9)
     beta = np.linspace(0.0, np.pi, 17)
     coeff_initial = np.ones((alpha.size, beta.size), dtype=np.complex128)
+    coeff_initial[:, beta >= np.pi / 2] = 0
     coeff_scattered = np.zeros((alpha.size, beta.size), dtype=np.complex128)
     p_initial = _dummy_spectrum(alpha, beta, coeff_initial)
     p_scattered = _dummy_spectrum(alpha, beta, coeff_scattered)
@@ -302,9 +304,8 @@ def test_local_absorbed_power_from_exciting_scales_inverse_with_n_medium():
 
 def test_power_balance_mapping_avoids_duplicate_normalized_particle_vector():
     power = PowerBalance(
-        incident_power=2.0,
-        reflected_power=0.5,
-        transmitted_power=1.0,
+        forward=PowerFluxDecomposition("forward", 2, 1, -2, 1),
+        backward=PowerFluxDecomposition("backward", 0, 0.5, 0, 0.5),
         local_absorbed_power=0.5,
         local_absorbed_power_per_particle=np.array([0.2, 0.3]),
     )
@@ -314,10 +315,41 @@ def test_power_balance_mapping_avoids_duplicate_normalized_particle_vector():
     raw = mapping["local_absorbed_power_per_particle"]
     assert isinstance(raw, np.ndarray)
     np.testing.assert_allclose(raw, [0.2, 0.3])
+    assert mapping["transmission_direction"] == "forward"
+    assert mapping["outgoing_power"] == 1.5
+    flat = power.to_mapping(flat=True)
+    assert flat["forward_total_power"] == 1
+    assert flat["backward_initial_power"] == 0
+    assert all(not np.asarray(v).dtype.hasobject for v in flat.values() if v is not None)
     assert "local_absorptance_per_particle" not in mapping
     normalized = power.local_absorptance_per_particle
     assert normalized is not None
     np.testing.assert_allclose(normalized, [0.1, 0.15])
+
+
+def test_power_balance_replacement_derives_channels_without_stale_totals():
+    from dataclasses import replace
+
+    balance = PowerBalance(
+        forward=PowerFluxDecomposition("forward", 4, 2, -4, 2),
+        backward=PowerFluxDecomposition("backward", 0, 1, 0, 1),
+    )
+    swapped = replace(
+        balance,
+        forward=PowerFluxDecomposition("forward", 0, 0.5, 0, 0.5),
+        backward=PowerFluxDecomposition("backward", 4, 1, -4, 1),
+    )
+    assert swapped.transmission_direction == "backward"
+    assert swapped.transmitted_power == 1
+    assert swapped.reflected_power == 0.5
+    assert swapped.outgoing_power == 1.5
+    assert swapped.flux_defect == 2.5
+    with pytest.raises(ValueError, match="together"):
+        replace(balance, backward=None)
+    with pytest.raises(ValueError, match="directions"):
+        replace(balance, forward=balance.backward)
+    with pytest.raises(ValueError, match="nonnegative"):
+        PowerFluxDecomposition("forward", 1, 0, 0, -1)
 
 
 def test_local_power_balance_includes_per_particle_contributions():
@@ -345,6 +377,7 @@ def test_finite_beam_power_balance_exposes_local_and_closure_terms():
     alpha = np.linspace(0.0, 2 * np.pi, 13, endpoint=False)
     beta = np.linspace(0.0, np.pi, 17)
     initial_coeff = np.ones((alpha.size, beta.size), dtype=np.complex128)
+    initial_coeff[:, beta >= np.pi / 2] = 0
     scattered_coeff = 0.03 * np.ones_like(initial_coeff)
     initial = _dummy_spectrum(alpha, beta, initial_coeff)
     scattered = _dummy_spectrum(alpha, beta, scattered_coeff)
@@ -433,19 +466,139 @@ def test_finite_beam_power_balance_uses_initial_pwp_for_tilted_sources():
         k0=k0,
         k_medium=k_medium,
     )
-    p_forward = pwp_power_flux(initial, k0=k0, k_medium=k_medium, direction="forward")
     p_initial = incident_power_from_pwp(initial, k0=k0, k_medium=k_medium)
     np.testing.assert_allclose(
         _required_float(out.incident_power), p_initial, rtol=1e-13, atol=1e-13
     )
-    np.testing.assert_allclose(
-        _required_float(out.transmitted_power), p_forward, rtol=1e-13, atol=1e-13
+    assert out.has_flux_balance
+    assert out.transmittance is None and out.reflectance is None
+    assert out.transmitted_power is None and out.reflected_power is None
+    np.testing.assert_allclose(_required_float(out.outgoing_power), p_initial, rtol=1e-14)
+    np.testing.assert_allclose(_required_float(out.flux_defect_fraction), 0, atol=1e-14)
+
+
+@pytest.mark.parametrize("theta", [0.0, np.pi / 2, np.pi])
+def test_source_only_gaussian_conserves_power_for_both_sides(theta):
+    source = GaussianBeam(wavelength=2 * np.pi, polar_angle=theta, beam_width=4)
+    cfg = SimulationConfig(
+        wavelength=2 * np.pi,
+        polar_angles=np.linspace(0, np.pi, 181),
+        azimuthal_angles=np.linspace(0, 2 * np.pi, 180, endpoint=False),
+        verbose=False,
     )
-    np.testing.assert_allclose(_required_float(out.reflected_power), 0.0, rtol=0.0, atol=0.0)
-    np.testing.assert_allclose(
-        _required_float(out.transmittance), p_forward / p_initial, rtol=1e-13, atol=1e-13
+    run = Simulation(cfg, particles=[]).run(source)
+    power = run.power
+    assert power is not None and power.has_flux_balance
+    np.testing.assert_allclose(_required_float(power.flux_defect_fraction), 0, atol=1e-14)
+    assert power.forward is not None and power.backward is not None
+    for side in (power.forward, power.backward):
+        assert side.total_power == side.initial_power
+        assert side.interference_power == side.scattered_power == 0
+    if theta == np.pi / 2:
+        assert power.transmission_direction is None
+        assert power.reflectance is None and power.transmittance is None
+    else:
+        assert power.transmission_direction == ("forward" if theta == 0 else "backward")
+        assert _required_float(power.reflectance) <= np.finfo(float).eps ** 2
+        np.testing.assert_allclose(_required_float(power.transmittance), 1, rtol=1e-14)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_finite_beam_channels_follow_the_sampled_incident_side(reverse):
+    alpha = np.arange(4) * np.pi / 2
+    beta = np.linspace(0, np.pi, 5)
+    incident = np.zeros((4, 5), complex)
+    incident[:, 3 if reverse else 1] = 1
+    scattered = -0.5 * incident + 0.25j * incident[:, ::-1]
+    # Keep the source descriptor fixed. Only the sampled ray direction changes.
+    balance = finite_beam_power_balance(
+        GaussianBeam(wavelength=2 * np.pi, beam_width=4),
+        _dummy_spectrum(alpha, beta, incident),
+        _dummy_spectrum(alpha, beta, scattered),
+        k0=1,
+        k_medium=1,
     )
-    np.testing.assert_allclose(_required_float(out.reflectance), 0.0, rtol=0.0, atol=0.0)
+    assert balance.transmission_direction == ("backward" if reverse else "forward")
+    np.testing.assert_allclose(_required_float(balance.transmittance), 0.25, rtol=1e-14)
+    np.testing.assert_allclose(_required_float(balance.reflectance), 0.0625, rtol=1e-14)
+
+
+def test_two_sided_flux_retains_coherent_cancellation_and_unpolarized_average():
+    from pyceles.simulation.results import average_power_balances
+
+    alpha = np.arange(4) * np.pi / 2
+    beta = np.linspace(0, np.pi, 5)
+    incident = np.ones((4, 5), complex)
+    delta = 2.0**-30
+    balance = finite_beam_power_balance(
+        GaussianBeam(wavelength=2 * np.pi, beam_width=4),
+        _dummy_spectrum(alpha, beta, incident),
+        _dummy_spectrum(alpha, beta, (delta - 1) * incident),
+        k0=1,
+        k_medium=1,
+        local_absorbed_power=None,
+        local_absorbed_power_per_particle=None,
+    )
+    forward, backward = balance.forward, balance.backward
+    assert forward is not None and backward is not None
+    for decomposition in (forward, backward):
+        np.testing.assert_allclose(
+            decomposition.total_power / decomposition.initial_power, delta**2, rtol=1e-14
+        )
+    assert balance.outgoing_power == forward.total_power + backward.total_power
+    assert balance.reflectance is None and balance.transmittance is None
+    p0 = _required_float(balance.incident_power)
+    np.testing.assert_allclose(_required_float(balance.outgoing_power) / p0, delta**2, rtol=1e-14)
+    other = PowerBalance(
+        forward=PowerFluxDecomposition("forward", p0, 0, 0, p0),
+        backward=PowerFluxDecomposition("backward", 0, 0, 0, 0),
+    )
+    mixed = average_power_balances(balance, other)
+    assert mixed.has_flux_balance and mixed.reflectance is None and mixed.transmittance is None
+    assert mixed.to_mapping()["outgoing_power"] == mixed.outgoing_power
+    np.testing.assert_allclose(_required_float(mixed.flux_defect_fraction), 0.5, rtol=1e-14)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_roundoff_sized_counterpropagating_incidence_retains_coherent_flux(reverse):
+    alpha = np.arange(4) * np.pi / 2
+    beta = np.linspace(0, np.pi, 5)
+    incident = np.zeros((4, 5), complex)
+    incident[:, 3 if reverse else 1] = 1
+    incident[:, 1 if reverse else 3] = np.finfo(float).eps / 2
+    balance = finite_beam_power_balance(
+        GaussianBeam(wavelength=2 * np.pi, beam_width=4),
+        _dummy_spectrum(alpha, beta, incident),
+        _dummy_spectrum(alpha, beta, -incident),
+        k0=1,
+        k_medium=1,
+    )
+    assert balance.transmittance == 0
+    assert balance.reflectance == 0
+    assert balance.outgoing_power == 0
+
+
+def test_average_power_balances_preserves_lab_channels_without_a_common_incident_side():
+    from pyceles.simulation.results import average_power_balances
+
+    forward = PowerBalance(
+        forward=PowerFluxDecomposition("forward", 4, 2, -4, 2),
+        backward=PowerFluxDecomposition("backward", 0, 1, 0, 1),
+    )
+    backward = PowerBalance(
+        forward=PowerFluxDecomposition("forward", 0, 0.5, 0, 0.5),
+        backward=PowerFluxDecomposition("backward", 2, 0.5, -1, 1.5),
+    )
+    mixed = average_power_balances(forward, backward)
+    assert mixed.transmission_direction is None
+    assert mixed.reflected_power is None and mixed.transmitted_power is None
+    assert mixed.incident_power == 3
+    assert mixed.forward == PowerFluxDecomposition("forward", 2, 1.25, -2, 1.25)
+    assert mixed.backward == PowerFluxDecomposition("backward", 1, 0.75, -0.5, 1.25)
+    assert mixed.outgoing_power == 2.5
+    assert mixed.flux_defect == 0.5
+    same_side = average_power_balances(forward, forward)
+    assert same_side == forward
 
 
 def test_finite_beam_power_balance_rejects_plane_wave():
@@ -1382,6 +1535,46 @@ def test_run_polarizations_supports_slm_wrapped_gaussian_source():
         rtol=1e-10,
         atol=1e-10,
     )
+
+
+def test_two_sided_finite_beam_polarization_diagnostics_match_direct_channel():
+    source = GaussianBeam(
+        wavelength=550,
+        beam_width=900,
+        polar_angle=np.pi / 2,
+        polarization=(0.6 + 0.2j, -0.3 + 0.7j),
+    )
+    cfg = SimulationConfig(
+        wavelength=550,
+        lmax=2,
+        solver_method="direct",
+        verbose=False,
+        polar_angles=np.linspace(0, np.pi, 37),
+        azimuthal_angles=np.linspace(0, 2 * np.pi, 36, endpoint=False),
+    )
+    sim = Simulation(cfg, particles=_single_sphere_particles(60, 1.5 + 0.01j))
+    direct = sim.run(source)
+    polarized = sim.run_polarizations(source)
+    mixed = polarized.mixed
+    for run in (direct, mixed, polarized.te, polarized.tm):
+        assert run.power is not None and run.power.transmission_direction is None
+        assert run.power.forward is not None and run.power.backward is not None
+    assert mixed.power is not None and direct.power is not None
+    average = polarized.unpolarized.power
+    assert average is not None and average.transmission_direction is None
+    assert polarized.te.power is not None and polarized.tm.power is not None
+    for side in ("forward", "backward"):
+        for key in ("initial_power", "scattered_power", "interference_power", "total_power"):
+            np.testing.assert_allclose(
+                getattr(getattr(mixed.power, side), key),
+                getattr(getattr(direct.power, side), key),
+                rtol=2e-12,
+            )
+            expected = 0.5 * (
+                getattr(getattr(polarized.te.power, side), key)
+                + getattr(getattr(polarized.tm.power, side), key)
+            )
+            assert getattr(getattr(average, side), key) == expected
 
 
 def test_run_polarizations_supports_bessel_beam_source():

@@ -288,9 +288,13 @@ Power accounting is exposed uniformly through `ChannelResult.power`
 `pyceles.PowerBalance` for finite beams, periodic plane waves, and
 local-source workflows where the corresponding quantities exist:
 
-- absolute fields: `incident_power`, `reflected_power`, `transmitted_power`,
-  `local_absorbed_power`, and `local_absorbed_power_per_particle`,
-- derived flux diagnostics: `flux_defect = incident - reflected - transmitted`
+- `forward` (+z) and `backward` (-z) each hold a `PowerFluxDecomposition`
+  when flux is available. Both are `None` for local-only balances.
+- `incident_power` sums both initial powers. `outgoing_power` sums both
+  coherent totals. The incident split determines `transmission_direction`
+  (`"forward"`, `"backward"`, or `None`), `reflected_power`, and `transmitted_power`.
+- local fields: `local_absorbed_power` and `local_absorbed_power_per_particle`,
+- derived flux diagnostics: `flux_defect = incident_power - outgoing_power`
   and `closure_error = flux_defect - local_absorbed_power`,
 - normalized fields: `reflectance`, `transmittance`, `local_absorptance`,
   `flux_defect_fraction`, `closure_error_fraction`, and
@@ -301,6 +305,24 @@ physical absorption estimate when the local coefficient identity and the
 far-field flux evaluation close. For an inexact solve, the local estimate also
 contains the equation residual; this makes inadequate solver accuracy visible.
 
+For finite beams, the incident spectrum determines which laboratory hemisphere
+is the transmission side. If the opposite hemisphere carries at most float64
+machine epsilon squared times the dominant incident power, the beam is treated
+as one-sided. Otherwise the two incident fields can interfere with scattering
+on both sides. The reflected and transmitted powers and fractions are then
+`None`. Use `outgoing_power` for the integrated coherent total and the two
+laboratory outgoing powers regardless of illumination side.
+`has_flux_balance` reports availability of the incident and outgoing powers
+even when the split is undefined. Incoherent averaging combines each
+laboratory contribution before classifying the averaged illumination.
+Coherent Jones mixing combines amplitudes before computing power.
+
+Construct a flux balance with `PowerBalance(forward=plus, backward=minus)`.
+The directions of the two records must match their slots. For example,
+`run.power.backward.total_power` measures outgoing power along -z for
+either incidence direction. Saved diagnostics use the same structure
+under `power/forward` and `power/backward`.
+
 Periodic order-resolved results remain on `pyceles.PeriodicFarFieldPayload`:
 
 - `reflected_amplitudes` and `transmitted_amplitudes`,
@@ -308,10 +330,25 @@ Periodic order-resolved results remain on `pyceles.PeriodicFarFieldPayload`:
 - `incident_flux`, order indices/wavevectors, and propagation masks,
 - `power`, which is the same common balance exposed as `ChannelResult.power`.
 
+The independent order amplitudes are `scattered_up_amplitudes` (+z),
+`scattered_down_amplitudes` (-z), and `incident_polarization` in the global-origin
+TE/TM frame. HDF5 and benchmark NPZ files store these separately to preserve
+weak specular scattering even when it rounds away in the transmitted field.
+To recover `transmitted_amplitudes`, copy the upward branch if
+`incidence_sign > 0` or the downward branch otherwise. Add
+`incident_polarization` to the row selected by
+`np.all(order_mn == 0, axis=1)`. The other branch gives `reflected_amplitudes`.
+
 There are no `absorptance`, `A_raw`, or historical power-key aliases.
-Finite-beam forward/backward field contributions are exposed as immutable
-`pyceles.PowerFluxDecomposition` objects with `initial_power`,
-`scattered_power`, `interference_power`, and `total_power`.
+For finite beams and periodic plane waves, each immutable
+`pyceles.PowerFluxDecomposition` contains `initial_power`, `scattered_power`,
+`interference_power`, and `total_power`. Direct integration of the cross
+term preserves weak interference. Integrating the summed field amplitudes
+separately preserves deep destructive nulls. For periodic illumination
+only the specular order contributes to interference. Normalized periodic
+power requires every propagating order. The default `output_bmax=None`
+selects exactly those orders. An explicit cutoff may add evanescent orders.
+For a truncated table without power normalization, use `periodic_order_amplitudes`.
 
 Plane-wave cross sections use the same typed-diagnostic policy through
 `ChannelResult.cross_sections`, an immutable `pyceles.CrossSectionBalance`:

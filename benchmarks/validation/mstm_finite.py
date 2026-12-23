@@ -599,24 +599,18 @@ def _pyceles_run(
     eff_basis: dict[str, dict[str, float]] = {}
     for ch in ("te", "tm"):
         run_ch = run_basis[ch]
-        if (
-            run_ch.power is None
-            or run_ch.decomposition_forward is None
-            or run_ch.decomposition_backward is None
-        ):
+        if run_ch.power is None or run_ch.power.forward is None or run_ch.power.backward is None:
             raise RuntimeError(
                 f"Expected finite-beam power diagnostics for channel '{ch}', but they are missing."
             )
         if run_ch.power.incident_power is None:
             raise RuntimeError("Finite-beam run did not report incident power.")
-        if run_ch.power.transmittance is None or run_ch.power.reflectance is None:
-            raise RuntimeError("Finite-beam run did not report normalized flux diagnostics.")
+        if run_ch.power.flux_defect_fraction is None:
+            raise RuntimeError("Finite-beam run did not report a flux balance.")
         p0 = float(run_ch.power.incident_power)
-        s_up = float(run_ch.decomposition_forward.scattered_power / p0)
-        s_down = float(run_ch.decomposition_backward.scattered_power / p0)
-        t_frac = float(run_ch.power.transmittance)
-        r_frac = float(run_ch.power.reflectance)
-        q_abs = float(1.0 - t_frac - r_frac)
+        s_up = float(run_ch.power.forward.scattered_power / p0)
+        s_down = float(run_ch.power.backward.scattered_power / p0)
+        q_abs = float(run_ch.power.flux_defect_fraction)
         q_sca = float(s_up + s_down)
         eff_basis[ch] = {
             "Qabs": q_abs,

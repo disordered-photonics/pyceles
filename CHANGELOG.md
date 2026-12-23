@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not yet a simulation configuration option.
 
 ### Changed
+- Periodic HDF5 and NPZ diagnostics now store upward and downward scattered
+  amplitudes, incident polarization and incidence sign. The reflected and
+  transmitted amplitude arrays are derived at runtime and omitted from files.
 - Full forward CuPy MLFMM actions can reuse one complete level of outgoing
   fields per application. When leaf fields do not fit, an intermediate
   level can use space reserved for later traversal. Adjoint actions and
@@ -99,6 +102,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Periodic power normalization rejects cutoffs that omit any propagating
+  order. Truncated amplitude-only tables remain supported.
+- Finite beams incident from above now report reflection and transmission
+  relative to the incident side. For two-sided illumination, `PowerBalance`
+  reports the coherent `outgoing_power` and flux defect and leaves the
+  ambiguous reflected and transmitted powers and fractions unset.
+- Breaking change for finite and periodic flux results. Use
+  `run.power.forward` and `run.power.backward` in place of
+  `run.decomposition_forward` and `run.decomposition_backward`.
+  `PowerBalance` takes these two records as keyword arguments and derives
+  the incident side and reflected and transmitted powers. Saved diagnostics
+  nest both records under `power`. Each record requires a coherent
+  `total_power` computed directly from the summed field amplitudes.
 - Tilted Bessel spectra retain narrow cone intersections even when the
   cone cosine rounds to one. Gaussian and Laguerre-Gaussian spectra also
   retain the transverse direction near their tilted axes.

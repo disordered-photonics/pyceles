@@ -18,6 +18,10 @@ from pyceles.core.particles import (
 )
 from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
 from pyceles.postprocessing.farfield.patterns import FarFieldPatterns
+from pyceles.postprocessing.farfield.periodic import (
+    PeriodicOrderAmplitudes,
+    PeriodicOutgoingAmplitudes,
+)
 
 
 def _pathlike(path: str | Path) -> str:
@@ -517,48 +521,10 @@ def load_mapping_h5(path: str | Path, *, group: str = "diagnostics") -> dict[str
         return _read_mapping_recursive(h5[group])
 
 
-def _periodic_to_mapping(periodic: Any, *, include_power: bool = True) -> dict[str, Any]:
-    """Normalize periodic payload objects to a mapping for HDF5 serialization."""
-    if isinstance(periodic, Mapping):
-        out = dict(periodic)
-        if not include_power:
-            out.pop("power", None)
-        return out
-    if hasattr(periodic, "to_mapping"):
-        return dict(periodic.to_mapping())
-    keys: tuple[str, ...] = (
-        "lattice_a1",
-        "lattice_a2",
-        "unit_cell_area",
-        "incident_k_parallel",
-        "output_bmax",
-        "order_mn",
-        "order_k_parallel",
-        "order_kz",
-        "order_propagating",
-        "reflected_amplitudes",
-        "transmitted_amplitudes",
-        "reflected_flux_per_order",
-        "transmitted_flux_per_order",
-        "incident_flux",
-    )
-    if include_power:
-        keys = (*keys, "power")
-    payload: dict[str, Any] = {}
-    for key in keys:
-        if hasattr(periodic, key):
-            payload[key] = getattr(periodic, key)
-    if not payload:
-        raise TypeError(
-            "Unsupported periodic payload. Expected mapping or object with periodic fields."
-        )
-    return payload
-
-
 def save_periodic_h5(
     path: str | Path,
     *,
-    periodic: Any,
+    periodic: PeriodicOrderAmplitudes | PeriodicOutgoingAmplitudes | Mapping[str, object],
     group: str = "periodic",
     mode: str = "a",
     attrs: Mapping[str, Any] | None = None,
@@ -566,9 +532,12 @@ def save_periodic_h5(
     include_power: bool = True,
 ) -> None:
     """Save periodic orders and optionally the nested common power balance."""
+    mapping = dict(periodic) if isinstance(periodic, Mapping) else periodic.to_mapping()
+    if not include_power:
+        mapping.pop("power", None)
     save_mapping_h5(
         path,
-        mapping=_periodic_to_mapping(periodic, include_power=include_power),
+        mapping=mapping,
         group=group,
         mode=mode,
         attrs=attrs,
