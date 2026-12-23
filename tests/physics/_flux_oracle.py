@@ -35,22 +35,23 @@ def _validate_nonabsorbing_medium(n_medium: complex) -> float:
     return n_real
 
 
-def _midpoint_unit_sphere_grid(
+def _gauss_legendre_unit_sphere_grid(
     n_polar: int,
     n_azimuth: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return midpoint normals and unit-sphere area weights."""
+    """Return Gauss-Legendre polar nodes and periodic azimuthal area weights."""
     nt = int(n_polar)
     na = int(n_azimuth)
     if nt <= 0 or na <= 0:
         raise ValueError("`n_polar` and `n_azimuth` must be positive integers.")
 
-    theta = (np.arange(nt, dtype=float) + 0.5) * (np.pi / nt)
+    mu, weights = np.polynomial.legendre.leggauss(nt)
     phi = (np.arange(na, dtype=float) + 0.5) * (2.0 * np.pi / na)
-    tt, pp = np.meshgrid(theta, phi, indexing="ij")
-    st = np.sin(tt)
-    normals = np.stack((st * np.cos(pp), st * np.sin(pp), np.cos(tt)), axis=-1).reshape(-1, 3)
-    unit_area_weights = (st * (np.pi / nt) * (2.0 * np.pi / na)).reshape(-1)
+    st = np.sqrt(1.0 - mu**2)[:, None]
+    normals = np.stack(
+        np.broadcast_arrays(st * np.cos(phi), st * np.sin(phi), mu[:, None]), axis=-1
+    ).reshape(-1, 3)
+    unit_area_weights = np.broadcast_to(weights[:, None] * (2.0 * np.pi / na), (nt, na)).ravel()
     return normals, unit_area_weights
 
 
@@ -111,7 +112,7 @@ def circumsphere_absorbed_power_quadrature(
                 f"`particle_indices` must lie in [0, {n_particles - 1}] for this particle set."
             )
 
-    normals_unit, unit_area_weights = _midpoint_unit_sphere_grid(
+    normals_unit, unit_area_weights = _gauss_legendre_unit_sphere_grid(
         n_polar=n_polar, n_azimuth=n_azimuth
     )
     q = int(normals_unit.shape[0])

@@ -5,6 +5,7 @@ import pytest
 from _flux_oracle import circumsphere_absorbed_power_quadrature
 
 from pyceles.core.fields import BesselBeam, GaussianBeam, PlaneWave, SLMSource
+from pyceles.core.indexing import index_vswf, n_modes
 from pyceles.core.particles import (
     LayeredSphere,
     ParticleCollection,
@@ -24,6 +25,7 @@ from pyceles.postprocessing.farfield import (
     plane_wave_cross_section_balance,
     pwp_power_decomposition,
     pwp_power_flux,
+    scattered_field_plane_wave_pattern,
     scattering_cross_section,
     total_field_plane_wave_pattern,
     total_scattering_cross_section,
@@ -793,6 +795,28 @@ def test_plane_wave_cross_section_balance_exposes_local_and_closure():
     )
 
 
+def test_translated_axial_dipoles_integrate_to_analytic_interference():
+    # Translation adds cos(k*d*mu) to the intensity of the pair, so the
+    # single-center polynomial quadrature order no longer suffices.
+    kd = 20.0
+    positions = np.array([[0, 0, 0], [0, 0, kd]])
+    coeffs = np.zeros((2, n_modes(1)), dtype=np.complex128)
+    coeffs[:, index_vswf(1, 0, 2, 1)] = 1
+    mu, weights = np.polynomial.legendre.leggauss(32)
+    alpha = np.linspace(0, 2 * np.pi, 5, endpoint=False)
+
+    def power(count: int) -> float:
+        spectrum = scattered_field_plane_wave_pattern(
+            positions[:count], coeffs[:count], 1.0, 1, np.arccos(mu[::-1]), alpha
+        )
+        intensity = np.abs(spectrum.coeff_te) ** 2 + np.abs(spectrum.coeff_tm) ** 2
+        return float(2 * np.pi * np.mean(intensity @ weights[::-1]))
+
+    # Average cos(k*d*mu) against the axial dipole pattern (1 - mu**2).
+    overlap = 3 * (np.sin(kd) - kd * np.cos(kd)) / kd**3
+    np.testing.assert_allclose(power(2) / power(1), 2 * (1 + overlap), rtol=2e-13)
+
+
 @pytest.mark.reference
 @pytest.mark.slow
 def test_plane_wave_cross_section_balance_matches_single_sphere_mie():
@@ -850,6 +874,17 @@ def test_plane_wave_cross_section_balance_matches_single_sphere_mie():
 
     np.testing.assert_allclose(cs.extinction, mie["C_ext"], rtol=2e-11, atol=1e-11)
     np.testing.assert_allclose(cs.scattering, mie["C_sca"], rtol=1e-4, atol=1e-4)
+    # Independently integrate the outgoing angular density with explicit
+    # Gaussian weights in cos(theta). This isolates amplitude errors from
+    # the production sampled-angle trapezoidal integration error.
+    mu, weights = np.polynomial.legendre.leggauss(cfg.lmax + 1)
+    alpha = np.linspace(0, 2 * np.pi, 4 * cfg.lmax + 1, endpoint=False)
+    spectrum = scattered_field_plane_wave_pattern(
+        run.positions, run.coeffs, run.k, cfg.lmax, np.arccos(mu[::-1]), alpha
+    )
+    density = scattering_cross_section(source, spectrum, k0=run.k0, n_medium=n_medium)["total"]
+    integrated = np.sum(density * weights[::-1][None, :]) * (2 * np.pi / alpha.size)
+    np.testing.assert_allclose(integrated, mie["C_sca"], rtol=2e-11, atol=1e-10)
     np.testing.assert_allclose(cs.local_absorption, mie["C_abs"], rtol=1e-4, atol=1e-4)
 
     c_ext = extinction_cross_section(
@@ -974,12 +1009,7 @@ def test_plane_wave_circumsphere_flux_matches_local_absorption_single_sphere(
     )
     p_abs_particles = np.asarray(flux_diag["P_abs_surface_particles"], dtype=float)
     assert p_abs_particles.shape == (1,)
-    np.testing.assert_allclose(
-        np.sum(p_abs_particles),
-        float(flux_diag["P_abs_surface_total"]),
-        rtol=1e-13,
-        atol=1e-13,
-    )
+    assert p_abs_particles[0] == flux_diag["P_abs_surface_total"]
 
     a_te, a_tm = source.jones_coefficients()
     incident_scale = (
@@ -989,11 +1019,13 @@ def test_plane_wave_circumsphere_flux_matches_local_absorption_single_sphere(
         / 2.0
     )
     c_abs_surface = float(flux_diag["P_abs_surface_total"]) / incident_scale
+    # This absorbing sphere has nonzero absorption. Use a relative error
+    # budget for the cancellation in the signed surface-flux integral.
     np.testing.assert_allclose(
         c_abs_surface,
         float(run.cross_sections.local_absorption),
-        rtol=8e-4,
-        atol=1e-4,
+        rtol=1e-12,
+        atol=0,
     )
 
 
