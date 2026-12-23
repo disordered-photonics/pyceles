@@ -37,6 +37,7 @@ from pyceles.core.operators.mlfmm_directional import (
 from pyceles.core.operators.mlfmm_partition import (
     MLFMMBox,
     build_uniform_mlfmm_partition,
+    root_cube,
     uniform_box_coords,
 )
 from pyceles.core.operators.mlfmm_transfer import apply_directional_transfer
@@ -602,6 +603,20 @@ def test_multilevel_retains_coarse_far_ownership_for_short_wavelength() -> None:
     assert operators.hf_start_level == 2
     assert operators.leaf_level == 4
     assert any(len(level.far_offset_batches) > 0 for level in operators.levels.values())
+
+
+def test_boundary_aligned_particle_cells_are_independent_of_length_units() -> None:
+    # Before padding, every point lies on a subdivision plane.
+    positions = np.zeros((17, 3))
+    positions[:, 0] = np.linspace(-1, 1, len(positions))
+
+    def cells(points: np.ndarray) -> np.ndarray:
+        center, half_size = root_cube(points)
+        return uniform_box_coords(points, root_center=center, root_half_size=half_size, depth=4)
+
+    reference = cells(positions)
+    for scale in (1e-9, 1e9):
+        np.testing.assert_array_equal(cells(positions * scale), reference)
 
 
 @pytest.mark.parametrize("depth", [2, 3, 4])

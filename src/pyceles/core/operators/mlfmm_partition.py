@@ -77,8 +77,10 @@ def root_cube(positions: Array) -> tuple[Array, float]:
     maxs = np.max(pts, axis=0)
     center = 0.5 * (mins + maxs)
     half_size = 0.5 * float(np.max(maxs - mins))
-    # A dimensional floor would alter the tree when the same geometry is
-    # expressed in different length units. Only degenerate extents need one.
+    # This relative padding also shifts interior subdivision planes. A
+    # one-ulp expansion can round away during cell indexing, changing the
+    # ownership of boundary-aligned particles under a change of units.
+    # Only degenerate extents need a dimensional fallback.
     half_size = half_size * (1.0 + 1e-12) if half_size > 0 else 0.5
     return np.asarray(center, dtype=float), half_size
 
