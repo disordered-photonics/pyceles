@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 import numpy.typing as npt
 
+from ..angular import is_normal_incidence
 from ..conversions import angular_spectrum_to_svwf_regular
 from ..plane_wave_spectrum import PlaneWaveSpectrum
 from ..polarization import normalize_global_polarization_vector
@@ -12,7 +13,6 @@ from ..projection import incident_coeffs_wavebundle_normal_incidence
 from .base import (
     PolarizationInput,
     _canonicalize_polarization_input,
-    is_normal_incidence,
     polarization_to_jones,
 )
 from .beam_kernels import (

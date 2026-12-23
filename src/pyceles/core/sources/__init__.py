@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..angular import is_normal_incidence
 from .base import (
     AngularSpectrumSource,
     FinitePlaneSpectrumSource,
@@ -12,7 +13,6 @@ from .base import (
     Source,
     ensure_finite_power_diagnostics_supported,
     finite_power_policy_error,
-    is_normal_incidence,
     polarization_to_jones,
 )
 from .bessel import BesselBeam, CartesianPolarizedBesselBeam

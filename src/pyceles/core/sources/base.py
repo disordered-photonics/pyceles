@@ -52,11 +52,6 @@ def _canonicalize_polarization_input(
     return polarization_to_jones(polarization)
 
 
-def is_normal_incidence(polar_angle: float, *, atol: float = 1e-12) -> bool:
-    """Return True when `polar_angle` corresponds to +/- z propagation."""
-    return bool(np.isclose(np.sin(float(polar_angle)), 0.0, atol=float(atol)))
-
-
 @runtime_checkable
 class AngularSpectrumSource(Protocol):
     """Source interface exposing a TE/TM angular spectrum."""

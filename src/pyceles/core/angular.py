@@ -74,12 +74,12 @@ def gaussian_polar_quadrature(
 def is_uniform_periodic_azimuth(alpha: np.ndarray) -> bool:
     """Return True when azimuthal samples are uniform and span 2*pi periodically."""
     a = np.asarray(alpha, dtype=float).reshape(-1)
-    if a.size < 3:
+    if a.size < 3 or not np.isfinite(a[0]):
         return False
     # Compare nodes against the periodic lattice. Each grid may round
     # independently by one step at the scale of the period.
-    expected = a[0] + uniform_periodic_azimuth_grid(a.size)
-    return bool(np.allclose(a, expected, rtol=0, atol=2 * np.spacing(2 * np.pi)))
+    expected = uniform_periodic_azimuth_grid(a.size)
+    return bool(np.allclose(a - a[0], expected, rtol=0, atol=2 * np.spacing(2 * np.pi)))
 
 
 def azimuthal_closing_gap(alpha: np.ndarray) -> float:
@@ -105,6 +105,11 @@ def periodic_azimuthal_weights(alpha: np.ndarray) -> np.ndarray:
     # A repeated endpoint already carries its own half-interval weight.
     weights[[0, -1]] += 0.5 * gap
     return weights
+
+
+def is_normal_incidence(polar_angle: float, *, atol: float = 1e-12) -> bool:
+    """Use the axial beam path when the transverse direction cosine is negligible."""
+    return bool(abs(np.sin(float(polar_angle))) <= atol)
 
 
 def beam_axis_and_frame(

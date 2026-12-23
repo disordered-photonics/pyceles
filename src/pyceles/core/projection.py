@@ -8,7 +8,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy.special import j0, j1, jv
 
-from .angular import gaussian_polar_quadrature
+from .angular import gaussian_polar_quadrature, is_normal_incidence
 from .conversions import transformation_coefficients
 from .indexing import n_modes, n_scalar, scalar_index
 from .spherical import spherical_functions_trigon
@@ -194,7 +194,7 @@ def incident_coeffs_wavebundle_normal_incidence(
     k = k0 * float(nM.real)
     E0 = float(beam.amplitude)
     w = float(beam.beam_width)
-    if not np.isclose(np.sin(float(beam.polar_angle)), 0.0, atol=1e-12):
+    if not is_normal_incidence(beam.polar_angle):
         raise ValueError(
             "incident_coeffs_wavebundle_normal_incidence requires polar_angle = 0 or pi."
         )

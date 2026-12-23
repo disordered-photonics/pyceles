@@ -14,6 +14,7 @@ from pyceles._optional import asnumpy, import_cupy
 from pyceles.core.angular import (
     beam_axis_and_frame,
     gaussian_polar_quadrature,
+    is_normal_incidence,
     is_uniform_periodic_azimuth,
     periodic_azimuthal_weights,
     trapezoidal_weights,
@@ -28,7 +29,6 @@ from pyceles.core.sources import (
     GaussianBeam,
     LocalExpansionSource,
     PlaneWave,
-    is_normal_incidence,
 )
 from pyceles.core.sources.dipole_fields import dipole_fields
 from pyceles.core.sources.plane_wave import _plane_wave_geometry

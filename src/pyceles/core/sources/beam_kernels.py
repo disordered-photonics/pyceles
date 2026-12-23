@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from ..angular import beam_axis_and_frame, trapezoidal_weights
+from ..angular import beam_axis_and_frame, is_normal_incidence, trapezoidal_weights
 from ..plane_wave_spectrum import PlaneWaveSpectrum
 from ..polarization import (
     normalize_global_polarization_vector,
@@ -12,7 +12,7 @@ from ..polarization import (
     pure_polarization_label,
 )
 from ..radial import passive_wavenumber
-from .base import Polarization, is_normal_incidence
+from .base import Polarization
 from .common import _as_float_triplet, _laguerre_profile_factor
 
 
