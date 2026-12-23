@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ..angular import beam_axis_and_frame, trapezoidal_weights
@@ -36,6 +38,25 @@ def _combine_jones_spectra(
         weight_other=a_tm,
         dtype=dtype,
     )
+
+
+def _beam_angles(
+    alpha: np.ndarray, beta: np.ndarray, tilt: float, azimuth: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rotate lab rays into the beam frame while resolving small angular offsets."""
+    tilt = float(tilt)
+    delta = alpha[:, None] - float(azimuth)
+    # Keep both ends of a closed azimuth grid on the same meridian.
+    delta = np.where(np.abs(delta) == 2 * np.pi, 0.0, delta)
+    # In the meridian, x = sin(beta - tilt). Add the off-meridian
+    # correction using cos(delta) - 1 = -2 sin²(delta/2), so even a ray
+    # exactly on a tilted vortex axis has zero transverse component.
+    sb = np.sin(beta)
+    correction = 2 * np.sin(delta / 2) ** 2 * sb
+    x = np.sin(beta - tilt) - np.cos(tilt) * correction
+    y = sb * np.sin(delta)
+    z = np.cos(beta - tilt) - np.sin(tilt) * correction
+    return np.arctan2(y, x), np.hypot(x, y), np.clip(z, -1.0, 1.0)
 
 
 def _gaussian_angular_spectrum_coeffs(
@@ -81,16 +102,11 @@ def _gaussian_angular_spectrum_coeffs(
             (direction * a_te * sin_delta + a_tm * cos_delta) * common,
         )
 
-    s = np.stack([sb * ca, sb * sa, cb], axis=2)
     n0, u, v = beam_axis_and_frame(float(beam.polar_angle), float(beam.azimuthal_angle))
-    sx_l = np.einsum("abi,i->ab", s, u)
-    sy_l = np.einsum("abi,i->ab", s, v)
-    sz_l = np.einsum("abi,i->ab", s, n0)
-    rho2_l = np.maximum(0.0, 1.0 - sz_l**2)
-    alpha_l = np.arctan2(sy_l, sx_l)
-    sin_beta_l = np.sqrt(rho2_l)
-    cos_beta_l = sz_l
-    envelope = pref * cos_beta_l * np.exp(-(w**2) / 4.0 * (k**2) * rho2_l)
+    alpha_l, sin_beta_l, cos_beta_l = _beam_angles(
+        alpha, beta, beam.polar_angle, beam.azimuthal_angle
+    )
+    envelope = pref * cos_beta_l * np.exp(-(w**2) / 4.0 * (k**2) * sin_beta_l**2)
     envelope = envelope * (cos_beta_l > 0.0)
     ephi_g = np.stack([-sa, ca, np.zeros_like(agrid)], axis=2)
     etheta_g = np.stack([cb * ca, cb * sa, -sb], axis=2)
@@ -162,18 +178,10 @@ def _laguerre_gaussian_angular_spectrum_coeffs(
     kx = k * sb * ca
     ky = k * sb * sa
     kz = k * cb
-    sx = sb * ca
-    sy = sb * sa
-    sz = cb
-    s = np.stack([sx, sy, sz], axis=2)
     n0, u, v = beam_axis_and_frame(float(beam.polar_angle), float(beam.azimuthal_angle))
-    sx_l = np.einsum("abi,i->ab", s, u)
-    sy_l = np.einsum("abi,i->ab", s, v)
-    sz_l = np.einsum("abi,i->ab", s, n0)
-    rho2_l = np.maximum(0.0, 1.0 - sz_l**2)
-    alpha_l = np.arctan2(sy_l, sx_l)
-    sin_beta_l = np.sqrt(rho2_l)
-    cos_beta_l = np.clip(sz_l, -1.0, 1.0)
+    alpha_l, sin_beta_l, cos_beta_l = _beam_angles(
+        alpha, beta, beam.polar_angle, beam.azimuthal_angle
+    )
     rg = np.asarray(getattr(beam, "focal_point", (0.0, 0.0, 0.0)), float)
     e0 = float(getattr(beam, "amplitude", 1.0))
     w = float(getattr(beam, "beam_width", np.inf))
@@ -240,15 +248,10 @@ def _focused_laguerre_geometry(
     sx = sb * ca
     sy = sb * sa
     sz = cb
-    s = np.stack([sx, sy, sz], axis=2)
     n0, u, v = beam_axis_and_frame(float(beam.polar_angle), float(beam.azimuthal_angle))
-    sx_l = np.einsum("abi,i->ab", s, u)
-    sy_l = np.einsum("abi,i->ab", s, v)
-    sz_l = np.einsum("abi,i->ab", s, n0)
-    rho2_l = np.maximum(0.0, 1.0 - sz_l**2)
-    alpha_l = np.arctan2(sy_l, sx_l)
-    sin_beta_l = np.sqrt(rho2_l)
-    cos_beta_l = np.clip(sz_l, -1.0, 1.0)
+    alpha_l, sin_beta_l, cos_beta_l = _beam_angles(
+        alpha, beta, beam.polar_angle, beam.azimuthal_angle
+    )
     rg = np.asarray(getattr(beam, "focal_point", (0.0, 0.0, 0.0)), float)
     e0 = float(getattr(beam, "amplitude", 1.0))
     w = float(getattr(beam, "beam_width", np.inf))
@@ -466,41 +469,31 @@ def _bessel_beta_roots_for_alpha(
     polar_angle: float,
     azimuthal_angle: float,
     cone_cos: float,
+    cone_sin: float,
 ) -> list[tuple[float, float]]:
     """Return `(beta_root, jacobian_weight)` intersections for one alpha slice."""
-    theta0 = float(polar_angle)
-    phi0 = float(azimuthal_angle)
-    d_alpha = float(alpha_value - phi0)
-    a = float(np.sin(theta0) * np.cos(d_alpha))
-    b = float(np.cos(theta0))
-    r = float(np.hypot(a, b))
-    if r <= 1e-15:
+    d_alpha = alpha_value - azimuthal_angle
+    tilt = np.sin(polar_angle)
+    # At either intersection the squared polar derivative of the cone
+    # equation is sin(cone)**2 - transverse**2. Factoring this difference
+    # retains narrow cones even when cos(cone) rounds to one.
+    # Opposite azimuths share a meridian. Reduce before taking the sine
+    # so sin(pi) roundoff cannot dominate a very small cone angle.
+    transverse = abs(tilt * np.sin(math.remainder(d_alpha, np.pi)))
+    if transverse >= cone_sin:
+        # A tangent has no isolated simple root for the delta quadrature.
         return []
-    c = float(cone_cos)
-    if abs(c) > r + 1e-12:
-        return []
-    ratio = float(np.clip(c / r, -1.0, 1.0))
-    gamma = float(np.arccos(ratio))
-    delta = float(np.arctan2(a, b))
+    slope = np.sqrt(cone_sin - transverse) * np.sqrt(cone_sin + transverse)
+    weight = float(cone_sin / slope)
+    gamma = float(np.arctan2(slope, cone_cos))
+    delta = float(np.arctan2(tilt * np.cos(d_alpha), np.cos(polar_angle)))
     roots: list[tuple[float, float]] = []
-    for base in (delta - gamma, delta + gamma):
-        for k in (-1, 0, 1):
-            beta_star = float(base + 2.0 * np.pi * k)
-            if beta_star < -1e-12 or beta_star > np.pi + 1e-12:
-                continue
-            beta_star = float(np.clip(beta_star, 0.0, np.pi))
-            fp = float(a * np.cos(beta_star) - b * np.sin(beta_star))
-            if abs(fp) <= 1e-14:
-                continue
-            w = float(np.sin(np.arccos(abs(c))) / abs(fp))
-            roots.append((beta_star, w))
-    deduped: list[tuple[float, float]] = []
-    for beta_star, w in sorted(roots, key=lambda t: t[0]):
-        if deduped and abs(beta_star - deduped[-1][0]) < 1e-10:
-            deduped[-1] = (deduped[-1][0], deduped[-1][1] + w)
-        else:
-            deduped.append((beta_star, w))
-    return deduped
+    for beta in (delta - gamma, delta + gamma):
+        if beta <= -np.pi:
+            beta += 2 * np.pi
+        if 0 <= beta <= np.pi:
+            roots.append((beta, weight))
+    return roots
 
 
 def _bessel_tilted_ring_kernel(
@@ -518,6 +511,7 @@ def _bessel_tilted_ring_kernel(
     wb = trapezoidal_weights(beta_arr) * np.sin(beta_arr)
     ring = np.zeros((alpha_arr.size, beta_arr.size), dtype=float)
     cone_cos = float(np.cos(float(cone_angle)))
+    cone_sin = float(np.sin(float(cone_angle)))
     cone_signs = (1.0,) if bool(forward_only) else (1.0, -1.0)
     for ia, alpha_value in enumerate(alpha_arr):
         row = ring[ia]
@@ -527,6 +521,7 @@ def _bessel_tilted_ring_kernel(
                 polar_angle=float(polar_angle),
                 azimuthal_angle=float(azimuthal_angle),
                 cone_cos=sign * cone_cos,
+                cone_sin=cone_sin,
             )
             for beta_star, w in roots:
                 _bessel_add_beta_spike(
@@ -560,13 +555,9 @@ def _bessel_ring_geometry(
     ky = k * sb * sa
     kz = k * cb
     n0, u, v = beam_axis_and_frame(float(beam.polar_angle), float(beam.azimuthal_angle))
-    s = np.stack([sb * ca, sb * sa, cb], axis=2)
-    sx_l = np.einsum("abi,i->ab", s, u)
-    sy_l = np.einsum("abi,i->ab", s, v)
-    sz_l = np.einsum("abi,i->ab", s, n0)
-    alpha_l = np.arctan2(sy_l, sx_l)
-    cos_beta_l = np.clip(sz_l, -1.0, 1.0)
-    sin_beta_l = np.sqrt(np.maximum(0.0, 1.0 - cos_beta_l**2))
+    alpha_l, sin_beta_l, cos_beta_l = _beam_angles(
+        alpha, beta, beam.polar_angle, beam.azimuthal_angle
+    )
     if is_normal_incidence(float(beam.polar_angle)):
         cone = float(beam.cone_angle)
         if np.cos(float(beam.polar_angle)) < 0.0:

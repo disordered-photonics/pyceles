@@ -20,7 +20,11 @@ from pyceles.core.fields import (
     project_source_to_svwf,
 )
 from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
-from pyceles.core.sources.beam_kernels import _bessel_add_beta_spike, _bessel_ring_beta_kernel
+from pyceles.core.sources.beam_kernels import (
+    _bessel_add_beta_spike,
+    _bessel_ring_beta_kernel,
+    _bessel_tilted_ring_kernel,
+)
 from pyceles.postprocessing.nearfield.initial import compute_initial_field
 
 
@@ -349,6 +353,69 @@ def test_slm_source_phase_ramp_matches_focal_shift_in_angular_spectrum():
     np.testing.assert_allclose(
         spectrum_slm.coeff_tm, spectrum_shift.coeff_tm, rtol=1e-11, atol=1e-11
     )
+
+
+@pytest.mark.parametrize("kind", ["gaussian", "laguerre", "focused"])
+def test_tilted_beam_retains_transverse_sine_near_axis(kind: str) -> None:
+    # In the meridian of a tilted axis the transverse direction is exactly
+    # sin(beta - tilt). The cosine cannot resolve its square at this offset.
+    tilt = 0.7
+    beta = np.array([tilt, tilt + 1e-8])
+    alpha = np.array([0.37])
+    sb = np.sin(beta - tilt)
+    cb = np.cos(beta - tilt)
+    source: GaussianBeam | LaguerreGaussianBeam | FocusedLaguerreGaussianBeam
+    if kind == "gaussian":
+        width = 2e8
+        source = GaussianBeam(
+            wavelength=2 * np.pi, polar_angle=tilt, azimuthal_angle=alpha[0], beam_width=width
+        )
+        expected = width**2 / (4 * np.pi) * cb * np.exp(-((width * sb / 2) ** 2))
+    elif kind == "laguerre":
+        source = LaguerreGaussianBeam(
+            wavelength=2 * np.pi,
+            polar_angle=tilt,
+            azimuthal_angle=alpha[0],
+            beam_width=2,
+            azimuthal_order_l=1,
+        )
+        expected = cb * np.sqrt(2) * sb * np.exp(-(sb**2)) / np.pi
+    else:
+        source = FocusedLaguerreGaussianBeam(
+            wavelength=2 * np.pi,
+            polar_angle=tilt,
+            azimuthal_angle=alpha[0],
+            beam_width=2,
+            focal_length=2,
+            azimuthal_order_l=1,
+            sine_condition_apodization=False,
+        )
+        expected = np.sqrt(2) * sb * np.exp(-(sb**2))
+    spectrum = source.angular_spectrum(k=1, polar_angles=beta, azimuthal_angles=alpha)
+    np.testing.assert_allclose(spectrum.coeff_te[0], expected, rtol=1e-14, atol=0)
+    np.testing.assert_allclose(spectrum.coeff_tm[0], 0, atol=1e-14 * np.max(abs(expected)))
+
+
+@pytest.mark.parametrize("cone", [0.2, 1e-10])
+def test_tilted_bessel_meridian_retains_both_roots(cone):
+    # In the axial meridian the roots are tilt +/- cone with unit weights,
+    # even when the cosine of the cone is indistinguishable from one.
+    tilt = 0.7
+    beta = np.linspace(0.1, 3.0, 51)
+    alpha = np.array([0.0, np.pi / 2, np.pi])
+    ring = _bessel_tilted_ring_kernel(
+        alpha=alpha,
+        beta=beta,
+        polar_angle=tilt,
+        azimuthal_angle=0.0,
+        cone_angle=cone,
+        forward_only=False,
+    )
+    measure = ring * (np.sin(beta) * trapezoidal_weights(beta))
+    # Each moment combines at most four nonnegative interpolation terms.
+    # Allow a few rounding steps for deposition and summation.
+    np.testing.assert_array_max_ulp(measure.sum(axis=1), [2.0, 0.0, 2.0], maxulp=8)
+    np.testing.assert_array_max_ulp(measure @ beta, [2 * tilt, 0, 2 * (np.pi - tilt)], maxulp=8)
 
 
 @pytest.mark.parametrize("node", [0.2, 0.4, 0.5, 0.9, 1.2])
