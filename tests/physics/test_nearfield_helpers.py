@@ -681,7 +681,8 @@ def test_complex_host_rayleigh_solve_and_finite_fields_match_ewald(polar_angle: 
     np.testing.assert_allclose(mixed_fields.H_total, rayleigh.H_total, rtol=2e-12, atol=2e-12)
 
 
-def test_periodic_supercell_replication_matches_fundamental_cell_observables():
+@pytest.mark.parametrize("axis", [0, 1], ids=["x", "y"])
+def test_periodic_supercell_replication_matches_fundamental_cell_observables(axis: int):
     wavelength = 550.0
     n_medium = 1.0 + 0j
     ax = 680.0
@@ -712,6 +713,8 @@ def test_periodic_supercell_replication_matches_fundamental_cell_observables():
         ],
     ).run(source_fund, include_farfield=False)
 
+    shift = np.zeros(3)
+    shift[axis] = (ax, ay)[axis]
     source_super = PlaneWave(
         wavelength=wavelength,
         medium_n=n_medium,
@@ -726,14 +729,18 @@ def test_periodic_supercell_replication_matches_fundamental_cell_observables():
             wavelength=wavelength,
             n_medium=n_medium,
             lmax=2,
-            periodic=pcl.PeriodicSpec(lattice=pcl.RectangularLattice2D(ax=2.0 * ax, ay=ay)),
+            periodic=pcl.PeriodicSpec(
+                lattice=pcl.RectangularLattice2D(
+                    ax=ax * (2 if axis == 0 else 1), ay=ay * (2 if axis == 1 else 1)
+                )
+            ),
             solver_method="direct",
             verbose=False,
         ),
         particles=[
             Sphere(position=(210.0, 190.0, 160.0), radius=70.0, refractive_index=1.5 + 0.0j),
             Sphere(
-                position=(210.0 + ax, 190.0, 160.0),
+                position=tuple(np.array([210.0, 190.0, 160.0]) + shift),
                 radius=70.0,
                 refractive_index=1.5 + 0.0j,
             ),
@@ -742,7 +749,8 @@ def test_periodic_supercell_replication_matches_fundamental_cell_observables():
 
     coeff_super = np.asarray(run_super.coeffs, dtype=np.complex128)
     k_parallel = plane_wave_k_parallel(source_super)
-    phase = np.exp(1j * float(k_parallel[0]) * float(ax))
+    phase = np.exp(1j * float(k_parallel @ shift[:2]))
+    np.testing.assert_allclose(coeff_super[0], run_fund.coeffs[0], rtol=1e-10, atol=1e-11)
     np.testing.assert_allclose(coeff_super[1], phase * coeff_super[0], rtol=1e-11, atol=1e-11)
 
     if run_fund.periodic is None or run_super.periodic is None:
@@ -795,9 +803,16 @@ def test_compute_electric_field_matches_full_near_field():
         dtype=float,
     )
 
+    # Postprocessing must not mutate solved or incident data, including
+    # the solver-owned view of the coefficients.
+    assert run.initial_coeffs is not None and run.rhs is not None
+    retained = (run.coeffs, run.initial_coeffs, run.rhs, run.solver_result.x)
+    before = tuple(array.copy() for array in retained)
     full = pcl.compute_near_field(run, points=points, show_progress=False)
     electric = pcl.compute_electric_field(run, points=points, show_progress=False)
 
+    for array, expected in zip(retained, before, strict=True):
+        np.testing.assert_array_equal(array, expected)
     np.testing.assert_allclose(electric.E_initial, full.E_initial)
     np.testing.assert_allclose(electric.E_scattered, full.E_scattered)
     np.testing.assert_allclose(electric.E_internal, full.E_internal)
