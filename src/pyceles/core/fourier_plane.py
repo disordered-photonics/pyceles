@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .angular import periodic_azimuthal_weights, trapezoidal_weights
+from .angular import azimuthal_closing_gap, periodic_azimuthal_weights, trapezoidal_weights
 from .radial import passive_wavenumber
 
 
@@ -34,10 +34,7 @@ class FourierPlaneSpectrum:
     def __post_init__(self) -> None:
         alpha = np.asarray(self.alpha, dtype=np.float64).reshape(-1)
         q = np.asarray(self.q, dtype=np.float64).reshape(-1)
-        if len(alpha) < 2 or not np.all(np.isfinite(alpha)) or not np.all(np.diff(alpha) > 0):
-            raise ValueError("alpha must contain at least two finite, increasing samples")
-        if alpha[-1] - alpha[0] > 2 * np.pi:
-            raise ValueError("alpha must span at most one azimuthal period")
+        azimuthal_closing_gap(alpha)
         if len(q) < 2 or not np.all(np.isfinite(q)) or q[0] < 0 or not np.all(np.diff(q) > 0):
             raise ValueError("q must contain at least two finite, increasing, nonnegative samples")
         object.__setattr__(self, "k", passive_wavenumber(self.k))

@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import numpy as np
 
-from pyceles.core.angular import periodic_azimuthal_weights, trapezoidal_weights
+from pyceles.core.angular import (
+    bounded_angular_nodes,
+    periodic_azimuthal_weights,
+    trapezoidal_weights,
+)
 
 
 def solid_angle_weights(
     alpha: np.ndarray, beta: np.ndarray, direction: str | None = None
 ) -> tuple[np.ndarray, slice, np.ndarray]:
     """Return azimuth weights, the sampled polar slice and its sin-weighted rule."""
-    if not np.all(np.isfinite(beta)) or np.any(np.diff(beta) <= 0):
-        raise ValueError("Polar angles must be finite and strictly increasing.")
-    if beta.size and (beta[0] < -1e-12 or beta[-1] > np.pi + 1e-12):
-        raise ValueError("Polar angles must lie within [0, pi].")
+    beta = bounded_angular_nodes(beta, upper=np.pi, name="beta")
 
     equator = np.pi / 2
     if direction is None:

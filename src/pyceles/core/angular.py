@@ -25,6 +25,25 @@ def uniform_periodic_azimuth_grid(n: int) -> np.ndarray:
     return np.linspace(0.0, 2.0 * np.pi, n_i, endpoint=False, dtype=float)
 
 
+def bounded_angular_nodes(values: np.ndarray, *, upper: float, name: str) -> np.ndarray:
+    """Validate nodes on [0, upper], correcting only endpoint roundoff."""
+    nodes = np.asarray(values, dtype=float)
+    if nodes.ndim != 1:
+        raise ValueError(f"`{name}` must be a 1D array; got shape {nodes.shape}.")
+    if not np.all(np.isfinite(nodes)):
+        raise ValueError(f"`{name}` must contain only finite values.")
+    # Allow one floating-point step at the scale of the angular interval.
+    # At zero the local spacing would only cover subnormal errors.
+    if nodes.size and (nodes[0] < 0 or nodes[-1] > upper):
+        step = np.spacing(upper)
+        if nodes[0] < -step or nodes[-1] > upper + step:
+            raise ValueError(f"`{name}` must lie within [0, {upper}].")
+        nodes = np.clip(nodes, 0, upper)
+    if np.any(np.diff(nodes) <= 0):
+        raise ValueError(f"`{name}` must be strictly increasing.")
+    return nodes
+
+
 def trapezoidal_weights(x: np.ndarray) -> np.ndarray:
     """Return 1D trapezoidal integration weights for sample locations `x`."""
     x = np.asarray(x, dtype=float).reshape(-1)
@@ -57,12 +76,23 @@ def is_uniform_periodic_azimuth(alpha: np.ndarray) -> bool:
     a = np.asarray(alpha, dtype=float).reshape(-1)
     if a.size < 3:
         return False
-    d = np.diff(a)
-    d0 = float(d[0])
-    if not np.allclose(d, d0, rtol=1e-8, atol=1e-12):
-        return False
-    full_span = (a[-1] - a[0]) + d0
-    return bool(np.isclose(full_span, 2.0 * np.pi, rtol=1e-7, atol=1e-10))
+    # Compare nodes against the periodic lattice. Each grid may round
+    # independently by one step at the scale of the period.
+    expected = a[0] + uniform_periodic_azimuth_grid(a.size)
+    return bool(np.allclose(a, expected, rtol=0, atol=2 * np.spacing(2 * np.pi)))
+
+
+def azimuthal_closing_gap(alpha: np.ndarray) -> float:
+    """Validate a possibly shifted periodic grid and return its unsampled arc."""
+    if alpha.size < 2:
+        raise ValueError("Azimuths must contain at least two samples.")
+    if not np.all(np.isfinite(alpha)) or np.any(np.diff(alpha) <= 0):
+        raise ValueError("Azimuths must be finite and strictly increasing.")
+    # Shifted azimuth grids can round outward when subtracting endpoints.
+    span = float(alpha[-1] - alpha[0])
+    if span > np.nextafter(2 * np.pi, np.inf):
+        raise ValueError("Azimuths must span at most one period.")
+    return max(0.0, 2 * np.pi - span)
 
 
 def periodic_azimuthal_weights(alpha: np.ndarray) -> np.ndarray:
@@ -70,14 +100,10 @@ def periodic_azimuthal_weights(alpha: np.ndarray) -> np.ndarray:
     alpha = np.asarray(alpha, dtype=float).reshape(-1)
     if alpha.size < 2:
         return np.zeros_like(alpha)
-    span = alpha[-1] - alpha[0]
-    if not np.all(np.isfinite(alpha)) or np.any(np.diff(alpha) <= 0):
-        raise ValueError("Azimuths must be finite and strictly increasing.")
-    if span > 2 * np.pi + 2e-12:
-        raise ValueError("Azimuths must span at most one period.")
+    gap = azimuthal_closing_gap(alpha)
     weights = trapezoidal_weights(alpha)
     # A repeated endpoint already carries its own half-interval weight.
-    weights[[0, -1]] += 0.5 * max(0.0, 2 * np.pi - span)
+    weights[[0, -1]] += 0.5 * gap
     return weights
 
 

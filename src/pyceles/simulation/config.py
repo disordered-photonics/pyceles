@@ -11,29 +11,13 @@ import numpy as np
 
 from pyceles._arrays import owned_read_only_view
 from pyceles._dtypes import resolve_compute_accum_dtypes
-from pyceles.core.angular import uniform_periodic_azimuth_grid, uniform_polar_grid
+from pyceles.core.angular import (
+    bounded_angular_nodes,
+    uniform_periodic_azimuth_grid,
+    uniform_polar_grid,
+)
 from pyceles.core.operators.mlfmm import MLFMMOptions
 from pyceles.core.periodic import PeriodicSpec
-
-
-def _as_1d_float_array(name: str, values: np.ndarray) -> np.ndarray:
-    """Validate one monotone angular node vector used in quadratures or PWPs.
-
-    These arrays represent sampled polar or azimuthal directions. Requiring a
-    finite, strictly increasing 1D grid avoids ambiguous trapezoidal weights
-    and prevents duplicate angular directions from silently polluting source
-    projection or far-field integrations.
-    """
-    arr = np.asarray(values, dtype=float)
-    if arr.ndim != 1:
-        raise ValueError(f"`{name}` must be a 1D array; got shape {arr.shape}.")
-    if arr.size < 2:
-        raise ValueError(f"`{name}` must contain at least 2 samples; got {arr.size}.")
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"`{name}` must contain only finite values.")
-    if np.any(np.diff(arr) <= 0.0):
-        raise ValueError(f"`{name}` must be strictly increasing.")
-    return arr
 
 
 def _owned_read_only_array(values: np.ndarray, *, dtype: np.dtype | None = None) -> np.ndarray:
@@ -51,12 +35,11 @@ def validate_angular_grid_pair(
     azimuthal_values: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Validate one `(beta, alpha)` angular-grid pair used in quadratures or PWPs."""
-    polar = _as_1d_float_array(polar_name, polar_values)
-    azimuth = _as_1d_float_array(azimuthal_name, azimuthal_values)
-    if polar[0] < -1e-12 or polar[-1] > np.pi + 1e-12:
-        raise ValueError(f"`{polar_name}` must lie within [0, pi].")
-    if azimuth[0] < -1e-12 or azimuth[-1] > 2.0 * np.pi + 1e-12:
-        raise ValueError(f"`{azimuthal_name}` must lie within [0, 2*pi].")
+    polar = bounded_angular_nodes(polar_values, upper=np.pi, name=polar_name)
+    azimuth = bounded_angular_nodes(azimuthal_values, upper=2 * np.pi, name=azimuthal_name)
+    for name, nodes in ((polar_name, polar), (azimuthal_name, azimuth)):
+        if nodes.size < 2:
+            raise ValueError(f"`{name}` must contain at least 2 samples; got {nodes.size}.")
     return polar, azimuth
 
 
@@ -104,13 +87,7 @@ def warn_redundant_periodic_azimuth_endpoint(*, azimuth_name: str, azimuth: np.n
     """Warn when a periodic azimuth grid duplicates both 0 and 2*pi endpoints."""
     if azimuth.size < 2:
         return
-    a0 = float(azimuth[0])
-    a1 = float(azimuth[-1])
-    if (
-        np.isclose(a0, 0.0, rtol=0.0, atol=1e-12)
-        and np.isclose(a1, 2.0 * np.pi, rtol=0.0, atol=1e-12)
-        and np.isclose(a1 - a0, 2.0 * np.pi, rtol=0.0, atol=1e-12)
-    ):
+    if azimuth[0] == 0 and azimuth[-1] == 2 * np.pi:
         warnings.warn(
             f"`{azimuth_name}` includes both 0 and 2*pi. For periodic angular integrals, "
             "prefer `endpoint=False` on [0, 2*pi) to avoid redundant work and keep periodic fast paths enabled.",

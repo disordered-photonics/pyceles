@@ -5,6 +5,7 @@ import pytest
 
 from pyceles.core.angular import (
     is_uniform_periodic_azimuth,
+    periodic_azimuthal_weights,
     uniform_periodic_azimuth_grid,
     uniform_polar_grid,
 )
@@ -237,6 +238,32 @@ def test_warns_on_redundant_periodic_azimuth_endpoint() -> None:
             azimuthal_angles=np.linspace(0.0, 2.0 * np.pi, 201, endpoint=True),
             verbose=False,
         )
+
+
+def test_angular_endpoints_correct_only_outward_roundoff() -> None:
+    beta = np.array([-np.spacing(np.pi), 0.5, np.nextafter(np.pi, np.inf)])
+    alpha = np.array([0.0, 1.0, np.nextafter(2 * np.pi, np.inf)])
+    with pytest.warns(UserWarning, match="endpoint=False"):
+        cfg = SimulationConfig(polar_angles=beta, azimuthal_angles=alpha)
+    np.testing.assert_array_equal(cfg.polar_angles, [0, 0.5, np.pi])
+    np.testing.assert_array_equal(cfg.azimuthal_angles, [0, 1, 2 * np.pi])
+    assert beta[0] < 0 and alpha[-1] > 2 * np.pi
+    with pytest.raises(ValueError, match="strictly increasing"):
+        SimulationConfig(polar_angles=np.array([beta[0], 0, np.pi]))
+    with pytest.raises(ValueError, match="polar_angles"):
+        SimulationConfig(polar_angles=np.array([0, np.pi + 2 * np.spacing(np.pi)]))
+
+
+def test_periodic_grid_distinguishes_roundoff_from_a_real_gap() -> None:
+    period = 2 * np.pi
+    alpha = np.arange(37) * period / 37
+    assert is_uniform_periodic_azimuth(alpha)
+    alpha[-1] -= 1e-10
+    assert not is_uniform_periodic_azimuth(alpha)
+    edge = np.nextafter(period, np.inf)
+    periodic_azimuthal_weights(np.array([0, edge]))
+    with pytest.raises(ValueError, match="one period"):
+        periodic_azimuthal_weights(np.array([0, np.nextafter(edge, np.inf)]))
 
 
 def test_uniform_grid_helpers_return_expected_conventions() -> None:
