@@ -11,7 +11,7 @@ from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
 from pyceles.core.radial import passive_wavenumber
 from pyceles.core.sources import Source, ensure_finite_power_diagnostics_supported
 
-from .common import integrate_periodic_alpha
+from .common import solid_angle_weights
 from .patterns import total_field_plane_wave_pattern
 
 
@@ -351,18 +351,45 @@ def pwp_power_decomposition(
             source,
             diagnostic="Power decomposition",
         )
-    total = total_field_plane_wave_pattern(initial, scattered)
-    p_initial = pwp_power_flux(initial, k0=k0, k_medium=k_medium, direction=direction)
-    p_scattered = pwp_power_flux(scattered, k0=k0, k_medium=k_medium, direction=direction)
-    p_total = pwp_power_flux(total, k0=k0, k_medium=k_medium, direction=direction)
-    p_interference = p_total - p_initial - p_scattered
-
+    initial.require_same_grid(scattered)
+    weights = _flux_weights(initial, k0, k_medium, direction)
+    # Integrate the cross term directly. Subtracting integrated powers loses
+    # weak interference when the incident and scattered amplitudes differ.
     return PowerFluxDecomposition(
         direction=direction,
-        initial_power=p_initial,
-        scattered_power=p_scattered,
-        interference_power=p_interference,
+        initial_power=_flux_product(initial, initial, weights),
+        scattered_power=_flux_product(scattered, scattered, weights),
+        interference_power=2 * _flux_product(initial, scattered, weights),
     )
+
+
+def _flux_weights(
+    spectrum: PlaneWaveSpectrum, k0: float, k_medium: complex, direction: str | None
+) -> tuple[np.ndarray, slice, np.ndarray]:
+    value = passive_wavenumber(k_medium)
+    if value.imag != 0 or any(
+        np.any(np.imag(grid) != 0) for grid in (spectrum.kx, spectrum.ky, spectrum.kz)
+    ):
+        raise ValueError(
+            "Power flux normalization requires a nonabsorbing host and real wavevectors."
+        )
+    wa, selection, wb = solid_angle_weights(spectrum.alpha, spectrum.beta, direction)
+    return wa, selection, wb * (2 * np.pi**2 / (k0 * value.real))
+
+
+def _flux_product(
+    left: PlaneWaveSpectrum,
+    right: PlaneWaveSpectrum,
+    weights: tuple[np.ndarray, slice, np.ndarray],
+) -> float:
+    """Real part of the weighted TE/TM inner product, accumulated in float64."""
+    wa, selection, wb = weights
+    density = np.zeros_like(wb)
+    for a, b in ((left.coeff_te, right.coeff_te), (left.coeff_tm, right.coeff_tm)):
+        x, y = a[:, selection], b[:, selection]
+        density += np.einsum("a,ab,ab->b", wa, x.real, y.real, dtype=np.float64)
+        density += np.einsum("a,ab,ab->b", wa, x.imag, y.imag, dtype=np.float64)
+    return float(density @ wb)
 
 
 def pwp_power_flux(
@@ -373,54 +400,9 @@ def pwp_power_flux(
     direction: Literal["forward", "backward"],
 ) -> float:
     """Lossless-host power flux through one hemisphere of a TE/TM spectrum."""
-    value = passive_wavenumber(k_medium)
-    if value.imag != 0 or any(
-        np.any(np.imag(grid) != 0) for grid in (spectrum.kx, spectrum.ky, spectrum.kz)
-    ):
-        raise ValueError(
-            "Power flux normalization requires a nonabsorbing host and real wavevectors."
-        )
-    k_medium = value.real
-    alpha = spectrum.alpha
-    beta = spectrum.beta
-
     if direction not in {"forward", "backward"}:
         raise ValueError("direction must be 'forward' or 'backward'")
-
-    if beta.size < 2:
-        return 0.0
-    if not np.all(np.isfinite(beta)) or np.any(np.diff(beta) <= 0):
-        raise ValueError("Polar angles must be finite and strictly increasing for power flux.")
-
-    # Partition the piecewise-linear quadrature at the equator, not the
-    # sampled points by the sign of cos(beta). Keep a bracketing sample
-    # on either side if the grid does not contain pi/2.
-    equator = np.pi / 2
-    split = int(np.searchsorted(beta, equator))
-    if direction == "forward":
-        selection = slice(None, split + 1)
-    else:
-        on_equator = split < beta.size and beta[split] == equator
-        selection = slice(split if on_equator else max(0, split - 1), None)
-    beta_m = beta[selection].copy()
-    if beta_m.size < 2:
-        return 0.0
-    intensity = (
-        np.abs(spectrum.coeff_te[:, selection]) ** 2 + np.abs(spectrum.coeff_tm[:, selection]) ** 2
-    )
-    integrand = np.sin(beta_m)[None, :] * intensity
-    int_alpha = integrate_periodic_alpha(integrand, alpha)
-    # Interpolate the integrated density, not the complex amplitudes, to
-    # preserve additivity of the original trapezoidal rule. No extrapolation
-    # is needed when the supplied grid stops short of the equator.
-    if beta_m[0] < equator < beta_m[-1]:
-        boundary = np.interp(equator, beta_m, int_alpha)
-        endpoint = -1 if direction == "forward" else 0
-        beta_m[endpoint] = equator
-        int_alpha[endpoint] = boundary
-    int_beta = np.trapezoid(int_alpha, beta_m)
-    pref = 2 * np.pi**2 / (k0 * k_medium)
-    return float(np.real(pref * int_beta))
+    return _flux_product(spectrum, spectrum, _flux_weights(spectrum, k0, k_medium, direction))
 
 
 def incident_power_from_pwp(
@@ -430,9 +412,7 @@ def incident_power_from_pwp(
     k_medium: float,
 ) -> float:
     """Incident beam power from its initial TE/TM spectrum."""
-    p_initial = pwp_power_flux(
-        initial, k0=k0, k_medium=k_medium, direction="forward"
-    ) + pwp_power_flux(initial, k0=k0, k_medium=k_medium, direction="backward")
+    p_initial = _flux_product(initial, initial, _flux_weights(initial, k0, k_medium, None))
     if (not np.isfinite(p_initial)) or (p_initial <= 0.0):
         raise ValueError(
             "Incident power computed from initial PWPs is non-finite or non-positive; "

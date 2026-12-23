@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Hemispherical power decomposition integrates the TE/TM interference
+  term directly to preserve weak contributions.
 - Nonuniform azimuth grids now include the periodic closing interval in
   source projection, incident fields and far-field integration.
 - SciPy iterative solver results flag tolerance misses when final residual

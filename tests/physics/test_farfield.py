@@ -120,6 +120,24 @@ def test_power_decomposition_identity_forward():
     }
 
 
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_weak_interference_survives_power_decomposition(direction, dtype):
+    alpha = np.array([0.1, 0.5, 2.3, 5.2])
+    beta = np.array([0.0, 0.7, 1.2, 1.9, 2.7, np.pi])
+    te = np.full((alpha.size, beta.size), 1 + 2j, dtype=dtype)
+    tm = np.full_like(te, 2 - 3j)
+    scale = 2.0**-60
+    initial = _dummy_spectrum(alpha, beta, te, tm)
+    scattered = _dummy_spectrum(alpha, beta, scale * te, -scale * tm)
+    result = pwp_power_decomposition(initial, scattered, k0=1, k_medium=1, direction=direction)
+    # TE and TM contribute with opposite signs and squared amplitudes 5 and 13.
+    expected = 2 * scale * (5 - 13) / (5 + 13)
+    np.testing.assert_allclose(
+        result.interference_power / result.initial_power, expected, rtol=2e-15
+    )
+
+
 @pytest.mark.parametrize("gap", [0.0, 1e-6, 1.2])
 def test_periodic_flux_includes_the_closing_azimuth_interval(gap: float) -> None:
     alpha = np.array([0.0, 0.3, 1.7, 2 * np.pi - gap])

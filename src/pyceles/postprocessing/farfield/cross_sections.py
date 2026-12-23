@@ -8,7 +8,7 @@ from pyceles._optional import import_cupy, is_cupy_array
 from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
 from pyceles.core.sources import PlaneWave, Source
 
-from .common import integrate_periodic_alpha
+from .common import solid_angle_weights
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +140,8 @@ def total_scattering_cross_section(
     alpha = np.asarray(dcs["alpha"], dtype=float)
     beta = np.asarray(dcs["beta"], dtype=float)
     total = np.asarray(dcs["total"], dtype=float)
-    int_alpha = integrate_periodic_alpha(total * np.sin(beta)[None, :], alpha)
-    return float(np.trapezoid(int_alpha, beta))
+    wa, _, wb = solid_angle_weights(alpha, beta)
+    return float(np.einsum("a,ab,b->", wa, total, wb))
 
 
 def extinction_cross_section(
