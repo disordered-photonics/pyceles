@@ -128,3 +128,98 @@ def test_public_iterative_entrypoints_reject_invalid_tolerances_before_actions(
                 else (unexpected_action,)
             )
             solver(*actions, np.ones(2, dtype=np.complex128), show_progress=False, **tolerances)
+
+
+@pytest.mark.parametrize("method", ["gmres", "bicgstab", "lgmres", "gcrotmk"])
+@pytest.mark.parametrize("verify", [False, True])
+def test_scipy_success_respects_verified_residual(
+    method: str, verify: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The complex64 approximation to 1/3 does not satisfy 3*x=1 in a wide
+    # residual evaluation.
+    # Inject a successful library status so this wrapper regression remains
+    # valid if a future SciPy release independently improves its stopping rule.
+    import scipy.sparse.linalg as spla
+
+    monkeypatch.setattr(
+        spla, method, lambda *args, **kwargs: (np.array([1 / 3], dtype=np.complex64), 0)
+    )
+    calls = 0
+
+    def action(x: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        return 3 * x
+
+    solver = getattr(solvers, f"{method}_scipy")
+    result = solver(
+        action,
+        np.ones(1, dtype=np.complex64),
+        rtol=1e-10,
+        maxiter=4,
+        show_progress=False,
+        compute_final_residual=verify,
+    )
+    assert calls == int(verify)
+    if verify:
+        assert result.residual_norm == pytest.approx(2.0**-25)
+        assert result.info != 0
+        assert result.converged_reason == "tolerance_not_met"
+    else:
+        assert result.info == 0
+        assert np.isnan(result.residual_norm)
+
+
+@pytest.mark.parametrize("residual", [0.125, 0.25, np.nan, np.inf])
+def test_verified_scipy_status_uses_absolute_target(residual: float) -> None:
+    result = solvers._finalize_result(
+        lambda x: np.full_like(x, residual),
+        np.zeros(1, dtype=np.complex64),
+        np.zeros(1, dtype=np.complex64),
+        info=0,
+        iterations=0,
+        method="gmres",
+        stopping_tolerances=(1e-6, 0.125),
+    )
+    assert (result.info == 0) == (residual == 0.125)
+
+
+@pytest.mark.parametrize("method", ["gmres", "bicgstab", "lgmres", "gcrotmk"])
+def test_scipy_column_rhs_verified_as_one_vector(method: str) -> None:
+    rhs = np.array([[1.0], [2.0j]])
+    solver = getattr(solvers, f"{method}_scipy")
+    result = solver(lambda x: x, rhs, show_progress=False)
+    assert result.info == 0
+    assert result.relative_residual < 1e-14
+    np.testing.assert_allclose(result.x, rhs[:, 0], rtol=1e-14)
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e200])
+def test_verified_residual_preserves_extreme_finite_scales(scale: float) -> None:
+    result = solvers._finalize_result(
+        lambda x: x,
+        np.array([scale]),
+        np.zeros(1),
+        info=0,
+        iterations=1,
+        method="gmres",
+        stopping_tolerances=(1e-6, 0.0),
+    )
+    assert result.info != 0
+    assert result.relative_residual == 1.0
+
+
+def test_multi_rhs_final_diagnostics_preserve_finite_column_scales() -> None:
+    rhs = np.array([[1e-200, 1e200], [1e-200j, 1e200j]])
+    result = solvers._finalize_multi_result(
+        lambda x: x,
+        rhs,
+        np.zeros_like(rhs),
+        info=np.ones(2, dtype=int),
+        iterations=np.ones(2, dtype=int),
+        method="direct",
+    )
+    np.testing.assert_allclose(
+        result.residual_norm, np.sqrt(2) * np.array([1e-200, 1e200]), rtol=2e-15, atol=0
+    )
+    np.testing.assert_array_equal(result.relative_residual, [1.0, 1.0])

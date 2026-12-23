@@ -1489,7 +1489,8 @@ def test_solve_linear_system_cupy_block_gmres_deflation_and_batching(monkeypatch
 
 
 @pytest.mark.fake_gpu
-def test_solve_linear_system_cupy_block_gmres_enforces_per_rhs_tolerance(monkeypatch):
+@pytest.mark.parametrize("scale", [1.0, 1e-200, 1e200])
+def test_solve_linear_system_cupy_block_gmres_enforces_per_rhs_tolerance(monkeypatch, scale):
     monkeypatch.setattr(solvers, "import_cupy", lambda: (_fake_cupy_numpy_backend(), None))
 
     def _fake_native(*args, **kwargs):
@@ -1499,9 +1500,9 @@ def test_solve_linear_system_cupy_block_gmres_enforces_per_rhs_tolerance(monkeyp
             x=np.zeros_like(b_comp),
             info=0,
             iterations=1,
-            block_residual_norm=float(np.linalg.norm(b_comp)),
+            block_residual_norm=float(np.linalg.norm(b_comp / scale)) * scale,
             block_relative_residual=1.0,
-            residual_norms=np.linalg.norm(b_comp, axis=0),
+            residual_norms=np.linalg.norm(b_comp / scale, axis=0) * scale,
             relative_residuals=np.ones((p,), dtype=float),
             converged_reason="converged",
             preconditioned_history=np.asarray([1.0], dtype=float),
@@ -1510,7 +1511,7 @@ def test_solve_linear_system_cupy_block_gmres_enforces_per_rhs_tolerance(monkeyp
         )
 
     monkeypatch.setattr(solvers, "block_gmres_cupy_native", _fake_native)
-    b = np.asarray(
+    b = scale * np.asarray(
         [
             [1.0 + 0.0j, 0.5 + 0.0j],
             [0.25 + 0.0j, -0.75 + 0.0j],
@@ -1527,9 +1528,13 @@ def test_solve_linear_system_cupy_block_gmres_enforces_per_rhs_tolerance(monkeyp
         compute_final_residual=True,
     )
     assert np.all(np.asarray(out.info, dtype=int) > 0)
-    np.testing.assert_allclose(np.asarray(out.relative_residual, dtype=float), 1.0, atol=1e-12)
+    np.testing.assert_array_equal(out.relative_residual, [1.0, 1.0])
     assert np.all(np.asarray(out.converged_reason, dtype=object) == "tolerance_not_met")
     assert out.block_metadata is not None
+    assert out.block_metadata["block_relative_residual"] == 1.0
+    np.testing.assert_allclose(
+        out.block_metadata["block_residual_norm"], scale * np.linalg.norm(b / scale), rtol=2e-15
+    )
 
 
 @pytest.mark.fake_gpu

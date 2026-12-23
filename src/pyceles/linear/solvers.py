@@ -25,6 +25,7 @@ from typing import Any, Literal, cast
 
 import numpy as np
 import numpy.typing as npt
+from scipy.linalg import norm as scipy_norm
 from tqdm.auto import tqdm
 
 from pyceles._optional import asnumpy, import_cupy
@@ -233,6 +234,26 @@ def _make_preconditioner_operator(
     return LinearOperator((n, n), matvec=mv, dtype=dtype)
 
 
+def _vector_norm(values: np.ndarray) -> float:
+    """Use scaled BLAS nrm2 so squaring a finite amplitude cannot lose its norm."""
+    vector = np.asarray(values, dtype=np.complex128).reshape(-1)
+    return float(scipy_norm(vector, check_finite=False))
+
+
+def _column_residuals(
+    applied: np.ndarray, rhs: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Measure each RHS independently using the single-vector scaled reduction."""
+    if applied.shape != rhs.shape:
+        raise ValueError("Block operator output and RHS must have the same shape.")
+    b_norm = np.asarray([_vector_norm(b) for b in rhs.T], dtype=float)
+    residual_norm = np.asarray(
+        [_vector_norm(ax - b) for ax, b in zip(applied.T, rhs.T, strict=True)], dtype=float
+    )
+    relative = np.divide(residual_norm, b_norm, out=residual_norm.copy(), where=b_norm > 0)
+    return residual_norm, b_norm, relative
+
+
 def _finalize_result(
     A_mv: Callable[[np.ndarray], np.ndarray],
     b: np.ndarray,
@@ -244,17 +265,28 @@ def _finalize_result(
     residual_history: list[float] | None = None,
     compute_final_residual: bool = True,
     converged_reason: str | None = None,
+    stopping_tolerances: tuple[float, float] | None = None,
 ) -> LinearSolveResult:
     """Finalize single-RHS diagnostics, computing `||Ax-b||/||b||` only when requested."""
     if compute_final_residual:
         # Compute final residual in complex128 for stable diagnostics even when
         # the iterative solve used a lower-precision operator dtype.
         x_ref = np.asarray(x, dtype=np.complex128)
-        b_ref = np.asarray(b, dtype=np.complex128)
-        residual = np.asarray(A_mv(x_ref), dtype=np.complex128) - b_ref
-        residual_norm = float(np.linalg.norm(residual))
-        b_norm = float(np.linalg.norm(b_ref))
+        # SciPy accepts column RHSs and returns flat solutions. Subtracting
+        # those shapes directly would broadcast to a dense n-by-n residual.
+        b_ref = np.asarray(b, dtype=np.complex128).reshape(-1)
+        applied = np.asarray(A_mv(x_ref), dtype=np.complex128).reshape(-1)
+        if applied.size != b_ref.size:
+            raise ValueError("Operator output and RHS must have the same size.")
+        residual_norm = _vector_norm(applied - b_ref)
+        b_norm = _vector_norm(b_ref)
         relative_residual = residual_norm / b_norm if b_norm > 0 else residual_norm
+        if stopping_tolerances is not None and info == 0:
+            rtol, atol = stopping_tolerances
+            target = _absolute_residual_target(b_norm, rtol=rtol, atol=atol)
+            if not np.isfinite(residual_norm) or residual_norm > target:
+                info = max(1, iterations)
+                converged_reason = "tolerance_not_met"
     else:
         residual_norm = float("nan")
         relative_residual = float("nan")
@@ -291,11 +323,8 @@ def _finalize_multi_result(
     if compute_final_residual:
         x_ref = np.asarray(x, dtype=np.complex128)
         b_ref = np.asarray(b, dtype=np.complex128)
-        residual = np.asarray(_apply_operator(A_mv, x_ref), dtype=np.complex128) - b_ref
-        residual_norm = np.linalg.norm(residual, axis=0)
-        b_norm = np.linalg.norm(b_ref, axis=0)
-        relative_residual = np.asarray(residual_norm, dtype=float).copy()
-        np.divide(residual_norm, b_norm, out=relative_residual, where=b_norm > 0)
+        applied = np.asarray(_apply_operator(A_mv, x_ref), dtype=np.complex128)
+        residual_norm, _, relative_residual = _column_residuals(applied, b_ref)
     else:
         nrhs = int(np.asarray(x).shape[1])
         residual_norm = np.full((nrhs,), np.nan, dtype=float)
@@ -856,18 +885,20 @@ def gmres_cupy_block(
         )
 
     if compute_final_residual:
-        residual = asnumpy(_apply_operator_cupy(A_mv, x_out, cupy=cupy)).astype(
+        b_ref = np.asarray(b_mat, dtype=np.complex128)
+        applied = asnumpy(_apply_operator_cupy(A_mv, x_out, cupy=cupy)).astype(
             np.complex128, copy=False
-        ) - np.asarray(b_mat, dtype=np.complex128)
-        residual_norm = np.linalg.norm(residual, axis=0)
-        b_norm = np.linalg.norm(np.asarray(b_mat, dtype=np.complex128), axis=0)
-        relative_residual = np.asarray(residual_norm, dtype=float).copy()
-        np.divide(residual_norm, b_norm, out=relative_residual, where=b_norm > 0)
-        block_residual = float(np.linalg.norm(residual))
-        b_frob = float(np.linalg.norm(np.asarray(b_mat, dtype=np.complex128)))
+        )
+        residual_norm, b_norm, relative_residual = _column_residuals(applied, b_ref)
+        # The Frobenius norm is the norm of the column norms; avoid scanning
+        # both full blocks again and retain their scaled reduction semantics.
+        block_residual = _vector_norm(residual_norm)
+        b_frob = _vector_norm(b_norm)
         block_relative = block_residual / b_frob if b_frob > 0 else block_residual
-        rhs_target_abs = np.maximum(float(atol), float(rtol) * b_norm)
-        rhs_converged = np.asarray(residual_norm <= rhs_target_abs, dtype=bool)
+        rhs_target_abs = np.asarray(
+            [_absolute_residual_target(norm, rtol=rtol, atol=atol) for norm in b_norm]
+        )
+        rhs_converged = np.isfinite(residual_norm) & (residual_norm <= rhs_target_abs)
         rhs_info = np.where(
             rhs_converged,
             0,
@@ -1014,7 +1045,7 @@ def gmres_scipy(
 
     # Keep SciPy's residual arithmetic at unit source amplitude, including
     # warm starts and absolute tolerances. Restore physical units afterwards.
-    rhs_scale = float(np.linalg.norm(np.asarray(b, dtype=np.complex128))) or 1.0
+    rhs_scale = _vector_norm(b) or 1.0
     x, info = gmres(
         Aop,
         b / rhs_scale,
@@ -1040,6 +1071,7 @@ def gmres_scipy(
         method="gmres",
         residual_history=history,
         compute_final_residual=compute_final_residual,
+        stopping_tolerances=(rtol, atol),
     )
     if show_progress and compute_final_residual:
         progress_update(
@@ -1422,13 +1454,13 @@ def lsqr_scipy(
         raise ValueError("`x0` must be a 1D vector with the same size as `b`.")
 
     if rhs_norm is None:
-        original_rhs_norm = float(np.linalg.norm(np.asarray(b_arr, dtype=np.complex128)))
+        original_rhs_norm = _vector_norm(b_arr)
     else:
         original_rhs_norm = float(rhs_norm)
         if not np.isfinite(original_rhs_norm) or original_rhs_norm < 0.0:
             raise ValueError("`rhs_norm` must be finite and non-negative when provided.")
     target_abs = _absolute_residual_target(original_rhs_norm, rtol=rtol, atol=atol)
-    correction_rhs_norm = float(np.linalg.norm(np.asarray(rhs, dtype=np.complex128)))
+    correction_rhs_norm = _vector_norm(rhs)
     if correction and correction_rhs_norm <= target_abs:
         # A supplied continuation residual is authoritative.  In particular,
         # do not spend an extra forward action merely to rediscover that the
@@ -1523,8 +1555,7 @@ def lsqr_scipy(
             )
             true_history_values.insert(0, float(initial_relative))
         true_history = np.asarray(true_history_values, dtype=float)
-        target_relative = target_abs / original_rhs_norm if original_rhs_norm > 0.0 else target_abs
-        if not np.isfinite(final_relative) or final_relative > target_relative:
+        if not np.isfinite(final_abs) or final_abs > target_abs:
             info = max(1, iterations)
             converged_reason = "tolerance_not_met"
         else:
@@ -1901,7 +1932,7 @@ def bicgstab_scipy(
 
     # SciPy's absolute breakdown floors otherwise reject valid small dipole
     # RHSs. Normalize the equation, preserving x0 and atol in the same units.
-    rhs_scale = float(np.linalg.norm(np.asarray(b, dtype=np.complex128))) or 1.0
+    rhs_scale = _vector_norm(b) or 1.0
     x, info = bicgstab(
         Aop,
         b / rhs_scale,
@@ -1922,6 +1953,7 @@ def bicgstab_scipy(
         method="bicgstab",
         residual_history=history,
         compute_final_residual=compute_final_residual,
+        stopping_tolerances=(rtol, atol),
     )
     if show_progress and compute_final_residual:
         progress_update(
@@ -1991,6 +2023,7 @@ def lgmres_scipy(
         method="lgmres",
         residual_history=history if history else None,
         compute_final_residual=compute_final_residual,
+        stopping_tolerances=(rtol, atol),
     )
     if show_progress and compute_final_residual:
         progress_update(
@@ -2060,6 +2093,7 @@ def gcrotmk_scipy(
         method="gcrotmk",
         residual_history=history if history else None,
         compute_final_residual=compute_final_residual,
+        stopping_tolerances=(rtol, atol),
     )
     if show_progress and compute_final_residual:
         progress_update(

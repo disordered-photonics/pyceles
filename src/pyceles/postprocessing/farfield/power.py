@@ -387,12 +387,37 @@ def pwp_power_flux(
     if direction not in {"forward", "backward"}:
         raise ValueError("direction must be 'forward' or 'backward'")
 
-    cb = np.cos(beta)
-    mask = cb > 0 if direction == "forward" else cb < 0
-    beta_m = beta[mask]
-    intensity = np.abs(spectrum.coeff_te[:, mask]) ** 2 + np.abs(spectrum.coeff_tm[:, mask]) ** 2
+    if beta.size < 2:
+        return 0.0
+    if not np.all(np.isfinite(beta)) or np.any(np.diff(beta) <= 0):
+        raise ValueError("Polar angles must be finite and strictly increasing for power flux.")
+
+    # Partition the piecewise-linear quadrature at the equator, not the
+    # sampled points by the sign of cos(beta). Keep a bracketing sample
+    # on either side if the grid does not contain pi/2.
+    equator = np.pi / 2
+    split = int(np.searchsorted(beta, equator))
+    if direction == "forward":
+        selection = slice(None, split + 1)
+    else:
+        on_equator = split < beta.size and beta[split] == equator
+        selection = slice(split if on_equator else max(0, split - 1), None)
+    beta_m = beta[selection].copy()
+    if beta_m.size < 2:
+        return 0.0
+    intensity = (
+        np.abs(spectrum.coeff_te[:, selection]) ** 2 + np.abs(spectrum.coeff_tm[:, selection]) ** 2
+    )
     integrand = np.sin(beta_m)[None, :] * intensity
     int_alpha = integrate_periodic_alpha(integrand, alpha)
+    # Interpolate the integrated density, not the complex amplitudes, to
+    # preserve additivity of the original trapezoidal rule. No extrapolation
+    # is needed when the supplied grid stops short of the equator.
+    if beta_m[0] < equator < beta_m[-1]:
+        boundary = np.interp(equator, beta_m, int_alpha)
+        endpoint = -1 if direction == "forward" else 0
+        beta_m[endpoint] = equator
+        int_alpha[endpoint] = boundary
     int_beta = np.trapezoid(int_alpha, beta_m)
     pref = 2 * np.pi**2 / (k0 * k_medium)
     return float(np.real(pref * int_beta))

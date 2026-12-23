@@ -1697,3 +1697,43 @@ def test_simulation_supports_no_particle_source_only_run():
     np.testing.assert_allclose(run.cross_sections.scattering, 0.0, atol=0.0)
     np.testing.assert_allclose(run.cross_sections.extinction, 0.0, atol=0.0)
     np.testing.assert_allclose(run.cross_sections.local_absorption, 0.0, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    "beta",
+    [
+        np.linspace(0, np.pi, 10),
+        np.linspace(0, np.pi, 11),
+        np.array([0.0, 0.2, 0.9, 1.4, 1.8, 2.8, np.pi]),
+        np.array([0.1, 0.4, 1.2]),
+        np.array([1.8, 2.2, 3.0]),
+        np.array([0.4, np.pi / 2]),
+        np.array([np.pi / 2, 2.1]),
+    ],
+)
+def test_hemispherical_flux_partitions_sampled_density(beta: np.ndarray) -> None:
+    # An affine intensity on the interior of the sphere, with integrand
+    # vanishing at the poles. Compute the reference from independent interval
+    # integrals, including the fraction on either side of the equator.
+    alpha = np.linspace(0, 2 * np.pi, 8, endpoint=False)
+    coeff = np.broadcast_to(np.sqrt(1 + 0.3 * beta), (alpha.size, beta.size))
+    spectrum = _dummy_spectrum(alpha, beta, coeff)
+    density = np.sin(beta) * (1 + 0.3 * beta)
+    expected = np.zeros(2)
+    for a, b, fa, fb in zip(beta[:-1], beta[1:], density[:-1], density[1:], strict=True):
+        t = np.clip((np.pi / 2 - a) / (b - a), 0.0, 1.0)
+        fc = fa + t * (fb - fa)
+        expected[0] += (b - a) * t * (fa + fc) / 2
+        expected[1] += (b - a) * (1 - t) * (fc + fb) / 2
+    norm = 4 * np.pi**3  # k0=k_medium=1, azimuth integral 2*pi
+    actual = (
+        np.array(
+            [
+                pwp_power_flux(spectrum, k0=1, k_medium=1, direction="forward"),
+                pwp_power_flux(spectrum, k0=1, k_medium=1, direction="backward"),
+            ]
+        )
+        / norm
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-15, atol=1e-15)
+    np.testing.assert_allclose(actual.sum(), np.trapezoid(density, beta), rtol=2e-15)
