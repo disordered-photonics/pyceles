@@ -120,6 +120,17 @@ def test_power_decomposition_identity_forward():
     }
 
 
+@pytest.mark.parametrize("gap", [0.0, 1e-6, 1.2])
+def test_periodic_flux_includes_the_closing_azimuth_interval(gap: float) -> None:
+    alpha = np.array([0.0, 0.3, 1.7, 2 * np.pi - gap])
+    beta = np.array([0.0, np.pi / 2])
+    intensity = np.array([1.0, 2.0, 0.5, 1.0])
+    spectrum = _dummy_spectrum(alpha, beta, np.sqrt(intensity[:, None]) * np.ones(2))
+    expected = np.trapezoid(intensity, alpha) + gap * intensity[0]
+    flux = pwp_power_flux(spectrum, k0=1, k_medium=1, direction="forward")
+    np.testing.assert_allclose(flux, 2 * np.pi**2 * (np.pi / 4) * expected, rtol=2e-15)
+
+
 def test_incident_power_from_pwp_matches_forward_plus_backward_flux():
     alpha = np.linspace(0.0, 2 * np.pi, 21, endpoint=False)
     beta = np.linspace(0.0, np.pi, 31)

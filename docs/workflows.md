@@ -45,6 +45,14 @@ Physics and numerical implications:
   during source projection.
 - Plane-wave source projection is analytic, so this source-grid issue does not
   apply to plane-wave excitation.
+- Sampled azimuthal integrals cover a complete period, including the closing
+  interval on nonuniform open grids. Use a periodic endpoint-excluded grid
+  unless you need the repeated endpoint for display. Polar integrals cover
+  only the sampled interval. Use both poles for full-sphere power. The axial
+  Gaussian coefficient projection integrates azimuth analytically, and its
+  rotated initial-field fast path integrates the polar grid in the beam frame.
+  Use `force_general_initial_field=True` for explicitly restricted lab-frame
+  angular spectra when evaluating the initial field.
 
 Default behavior remains shared unless overrides are explicitly set:
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .angular import trapezoidal_weights
+from .angular import periodic_azimuthal_weights, trapezoidal_weights
 from .radial import passive_wavenumber
 
 
@@ -59,8 +59,7 @@ class FourierPlaneSpectrum:
     @property
     def weights(self) -> np.ndarray:
         """Periodic polar Fourier measure, independent of the host index."""
-        gaps = np.diff(np.append(self.alpha, self.alpha[0] + 2 * np.pi))
-        azimuthal = (gaps + np.roll(gaps, 1)) / 2
+        azimuthal = periodic_azimuthal_weights(self.alpha)
         return np.asarray(azimuthal[:, None] * (self.q * trapezoidal_weights(self.q)))
 
     def wavevectors(self) -> np.ndarray:

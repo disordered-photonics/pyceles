@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coefficients across source batches.
 
 ### Fixed
+- Nonuniform azimuth grids now include the periodic closing interval in
+  source projection, incident fields and far-field integration.
 - SciPy iterative solver results flag tolerance misses when final residual
   verification is enabled. Multi-RHS terminal diagnostics use the same scaled
   residual norms as single-RHS verification.

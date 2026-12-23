@@ -66,19 +66,19 @@ def is_uniform_periodic_azimuth(alpha: np.ndarray) -> bool:
 
 
 def periodic_azimuthal_weights(alpha: np.ndarray) -> np.ndarray:
-    """Return azimuthal quadrature weights with periodic 2*pi shortcut."""
+    """Integrate a full azimuthal period, including the last-to-first interval."""
     alpha = np.asarray(alpha, dtype=float).reshape(-1)
     if alpha.size < 2:
         return np.zeros_like(alpha)
-    d = np.diff(alpha)
-    if d.size == 0:
-        return np.zeros_like(alpha)
-    d0 = float(d[0])
-    if np.allclose(d, d0, rtol=1e-8, atol=1e-12):
-        full_span = (alpha[-1] - alpha[0]) + d0
-        if np.isclose(full_span, 2.0 * np.pi, rtol=1e-7, atol=1e-10):
-            return np.full_like(alpha, d0)
-    return trapezoidal_weights(alpha)
+    span = alpha[-1] - alpha[0]
+    if not np.all(np.isfinite(alpha)) or np.any(np.diff(alpha) <= 0):
+        raise ValueError("Azimuths must be finite and strictly increasing.")
+    if span > 2 * np.pi + 2e-12:
+        raise ValueError("Azimuths must span at most one period.")
+    weights = trapezoidal_weights(alpha)
+    # A repeated endpoint already carries its own half-interval weight.
+    weights[[0, -1]] += 0.5 * max(0.0, 2 * np.pi - span)
+    return weights
 
 
 def beam_axis_and_frame(

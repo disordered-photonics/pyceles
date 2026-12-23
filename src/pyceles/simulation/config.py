@@ -132,9 +132,13 @@ class SimulationConfig:
     - `polar_angles` / `azimuthal_angles` are the shared CELES-like defaults
       used by source projection and far-field sampling unless stage-specific
       overrides are provided.
-    - The defaults intentionally use an odd-count polar grid and a periodic
-      endpoint-excluded azimuth grid so their different quadrature roles are
-      visible from the counts alone.
+    - Sampled angular integrals close the azimuth grid over a full period,
+      including on nonuniform grids. Polar integration covers only the
+      supplied interval. For full-sphere power use both poles and omit the
+      repeated azimuth endpoint, as in the defaults.
+    - Resolve the incident spectrum on the source grid. For cluster power,
+      refine the far-field grid until the integral stabilizes. Interference
+      fringes depend on particle separations in wavelengths as well as lmax.
 
     Backend policy:
     - `operator_backend` controls the many-body solve backend.

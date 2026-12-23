@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.integrate import quad
 
-from pyceles.core.angular import periodic_azimuthal_weights, trapezoidal_weights
+from pyceles.core.angular import trapezoidal_weights
 from pyceles.core.conversions import pwp_to_svwf_regular
 from pyceles.core.fields import FocusedLaguerreGaussianBeam, GaussianBeam, PlaneWave
 from pyceles.core.plane_wave_spectrum import PlaneWaveSpectrum
@@ -216,7 +216,7 @@ def test_general_initial_field_uses_periodic_azimuth_weights():
         show_progress=False,
     )
 
-    wa0 = float(periodic_azimuthal_weights(alpha)[0])
+    wa0 = 2 * np.pi / alpha.size
     wb = trapezoidal_weights(beta)
     sinb = np.sin(beta)
     cosb = np.cos(beta)
@@ -315,7 +315,7 @@ def test_sampled_homogeneous_ray_matches_analytic_plane_wave(
         wavelength=600,
         medium_n=host,
         polar_angle=beta[1],
-        azimuthal_angle=alpha[1],
+        azimuthal_angle=alpha[0],
         polarization=(0.7 + 0.2j, -0.3 + 0.8j),
         amplitude=0.3 + 0.9j,
         focal_point=(20, -30, 15),
@@ -324,13 +324,15 @@ def test_sampled_homogeneous_ray_matches_analytic_plane_wave(
     kx = k * np.sin(beta[None, :]) * np.cos(alpha[:, None])
     ky = k * np.sin(beta[None, :]) * np.sin(alpha[:, None])
     kz = np.broadcast_to(k * np.cos(beta), kx.shape)
-    reference_phase = np.exp(-1j * np.dot([kx[1, 1], ky[1, 1], kz[1, 1]], source.focal_point))
-    measure = periodic_azimuthal_weights(alpha)[1] * trapezoidal_weights(beta)[1] * np.sin(beta[1])
+    reference_phase = np.exp(-1j * np.dot([kx[0, 1], ky[0, 1], kz[0, 1]], source.focal_point))
+    # First node owns half the closing interval as well as half the first one.
+    azimuth_weight = (alpha[1] + 2 * np.pi - alpha[-1]) / 2
+    measure = azimuth_weight * trapezoidal_weights(beta)[1] * np.sin(beta[1])
     te = np.zeros(kx.shape, dtype=np.complex128)
     tm = np.zeros_like(te)
     a_te, a_tm = source.jones_coefficients()
-    te[1, 1] = source.amplitude * a_te * reference_phase / measure
-    tm[1, 1] = source.amplitude * a_tm * reference_phase / measure
+    te[0, 1] = source.amplitude * a_te * reference_phase / measure
+    tm[0, 1] = source.amplitude * a_tm * reference_phase / measure
     spectrum = PlaneWaveSpectrum(alpha, beta, kx, ky, kz, te, tm)
 
     class SampledRay:

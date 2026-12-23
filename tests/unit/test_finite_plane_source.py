@@ -41,7 +41,12 @@ def test_plane_source_owns_its_boundary():
 
 @pytest.mark.parametrize(
     "alpha",
-    [np.arange(8) * np.pi / 4, np.linspace(0, 2 * np.pi, 9), np.array([0.2, 0.6, 2.4, 4.1])],
+    [
+        np.arange(8) * np.pi / 4,
+        np.linspace(0, 2 * np.pi, 9),
+        np.array([0.2, 0.6, 2.4, 4.1]),
+        np.array([0.2, 0.6, 2.4, 0.2 + 2 * np.pi]),
+    ],
 )
 def test_plane_measure_spans_full_period_on_open_closed_and_nonuniform_grids(alpha):
     q = np.array([0, 0.3, 0.8])
@@ -49,6 +54,13 @@ def test_plane_measure_spans_full_period_on_open_closed_and_nonuniform_grids(alp
         alpha, q, 1.33 + 0.5j, np.ones((len(alpha), len(q))), np.ones((len(alpha), len(q)))
     )
     np.testing.assert_allclose(np.sum(spectrum.weights), np.pi * q[-1] ** 2, rtol=2e-16)
+    # A constant only checks the total measure, not the distribution of
+    # the closing interval between the first and last sample.
+    density = 2 + np.cos(alpha) + 0.4 * np.sin(2 * alpha)
+    integral = np.trapezoid(np.append(density, density[0]), np.append(alpha, alpha[0] + 2 * np.pi))
+    np.testing.assert_allclose(
+        np.sum(density[:, None] * spectrum.weights), integral * q[-1] ** 2 / 2, rtol=2e-15
+    )
     vectors = spectrum.wavevectors()
     np.testing.assert_allclose(np.sum(vectors**2, axis=-1), spectrum.k**2, rtol=3e-16)
     np.testing.assert_allclose(
