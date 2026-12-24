@@ -54,6 +54,10 @@ stage a hot cache through host or shared memory. If an exact-near cache or
 other persistent repeated-apply state cannot fit, preparation fails explicitly
 instead of changing the runtime regime. Bounded chunking and recomputation of
 cheap intermediates remain available within an explicitly selected algorithm.
+The device guard reserves 1/16 of physical VRAM, with a minimum reserve of
+256 MiB and a maximum of 1 GiB. Within the guarded headroom available at
+preparation, MLFMM targets 86% for modeled streamed-far buffers and holds the
+remaining 14% for other temporaries and allocator fragmentation.
 
 Direct dense solves assemble and factorize the full operator. They are useful
 for small reference cases and repeated right-hand sides, but the caller owns
@@ -129,16 +133,18 @@ The most relevant finite options are:
 - `--cache-mode {off,on,both}`;
 - `--skip-farfield`, `--skip-nearfield`, and `--cuda-profiler-api`.
 
-For a complete finite/periodic suite, use the public orchestrator:
+For the complete finite, MLFMM, and periodic suite, use the public orchestrator:
 
 ```powershell
 python benchmarks/profiling/benchmark_suite.py --suite all
 ```
 
-Use `--suite finite` or `--suite periodic` to select one family, `--backends
-cupy` to restrict a refresh, `--skip-postprocessing` for solve-only runs, and
-`--reuse-existing` to resume completed cases. The suite creates one output
-directory per case and a manifest containing the exact command line.
+Use `--suite finite`, `--suite mlfmm`, or `--suite periodic` to select one
+family. `--backends cupy` omits the NumPy cases, while `--skip-mlfmm-probes`
+omits the large one-iteration MLFMM cases. Use `--skip-postprocessing` for
+solve-only profiles and `--reuse-existing` to resume completed cases. The suite
+creates one output directory per case and a manifest containing each exact
+command line.
 
 ### Finite reference phases
 
@@ -159,8 +165,8 @@ NVIDIA RTX 2000 Ada Laptop GPU, Python 3.12, NumPy/SciPy 2.5/1.18, and CuPy
 | --- | ---: | ---: | ---: |
 | NumPy, `complex128/complex128` | 383.3 s | 20.57 s | 154.62 s |
 | NumPy, `complex64/complex128` | 321.3 s | 19.35 s | 132.67 s |
-| CuPy, `complex128/complex128` | 1.15 s | 1.79 s | 0.86 s |
-| CuPy, `complex64/complex128` | 0.22 s | 0.60 s | 0.62 s |
+| CuPy, `complex128/complex128` | 0.88 s | 0.64 s | 0.37 s |
+| CuPy, `complex64/complex128` | 0.22 s | 0.21 s | 0.23 s |
 
 The reference field slice uses `y=0`, `x=[-4000,4000]`, `z=[-3000,5000]`,
 and `dx=40`. The benchmark is most useful when refreshed with the same
@@ -181,6 +187,12 @@ occupancy target is 32 particles; hierarchy and accuracy controls remain
 available when the default is not appropriate. Direct pairwise evaluation has
 quadratic work even without a dense pair-block cache.
 
+The scaling harness verifies a true terminal residual by default. For a
+fixed-iteration timing probe, `--solver-maxiter` can cap the run and
+`--skip-final-residual-check` omits the additional terminal operator evaluation.
+The residual fields are then written as `null`, and the result is not a
+convergence measurement.
+
 `MLFMMOptions.accuracy_level` sets a small-box minimum translation order using
 the linear heuristic `max(3, ceil(5.5 * accuracy_level - 3.9))`. Larger boxes
 use a size-dependent excess-bandwidth estimate. `order_additive` shifts the
@@ -189,6 +201,43 @@ the same per-level orders. `angular_grid_factor` separately refines directional
 sampling. These controls affect the prepared operator and its cost, while the
 solver tolerance controls iteration stopping. Compare actions or observables
 with a reference on the configurations of interest when choosing them.
+
+The following finite MLFMM measurements use randomly generated non-overlapping
+sphere clusters at 10% volume fraction, with radii from 90 to 110 nm,
+`lmax=3`, and wavelength 550 nm. All runs use BiCGSTAB at `rtol=1e-4`, a leaf
+occupancy target of 32, accuracy level 3, additive order 2, and the default
+leaf-size factor of 4.
+The 2,000- and 10,000-particle cases are complete solves. The larger cases are
+single-iteration probes with the terminal true-residual evaluation disabled.
+
+| backend and dtype | particles | depth | preparation | linear solve | complete run | iterations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NumPy, `complex128/complex128` | 2,000 | 3 | 0.12 s | 568.46 s | 568.58 s | 26 |
+| NumPy, `complex64/complex128` | 2,000 | 3 | 0.13 s | 541.66 s | 541.79 s | 26 |
+| CuPy, `complex128/complex128` | 2,000 | 3 | 1.97 s | 8.00 s | 10.01 s | 27 |
+| CuPy, `complex128/complex128` | 10,000 | 3 | 0.38 s | 139.26 s | 139.64 s | 50 |
+| CuPy, `complex128/complex128` | 250,000 | 5 | 7.01 s | 42.77 s | 50.00 s | 1* |
+| CuPy, `complex128/complex128` | 500,000 | 5 | 9.55 s | 137.33 s | 147.48 s | 1* |
+| CuPy, `complex128/complex128` | 1,000,000 | 6 | 26.17 s | 186.45 s | 213.73 s | 1* |
+| CuPy, `complex64/complex128` | 2,000 | 3 | 1.95 s | 5.77 s | 7.76 s | 27 |
+| CuPy, `complex64/complex128` | 10,000 | 3 | 0.38 s | 31.85 s | 32.24 s | 50 |
+| CuPy, `complex64/complex128` | 250,000 | 5 | 7.07 s | 17.85 s | 25.15 s | 1* |
+| CuPy, `complex64/complex128` | 500,000 | 5 | 9.49 s | 35.11 s | 45.17 s | 1* |
+| CuPy, `complex64/complex128` | 1,000,000 | 6 | 26.21 s | 120.64 s | 147.69 s | 1* |
+
+At `complex64`, the measured one-iteration linear-solve time rises 1.97x from
+250,000 to 500,000 particles, close to the 2.11x increase expected for `N log N`.
+It then rises 3.44x from 500,000 to 1,000,000. The memory-aware traversal
+explains part of this change: at 500,000 particles the planner retains the
+complete leaf-level outgoing state, while at 1,000,000 it reuses a shallower
+level and reduces the source-chunk budget. The hierarchy also gains a level at
+this size. Thus the probe crosses into a more constrained memory-residency
+regime, rather than following only a smooth size-dependent increase in work.
+
+For `complex128`, the source-chunk budget tightens already between 250,000 and
+500,000 particles, falling from about 3.2 GiB to 1.8 GiB even though the
+planner retains the complete leaf-level outgoing state at both sizes. At
+1,000,000 particles it reuses level 4 and the budget falls to about 0.8 GiB.
 
 MLFMM emits particle radiation patterns directly on each leaf's angular grid
 and receives the incoming spectrum at the particles. Within sampled-far
@@ -291,17 +340,17 @@ resolves to `eta=0.0023633` with 3 real and 13 reciprocal shells.
 | backend and dtype | periodic method and cache | preparation | linear solve | complete run | iterations |
 | --- | --- | ---: | ---: | ---: | ---: |
 | NumPy, `complex128/complex128` | Ewald, cache on | 375.75 s | 12.70 s | 388.59 s | 160 |
-| NumPy, `complex128/complex128` | Ewald, cache off* | 0.02 s | 735.37 s | 1099.33 s | 1* |
+| NumPy, `complex128/complex128` | Ewald, cache off* | 0.02 s | 735.37 s | 1099.3 s | 1* |
 | NumPy, `complex128/complex128` | Rayleigh, cache off* | 132.89 s | 1.26 s | 134.81 s | 1* |
 | NumPy, `complex64/complex128` | Ewald, cache on | 363.43 s | 6.05 s | 369.59 s | 160 |
-| NumPy, `complex64/complex128` | Ewald, cache off* | 0.02 s | 726.23 s | 1084.05 s | 1* |
+| NumPy, `complex64/complex128` | Ewald, cache off* | 0.02 s | 726.23 s | 1084.1 s | 1* |
 | NumPy, `complex64/complex128` | Rayleigh, cache off* | 130.05 s | 0.92 s | 131.53 s | 1* |
-| CuPy, `complex128/complex128` | Ewald, cache on | 14.32 s | 3.64 s | 18.05 s | 160 |
-| CuPy, `complex128/complex128` | Ewald, cache off | 0.05 s | 1203.43 s | 1211.00 s | 160 |
-| CuPy, `complex128/complex128` | Rayleigh, cache off | 9.14 s | 9.64 s | 18.90 s | 160 |
-| CuPy, `complex64/complex128` | Ewald, cache on | 14.09 s | 2.51 s | 16.69 s | 160 |
-| CuPy, `complex64/complex128` | Ewald, cache off | 0.05 s | 1200.88 s | 1208.36 s | 160 |
-| CuPy, `complex64/complex128` | Rayleigh, cache off | 8.10 s | 3.15 s | 11.32 s | 160 |
+| CuPy, `complex128/complex128` | Ewald, cache on | 14.42 s | 3.12 s | 17.64 s | 160 |
+| CuPy, `complex128/complex128` | Ewald, cache off | 0.05 s | 1207.2 s | 1214.7 s | 160 |
+| CuPy, `complex128/complex128` | Rayleigh, cache off | 8.37 s | 9.25 s | 17.74 s | 160 |
+| CuPy, `complex64/complex128` | Ewald, cache on | 13.94 s | 2.02 s | 16.05 s | 160 |
+| CuPy, `complex64/complex128` | Ewald, cache off | 0.05 s | 1205.1 s | 1212.6 s | 160 |
+| CuPy, `complex64/complex128` | Rayleigh, cache off | 8.36 s | 2.44 s | 10.87 s | 160 |
 
 The asterisked NumPy cache-off rows are capped at one GMRES iteration, so their
 complete-run times do not represent converged solves. Ewald's scalar lattice

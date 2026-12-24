@@ -279,7 +279,7 @@ def _benchmark_config(args: argparse.Namespace) -> dict[str, Any]:
         "solver_rtol": float(args.solver_rtol),
         "solver_restart": int(args.solver_restart),
         "solver_maxiter": int(args.solver_maxiter),
-        "solver_compute_final_residual": True,
+        "solver_compute_final_residual": not bool(args.skip_final_residual_check),
         "compute_dtype": str(args.compute_dtype),
         "accum_dtype": str(args.accum_dtype),
         "radial_lut_dr": float(args.radial_lut_dr),
@@ -419,7 +419,7 @@ def _run_one(
         solver_rtol=float(args.solver_rtol),
         solver_restart=int(args.solver_restart),
         solver_maxiter=int(args.solver_maxiter),
-        solver_compute_final_residual=True,
+        solver_compute_final_residual=not bool(args.skip_final_residual_check),
         operator_backend=cast(OperatorBackend, args.operator_backend),
         coupling_backend=coupling,
         mlfmm_options=_mlfmm_options(args) if coupling == "mlfmm" else None,
@@ -454,8 +454,17 @@ def _run_one(
             "method": str(solver.method),
             "iterations": int(np.asarray(solver.iterations)),
             "info": int(np.asarray(solver.info)),
-            "relative_residual": float(np.asarray(solver.relative_residual)),
-            "residual_norm": float(np.asarray(solver.residual_norm)),
+            "terminal_true_residual_checked": not bool(args.skip_final_residual_check),
+            "relative_residual": (
+                None
+                if bool(args.skip_final_residual_check)
+                else float(np.asarray(solver.relative_residual))
+            ),
+            "residual_norm": (
+                None
+                if bool(args.skip_final_residual_check)
+                else float(np.asarray(solver.residual_norm))
+            ),
         },
         "phase_timings_s": phase_timings,
         "operator_diagnostics": operator_diagnostics,
@@ -611,6 +620,11 @@ def main() -> None:
     parser.add_argument("--solver-rtol", type=float, default=1e-4)
     parser.add_argument("--solver-restart", type=int, default=50)
     parser.add_argument("--solver-maxiter", type=int, default=1000)
+    parser.add_argument(
+        "--skip-final-residual-check",
+        action="store_true",
+        help="Skip the terminal true-residual evaluation (for iteration-timing probes).",
+    )
     parser.add_argument("--compute-dtype", choices=("complex64", "complex128"), default="complex64")
     parser.add_argument("--accum-dtype", choices=("complex64", "complex128"), default="complex128")
     parser.add_argument("--radial-lut-dr", type=float, default=1.0)

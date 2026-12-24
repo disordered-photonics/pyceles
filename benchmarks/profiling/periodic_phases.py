@@ -271,7 +271,6 @@ def _periodic_summary(payload: Any) -> dict[str, Any]:
             key: value
             for key, value in power.to_mapping(flat=True).items()
             if key != "local_absorbed_power_per_particle"
-            and key != "local_absorptance_per_particle"
         },
     }
 

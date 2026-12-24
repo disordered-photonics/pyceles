@@ -1,13 +1,14 @@
-"""Run the public performance-profile cases in isolated Python processes.
+"""Run the public finite, MLFMM, and periodic performance profiles.
 
 The individual profiling scripts remain useful for targeted work.  This small
 orchestrator provides one reproducible command for refreshing the documented
-finite and periodic snapshots without sharing CuPy allocator state between
-cases.  Every finite backend/dtype case includes one far/near postprocessing
-run; when both cache modes are requested, the profile script reuses the
-primary solved result instead of repeating that field work.  Pairwise periodic
-W-cache-on cases likewise include the documented NumPy and CuPy exterior-xy,
-interior-xy, and xz field maps.
+finite, MLFMM, and periodic snapshots without sharing CuPy allocator state
+between cases. Every finite backend/dtype case includes one far/near
+postprocessing run; when both cache modes are requested, the profile script
+reuses the primary solved result instead of repeating that field work. The
+MLFMM family runs the table's full solves and one-iteration large-size probes.
+Pairwise periodic W-cache-on cases likewise include the documented NumPy and
+CuPy exterior-xy, interior-xy, and xz field maps.
 Periodic NumPy cache-off is retained as a one-iteration reference probe: its
 full solve is impractical for the 500-particle profile geometry, but its
 single-iteration cost remains useful for extrapolation.
@@ -33,16 +34,20 @@ def _repo_root() -> Path:
 
 def _case_has_summary(case: dict[str, Any]) -> bool:
     output_dir = Path(case["output_dir"])
-    summary_name = (
-        "profile_periodic_summary.json"
-        if Path(case["script"]).name == "periodic_phases.py"
-        else "profile_summary.json"
+    summary_name = str(
+        case.get("summary_name")
+        or (
+            "profile_periodic_summary.json"
+            if Path(case["script"]).name == "periodic_phases.py"
+            else "profile_summary.json"
+        )
     )
     summary_path = output_dir / summary_name
     if not summary_path.is_file():
         return False
     required_phases = {str(phase) for phase in case.get("required_phases", ())}
-    if not required_phases:
+    required_n_values = {int(value) for value in case.get("required_n_values", ())}
+    if not required_phases and not required_n_values:
         return True
     try:
         payload = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -50,6 +55,36 @@ def _case_has_summary(case: dict[str, Any]) -> bool:
         return False
     if not isinstance(payload, dict):
         return False
+    if required_n_values:
+        rows = payload.get("results")
+        if payload.get("status") != "completed" or not isinstance(rows, list):
+            return False
+        expected_residual_check = case.get("required_terminal_true_residual")
+        completed_n_values: set[int] = set()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("status") != "completed":
+                continue
+            if row.get("coupling_backend") != "mlfmm":
+                continue
+            try:
+                n_particles = int(row["n_particles"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if expected_residual_check is not None:
+                solver_result = row.get("solver_result")
+                if (
+                    not isinstance(solver_result, dict)
+                    or solver_result.get("terminal_true_residual_checked")
+                    is not expected_residual_check
+                ):
+                    continue
+                if expected_residual_check and solver_result.get("info") != 0:
+                    continue
+            completed_n_values.add(n_particles)
+        if not required_n_values.issubset(completed_n_values):
+            return False
+    if not required_phases:
+        return True
     phases = payload.get("phases", ())
     if not isinstance(phases, list):
         return False
@@ -67,6 +102,9 @@ def _case(
     output_dir: Path,
     skipped_reason: str | None = None,
     required_phases: tuple[str, ...] = (),
+    summary_name: str | None = None,
+    required_n_values: tuple[int, ...] = (),
+    required_terminal_true_residual: bool | None = None,
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -75,6 +113,9 @@ def _case(
         "output_dir": str(output_dir),
         "skipped_reason": skipped_reason,
         "required_phases": list(required_phases),
+        "summary_name": summary_name,
+        "required_n_values": list(required_n_values),
+        "required_terminal_true_residual": required_terminal_true_residual,
     }
 
 
@@ -136,6 +177,68 @@ def _periodic_required_phases(
     return ()
 
 
+def _mlfmm_cases(args: argparse.Namespace, output_root: Path) -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    sizes = ((2_000, False), (10_000, False), (250_000, True), (500_000, True), (1_000_000, True))
+    for backend in args.backends:
+        for dtype in ("complex128", "complex64"):
+            for n_particles, is_probe in sizes:
+                if backend == "numpy" and n_particles != 2_000:
+                    continue
+                if is_probe and args.skip_mlfmm_probes:
+                    continue
+
+                measurement = "probe" if is_probe else "solve"
+                name = f"mlfmm_{backend}_{dtype}_n{n_particles}_{measurement}"
+                case_dir = output_root / name
+                command = [
+                    "--out-dir",
+                    str(case_dir),
+                    "--n-values",
+                    str(n_particles),
+                    "--couplings",
+                    "mlfmm",
+                    "--operator-backend",
+                    backend,
+                    "--compute-dtype",
+                    dtype,
+                    "--accum-dtype",
+                    "complex128",
+                    "--lmax",
+                    "3",
+                    "--solver",
+                    "bicgstab",
+                    "--solver-rtol",
+                    "1e-4",
+                    "--solver-maxiter",
+                    "1" if is_probe else "1000",
+                    "--target-volume-fraction",
+                    "0.10",
+                    "--mlfmm-max-leaf-particles",
+                    "32",
+                    "--mlfmm-leaf-size-radius-factor",
+                    "4",
+                    "--mlfmm-accuracy-level",
+                    "3",
+                    "--mlfmm-order-additive",
+                    "2",
+                ]
+                if is_probe:
+                    command.append("--skip-final-residual-check")
+                cases.append(
+                    _case(
+                        name=name,
+                        script="benchmarks/scaling/finite_pairwise_mlfmm.py",
+                        arguments=command,
+                        output_dir=case_dir,
+                        summary_name="summary.json",
+                        required_n_values=(n_particles,),
+                        required_terminal_true_residual=not is_probe,
+                    )
+                )
+    return cases
+
+
 def _build_cases(args: argparse.Namespace, output_root: Path) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     backends = tuple(str(backend) for backend in args.backends)
@@ -181,10 +284,13 @@ def _build_cases(args: argparse.Namespace, output_root: Path) -> list[dict[str, 
                     )
                 )
 
+    if args.suite in ("mlfmm", "all"):
+        cases.extend(_mlfmm_cases(args, output_root))
+
     if args.suite in ("periodic", "all"):
         periodic_precision = _periodic_precision_arguments(args)
         for backend in backends:
-            name = f"periodic_pairwise_{backend}_cache_on"
+            name = f"periodic_ewald_{backend}_cache_on"
             case_dir = output_root / name
             include_postprocessing = not args.skip_postprocessing
             cases.append(
@@ -222,7 +328,7 @@ def _build_cases(args: argparse.Namespace, output_root: Path) -> list[dict[str, 
             )
 
             if not args.skip_periodic_cache_off:
-                cache_off_name = f"periodic_pairwise_{backend}_cache_off"
+                cache_off_name = f"periodic_ewald_{backend}_cache_off"
                 cache_off_dir = output_root / cache_off_name
                 if backend == "numpy":
                     cache_off_name = f"{cache_off_name}_1iter"
@@ -289,7 +395,7 @@ def _build_cases(args: argparse.Namespace, output_root: Path) -> list[dict[str, 
                     )
 
             if not args.skip_direct:
-                name = f"periodic_direct_{backend}"
+                name = f"periodic_ewald_direct_{backend}"
                 case_dir = output_root / name
                 cases.append(
                     _case(
@@ -389,9 +495,9 @@ def _build_cases(args: argparse.Namespace, output_root: Path) -> list[dict[str, 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run the reproducible public finite and periodic performance profiles."
+        description="Run the reproducible public finite, MLFMM, and periodic performance profiles."
     )
-    parser.add_argument("--suite", choices=("finite", "periodic", "all"), default="all")
+    parser.add_argument("--suite", choices=("finite", "mlfmm", "periodic", "all"), default="all")
     parser.add_argument(
         "--backends",
         nargs="+",
@@ -403,7 +509,7 @@ def main() -> None:
         "--output-root",
         type=Path,
         default=Path("outputs/performance_suite"),
-        help="Root directory for one subdirectory per profile case.",
+        help="Root directory for one subdirectory per benchmark case.",
     )
     parser.add_argument(
         "--finite-cache-mode",
@@ -440,6 +546,11 @@ def main() -> None:
     parser.add_argument("--skip-direct", action="store_true")
     parser.add_argument("--skip-rayleigh", action="store_true")
     parser.add_argument(
+        "--skip-mlfmm-probes",
+        action="store_true",
+        help="Skip the one-iteration MLFMM cases at 250,000 particles and above.",
+    )
+    parser.add_argument(
         "--skip-postprocessing",
         action="store_true",
         help="Skip all finite far/near and periodic near-field postprocessing cases.",
@@ -450,7 +561,7 @@ def main() -> None:
     parser.add_argument(
         "--reuse-existing",
         action="store_true",
-        help="Reuse cases with an existing completed profile summary.",
+        help="Reuse cases with an existing completed summary.",
     )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
