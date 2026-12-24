@@ -46,8 +46,10 @@ Then open:
 notebooks/01_celes_main_replication.ipynb
 ```
 
-The notebook reproduces the original CELES main workflow using the bundled CELES
-sphere-parameter example.
+The notebook reproduces the original CELES GPU workflow with all 500 bundled
+spheres. Install CuPy as described below and select the same environment as
+the notebook kernel. To run the same calculation on a CPU, set
+`operator_backend="numpy"` in the configuration and allow more time.
 
 ## CuPy GPU backend
 
